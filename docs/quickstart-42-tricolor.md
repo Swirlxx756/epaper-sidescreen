@@ -103,16 +103,16 @@
 
 | 证据 | 1 号开关 | 驱动板 ESP32 示例包里的例程 |
 |---|---|---|
-| 商品名带 `(B)` / 黑白红（屏背可能是 `GDEY042Z98` 等 B 屏型号） | **3Ω 档**（微雪中文文档标 B） | `epd4in2b_V2-demo`（B V2 的非 old 版本）；只有证据表明是较早批次时才用 `epd4in2b_V2_old-demo`，分不清就停，不要两个都烧 |
+| 商品名带 `(B)` / 黑白红（屏背可能是 `GDEY042Z98` 等 B 屏型号） | **3Ω 档**（微雪中文文档标 B） | `epd4in2b_V2-demo`（屏背标签为 V2）；`epd4in2b_V2_old-demo` 是包内 `_old` 例程，官方未明确它与 V1 的对应关系，只有 B 屏标签明确为 V1 时才考虑，分不清就停，不要两个都烧 |
 | 商品名带 `(C)` / 黑白黄 | **0.47Ω 档**（微雪中文文档标 A） | `epd4in2bc-demo` |
 | 只写“4.2 寸三色”，型号或颜色仍不明 | **不动，保持原样** | **不选、不烧**，继续补证据 |
 
-> 当前驱动板 ESP32 示例包里没有看到不带 V2 的 4.2 B 例程。如果标签明确写 V1，先停下来补证据，不要拿 V2 例程硬套。
+> 当前驱动板 ESP32 示例包里没有明确标注为 V1 的 4.2 B 例程；`_old` 与 V1 的对应关系官方未说明。标签写 V1 时只能把它当候选，先补证据，不要拿 V2 例程硬套。
 
 注意事项：
 
 - 微雪中文页和英文 wiki 对 A / B 字母的标注历史上出现过相反情况。**记阻值档，不要只记字母**（本项目 `docs/guide.md` 2.3 也写了这一点）。
-- 4.2 (B) 有 V1 / V2 两代，外观兼容但芯片和驱动可能不同。官方说明：屏背有 V2 标签才用 V2 例程；当前 ESP32 包只看到 V2 系列例程，V1 或分不清 V1 / V2 时先停下来，拍版本标签，不要硬套。
+- 4.2 (B) 有 V1 / V2 两代，外观兼容但芯片和驱动可能不同。包里同时有 V2 和 `_old` 两类 B 例程；选择依据是屏背 V1 / V2 标签，不靠外观或批次猜。分不清就停下来，拍版本标签。
 - 不要在 3Ω 和 0.47Ω 之间来回拨着“试”，也不要把 B / C 或 B V2 / old 两个例程都烧一遍。
 
 官方标称参数（供核对，不用来猜型号）：
@@ -130,8 +130,8 @@
 1. 从微雪驱动板“相关资料”页下载 **`E-Paper_ESP32_Driver_Board_Code.7z`**（驱动板专用 ESP32 示例包，不是通用 `E-Paper_code.zip`）。Windows 用 7-Zip 解压。
 2. 解压后进入 `E-Paper_ESP32_Driver_Board_Code/examples`，按官方 Arduino 开发页，把整个 `esp32-waveshare-epd` 文件夹放到 Arduino 的 `libraries` 目录（项目文件夹或 Arduino 安装目录下的 `libraries` 均可）。
 3. 关掉所有 Arduino IDE 窗口再重新打开，从解压目录（或复制后的 `libraries/esp32-waveshare-epd`）打开对应例程，也可以从 **File → Examples → waveshare-e-Paper** 打开（Arduino 菜单显示库名 `waveshare-e-Paper`，文件夹名是 `esp32-waveshare-epd`；以下路径相对解压包根目录）：
-   - B（黑白红，B V2 的非 old 版本）：`examples/esp32-waveshare-epd/examples/epd4in2b_V2-demo/epd4in2b_V2-demo.ino`；
-   - B 旧批次（只有证据表明是较早批次时才用）：`examples/esp32-waveshare-epd/examples/epd4in2b_V2_old-demo/epd4in2b_V2_old-demo.ino`；分不清就停，不要两个都烧；
+   - B（黑白红，屏背标签为 V2）：`examples/esp32-waveshare-epd/examples/epd4in2b_V2-demo/epd4in2b_V2-demo.ino`；
+   - B（黑白红，屏背标签为 V1；包内 `_old` 例程，官方未明确它与 V1 的对应关系，只能作为候选）：`examples/esp32-waveshare-epd/examples/epd4in2b_V2_old-demo/epd4in2b_V2_old-demo.ino`；分不清就停，不要两个都烧；
    - C（黑白黄）：`examples/esp32-waveshare-epd/examples/epd4in2bc-demo/epd4in2bc-demo.ino`。
 4. 开发板选 **ESP32 Dev Module**，端口选设备管理器里的 `COMx`。
 5. 确认已断电插好 FPC、2 号开关 ON、1 号开关按上表拨好，再插 USB。
