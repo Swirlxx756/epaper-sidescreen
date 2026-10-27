@@ -4,7 +4,7 @@
 >
 > **不再要求照片、订单截图或型号证据才能继续**，也不再把“只支持黑白 / 三色尚未适配”当作现状。
 >
-> **当前实屏状态：三色固件、Windows 主机入口和红屏诊断已交付，但最近一次用户实屏反馈仍是“整屏红色，没有图文”，生产仪表盘画面尚未验收。** 本文是当前状态的最短操作指南，不是实屏通过证明。证据边界见 [联调记录](hardware-bringup-42tri.md) 和 [诊断文档](tricolor-red-screen-diagnosis.md)。
+> **当前实屏状态：三色固件、Windows 主机入口和红屏诊断已交付；截至 2026-10-28（联调记录日期），最近一次用户实屏反馈仍是“整屏红色，没有图文”，生产仪表盘画面尚未验收。** 本文是当前状态的最短操作指南，不是实屏通过证明。证据边界见 [联调记录](hardware-bringup-42tri.md) 和 [诊断文档](tricolor-red-screen-diagnosis.md)。
 
 ## 1. 最短路径
 
@@ -123,7 +123,7 @@ run_host_tricolor.bat --port COM5 --verbose --log host.log
 - **固件/命令来源**：`firmware/platformio.ini` 的 `waveshare_esp32_42tri` / `waveshare_esp32_42tri_calib`；`firmware/include/config.h` 第 4 节默认值；`firmware/README.md` §9。P-18/P-21 的构建与模拟记录（P-18 最终 194 checks/0 failures、3 个 env；P-21 250 checks/0 failures、4 个 env）来自既有审核记录，本任务未重跑。
 - **主机来源**：`host/epaper_host.py` 的 `--list-ports`、`--port`、`--once`、`--dry-run`、`--verbose`、`--log`；`host/run_host_tricolor.bat` 原样转发参数；`host/README.md`。P-19 的 19 项模拟测试来自既有审核记录，本任务未重跑。
 - **当前已交付**：三色驱动、双平面绘制、全刷策略、Windows 主机入口，以及诊断构建和 `docs/tricolor-red-screen-diagnosis.md` 的 §4 复测方案。
-- **仍未验证**：最近一次实屏仍“整屏红色，没有图文”，生产仪表盘画面未验收；红屏根因、修复效果、实际颜色/第三色、最新快照在实屏上的显示均未证明。P-24 受控复测记录见 [红屏受控校准复测](tricolor-red-screen-retest.md)，该记录尚无最终实屏结论；本文不预判，也不把串口 `OK`、`refresh done` 或 BUSY 引脚状态当作画面通过。
+- **仍未验证**：截至 2026-10-28（联调记录日期），最近一次实屏仍“整屏红色，没有图文”，生产仪表盘画面未验收；红屏根因、修复效果、实际颜色/第三色、最新快照在实屏上的显示均未证明。P-24 受控复测记录见 [红屏受控校准复测](tricolor-red-screen-retest.md)：P-24 已于 2026-10-28 07:56:54 上传校准 env，随后开始 300 秒无数据等待；截至该时间尚无最终实屏结论，板上可能是校准固件，联调未结束前用户不要上传正式 env，以免与联调冲突。本文不预判，也不把串口 `OK`、`refresh done` 或 BUSY 引脚状态当作画面通过。
 - **后续同步点**：如果最终生产版本改了默认 profile/极性、开机画面、刷新间隔、env 名、主机命令/端口/退出码，或诊断 §4 的 600/300 秒等待规则，必须同步更新本文第 3–7 节、`host/README.md` 的 180 秒说明，以及本文的命令和链接。
 
 ## 9. 最短检查清单
