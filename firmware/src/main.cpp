@@ -10,11 +10,8 @@
 #include "ui.h"
 
 static ViewState view;
-static bool forceFull = false;
 static uint32_t lastMsgMs = 0;  // 0 = nothing received yet
-static RefreshPolicy policy;
-static RefreshState refreshState;
-static String shownSig;
+static RefreshScheduler<ViewState, String> sched;
 static bool faultReported = false;
 
 // ---------------------------------------------------------------------
@@ -137,7 +134,7 @@ static void handleLine(const char* line, size_t len) {
   } else if (strcmp(type, "ping") == 0) {
     // heartbeat only
   } else if (strcmp(type, "full_refresh") == 0) {
-    forceFull = true;
+    sched.forceFull = true;
   } else {
     replyErr("unknown_type");
     return;
@@ -182,10 +179,12 @@ static void pollSerial() {
 // ---------------------------------------------------------------------
 // Refresh policy
 // ---------------------------------------------------------------------
+static void renderSnapshot(const ViewState& snap, RefreshKind kind) { ui::render(snap, kind == REFRESH_FULL); }
+static uint32_t clockMs() { return millis(); }
+
 static void refreshIfNeeded() {
   uint32_t now = millis();
-  // Offline is judged from message arrival only, independent of refreshes.
-  view.online = lastMsgMs != 0 && now - lastMsgMs < OFFLINE_TIMEOUT_MS;
+  view.online = isOnline(lastMsgMs, now, OFFLINE_TIMEOUT_MS);
 
   bool faulted = ui::faulted();
   if (faulted && !faultReported) {
@@ -194,17 +193,9 @@ static void refreshIfNeeded() {
     faultReported = true;
   }
 
-  String sig = view.signature();
-  RefreshKind kind = decideRefresh(policy, refreshState, now, sig != shownSig, forceFull, view.hasData, faulted);
-  if (kind == REFRESH_NONE) return;
-
-  // Render a snapshot: the busy callback may update `view` meanwhile; only
-  // the newest data survives and is picked up on the next pass.
-  ViewState snap = view;
-  forceFull = false;
-  shownSig = sig;
-  ui::render(snap, kind == REFRESH_FULL);
-  noteRefresh(refreshState, kind, millis(), snap.hasData);
+  // Renders a snapshot of `view`; data arriving during the refresh (busy
+  // callback) stays pending and only the newest is shown on the next pass.
+  sched.tick(view, now, faulted, renderSnapshot, clockMs);
 }
 
 // ---------------------------------------------------------------------
@@ -216,17 +207,16 @@ void setup() {
 #endif
 
   if (ui::fullRefreshOnly()) {
-    policy = {true, EPD_TRI_MIN_REFRESH_MS, 0, 0, EPD_TRI_MAX_IDLE_MS};
+    sched.policy = {true, EPD_TRI_MIN_REFRESH_MS, 0, 0, EPD_TRI_MAX_IDLE_MS};
   } else {
-    policy = {false, MIN_REFRESH_MS, FULL_REFRESH_EVERY, FULL_REFRESH_MS, 0};
+    sched.policy = {false, MIN_REFRESH_MS, FULL_REFRESH_EVERY, FULL_REFRESH_MS, 0};
   }
   ui::begin(pollSerial);
   Serial.printf("READY %s %s %s %dx%d\n", FW_NAME, FW_PROTO, ui::panelName(), ui::width(), ui::height());
 
-  // Boot screen (full refresh).
-  if (!ui::faulted()) ui::render(view, true);
-  shownSig = view.signature();
-  noteRefresh(refreshState, REFRESH_FULL, millis(), false);
+  // Boot screen (full refresh). Stats received while it is on the panel are
+  // not marked as shown, so they appear at the next allowed refresh.
+  sched.boot(view, ui::faulted(), renderSnapshot, clockMs);
 }
 
 void loop() {

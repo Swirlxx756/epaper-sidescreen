@@ -417,6 +417,112 @@ static void test_coalescing() {
   CHECK(refreshes >= 18 && refreshes <= 19);  // 3600 / (180 + 15)
 }
 
+// ---------------------------------------------------------------------
+// Boot / loop hand-off through the same RefreshScheduler main.cpp uses.
+// A simulated device: `serve()` is the serial poll (also called from the
+// busy wait inside render), messages are (time, value) stats.
+// ---------------------------------------------------------------------
+struct SimView {
+  bool hasData = false;
+  bool online = false;
+  int value = -1;
+  std::string signature() const {
+    if (!hasData) return "boot";
+    return std::string(online ? "1|" : "0|") + std::to_string(value);
+  }
+};
+
+struct SimDevice {
+  RefreshScheduler<SimView, std::string> sched;
+  SimView view;
+  uint32_t now = 0, lastMsg = 0;
+  std::vector<std::pair<uint32_t, int>> msgs;  // sorted by time
+  size_t next = 0;
+  uint32_t refreshMs = 15000;
+  struct Shown {
+    uint32_t start, done;
+    SimView v;
+  };
+  std::vector<Shown> shown;
+
+  explicit SimDevice(const RefreshPolicy& p) { sched.policy = p; }
+  void serve() {
+    while (next < msgs.size() && msgs[next].first <= now) {
+      view.value = msgs[next].second;
+      view.hasData = true;
+      lastMsg = msgs[next].first ? msgs[next].first : 1;
+      next++;
+    }
+  }
+  void render(const SimView& snap) {
+    uint32_t start = now;
+    for (uint32_t i = 0; i < refreshMs; i++) {  // panel busy, serial served
+      now++;
+      serve();
+    }
+    shown.push_back({start, now, snap});
+  }
+  void boot() {
+    sched.boot(view, false, [&](const SimView& s, RefreshKind) { render(s); }, [&] { return now; });
+  }
+  void runUntil(uint32_t end) {
+    while (now < end) {
+      serve();
+      view.online = isOnline(lastMsg, now, 60000);
+      sched.tick(view, now, false, [&](const SimView& s, RefreshKind) { render(s); }, [&] { return now; });
+      now += 5;  // loop() delay
+    }
+  }
+};
+
+static void test_boot_handoff() {
+  puts("stats during the boot refresh, then host gone -> shown at the first allowed refresh");
+  SimDevice d(TRI);
+  d.msgs = {{1000, 11}, {2000, 12}, {3000, 13}};  // all while boot screen is busy
+  d.boot();
+  CHECK(d.shown.size() == 1 && !d.shown[0].v.hasData);  // boot screen drawn
+  uint32_t bootDone = d.shown[0].done;
+  CHECK(bootDone == 15000);
+  d.runUntil(bootDone + 10UL * 60 * 1000);  // 10 min, far below the 24 h keep-alive
+  CHECK(d.shown.size() == 2);
+  if (d.shown.size() >= 2) {
+    const auto& r = d.shown[1];
+    printf("  dashboard refresh started at %u ms (boot done %u), value=%d online=%d\n", r.start, bootDone,
+           r.v.value, r.v.online);
+    CHECK(r.start >= bootDone + 180000 && r.start < bootDone + 180000 + 10);  // throttled from completion
+    CHECK(r.v.hasData && r.v.value == 13);  // only the newest of the three
+    CHECK(!r.v.online);                     // host silent > 60 s -> OFFLINE
+  }
+}
+
+static void test_boot_handoff_online() {
+  puts("stats during boot, host keeps sending -> newest at boot+180 s, then every 180 s after completion");
+  SimDevice d(TRI);
+  for (uint32_t t = 1000; t < 900000; t += 5000) d.msgs.push_back({t, (int)t});
+  d.boot();
+  d.runUntil(900000);
+  CHECK(d.shown.size() >= 4);
+  for (size_t i = 1; i < d.shown.size(); i++) {
+    CHECK(d.shown[i].start - d.shown[i - 1].done >= 180000);
+    CHECK(d.shown[i].start - d.shown[i - 1].done < 180000 + 10);
+    CHECK(d.shown[i].v.online);
+    // newest message at refresh start
+    int newest = (int)(1000 + (d.shown[i].start - 1000) / 5000 * 5000);
+    CHECK(d.shown[i].v.value == newest);
+  }
+}
+
+static void test_boot_handoff_bw() {
+  puts("B/W: stats during the boot refresh are drawn right after it (old 5 s gap)");
+  SimDevice d(BW);
+  d.refreshMs = 3000;
+  d.msgs = {{500, 7}};
+  d.boot();
+  d.runUntil(20000);
+  CHECK(d.shown.size() == 2);
+  if (d.shown.size() >= 2) CHECK(d.shown[1].v.value == 7 && d.shown[1].start == d.shown[0].done + 5000);
+}
+
 int main() {
   test_auto_new();
   test_auto_old(true);
@@ -432,6 +538,9 @@ int main() {
   test_planes();
   test_policy();
   test_coalescing();
+  test_boot_handoff();
+  test_boot_handoff_online();
+  test_boot_handoff_bw();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

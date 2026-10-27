@@ -46,3 +46,43 @@ inline void noteRefresh(RefreshState& s, RefreshKind k, uint32_t doneMs, bool ha
   }
   if (hasData) s.dashboardShown = true;
 }
+
+// Offline is judged from message arrival only, independent of refreshes.
+inline bool isOnline(uint32_t lastMsgMs, uint32_t now, uint32_t timeoutMs) {
+  return lastMsgMs != 0 && now - lastMsgMs < timeoutMs;
+}
+
+// Snapshot bookkeeping shared by the boot refresh and the loop. `render`
+// may serve serial (and so change the live view) while the panel is busy;
+// only the snapshot actually drawn is recorded as shown, so anything that
+// arrives meanwhile stays pending for the next allowed refresh.
+//   View: copyable, has `hasData` and `signature()` returning Sig.
+template <class View, class Sig>
+struct RefreshScheduler {
+  RefreshPolicy policy{};
+  RefreshState state;
+  Sig shownSig{};
+  bool forceFull = false;  // set by the protocol on full_refresh
+
+  // Boot screen: unconditional full refresh (skipped if the driver faulted).
+  template <class Render, class Clock>
+  void boot(const View& live, bool faulted, Render render, Clock clock) {
+    View snap = live;
+    if (!faulted) render(snap, REFRESH_FULL);
+    shownSig = snap.signature();
+    noteRefresh(state, REFRESH_FULL, clock(), snap.hasData);
+  }
+
+  template <class Render, class Clock>
+  RefreshKind tick(const View& live, uint32_t now, bool faulted, Render render, Clock clock) {
+    View snap = live;
+    Sig sig = snap.signature();
+    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, snap.hasData, faulted);
+    if (kind == REFRESH_NONE) return kind;
+    forceFull = false;  // a full_refresh arriving during render stays pending
+    render(snap, kind);
+    shownSig = sig;
+    noteRefresh(state, kind, clock(), snap.hasData);
+    return kind;
+  }
+};
