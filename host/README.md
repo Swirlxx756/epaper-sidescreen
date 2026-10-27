@@ -22,6 +22,31 @@ Windows 上运行的 Python 程序。它每 10 秒采集一次系统状态（CPU
 
 ## 2. 运行
 
+### Windows 4.2 寸三色屏
+
+在 `host` 目录运行，先列端口，再显式指定本次设备端口（COM5 只是示例）：
+
+```bat
+python -m pip install -r requirements.txt
+python epaper_host.py --list-ports
+run_host_tricolor.bat --port COM5
+```
+
+等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 10 秒采样发送最新 stats；**刷新由三色固件控制，每次刷新完成后至少约 60 秒再刷**。主机不等待每条 stats 都显示，不添加刷新字段。请配合三色固件使用，此批处理不更改屏幕类型、不烧录。
+
+批处理接受全部原参数，例如 `--config my-tricolor.json --port COM5`、`--baud 115200`、`--log host.log`。它不会创建或覆盖 `config.json`；没有配置文件时用内置默认值，有旧配置时仍读取它。需要独立配置时，将 `config.example.json` 复制到一个尚不存在的文件再编辑，用 `--config` 指定。`--port`、`--baud`、`--interval` 命令行值优先。
+
+无需硬件的真实采集检查（不打开任何串口）：
+
+```bat
+run_host_tricolor.bat --dry-run --once
+python epaper_host.py --dry-run --once
+```
+
+JSON v1 单行输出在 stdout，状态/错误在 stderr。`--once` 首次会等待 token 后台采集，默认最多 `3 × token_timeout + 5 = 140` 秒，之后留 1 秒 CPU/网速采样窗口。工具失败时对应 token 为 null；常驻模式先发送缓存值，后台完成后再使用新值。按 **Ctrl+C** 退出，包括首次等待期间。不要同时启动两个实例占用同一端口。
+
+### 原入口与连接状态
+
 ```bat
 python epaper_host.py --dry-run --once   不开串口，只打印一条 JSON，用来自测
 python epaper_host.py --list-ports       列出串口，并显示自动探测会选哪一个
@@ -35,9 +60,12 @@ python epaper_host.py --log host.log     日志同时写入文件
 
 也可以直接双击 `run_host.bat`。程序出错退出时，窗口会停住，方便查看错误信息。命令行参数可以直接加在后面，例如 `run_host.bat --port COM5`。
 
-- **自动探测串口**：优先选择 Espressif 原生 USB（VID `303A`，即 ESP32-S3 的 USB 口），其次是 CH340/CH343/CH9102（VID `1A86`）和 CP210x（VID `10C4`）。如果电脑上同时接着多块这样的板子，请用 `--port` 指定。
-- **断线重连**：拔掉 USB 或写串口失败后，程序每 5 秒重新探测并连接一次。
-- **日志**：日志输出到 stderr。连接成功后程序会先发一条 `ping`，板子回复的 `READY`、`OK` 和 `ERR ...` 都会打印出来。
+- **端口发现**：只枚举系统报告的端口、VID:PID 和描述，不打开或发送探测数据。VID `303A` / `1A86` / `10C4` 或 CH343 等名称仅是 USB 候选提示，不能证明 MCU、板卡或屏幕型号。只有一个候选才自动选择；多个候选时不发送，要求 `--port`（与旧版按 VID 优先级选取的行为不同）。自动模式每次重连重新枚举，可恢复拔插后的 COM 号变化，每次最多打开一个唯一候选。显式 `--port` 或配置 `port` 时只重连指定端口；这种情况下端口号改变需用新端口重启。
+- **三层状态**：`serial port opened` 仅表示串口句柄打开；`protocol response received` 表示收到 READY/OK/ERR；`OK` 仅表示消息接收，**不表示实际画面已显示**。ERR 明确记录为协议错误。实际画面必须后续人工联调确认。
+- **握手/无响应**：打开时只发一次 JSON v1 ping。常驻模式继续约每 10 秒发 stats；120 秒内未收到 READY/OK/ERR 时给出握手告警，已有响应但静默 180 秒时给出无响应告警。检查端口、波特率和固件；长刷新也可能导致延迟。静默仅限频告警，不自动复位或反复开关串口。乱码/未知行与超长行也有诊断，接收缓冲有上限。配置可调长超时。
+- **断线恢复**：读/写失败或串口关闭后，关闭旧串口、停止并回收旧 reader 后才重连。重试至少间隔 `reconnect_interval`（默认 10 秒，受采样间隔影响），不轮流试多个设备。若长刷新期间固件不读串口而导致发送缓冲阻塞，2 秒 `write_timeout` 抛出的写超时也会触发上述重连；仅未收到回复但写入正常时仍不重开。DTR/RTS 保持低，不主动触发复位。
+- **单次发送**：串口 `--once` 最多等 `handshake_timeout` 得到 ping 的 OK，随后发送一次 stats，再最多等 `response_timeout` 得到后续 OK；超时、ERR 或断线返回退出码 2。串口单次模式退出码 0 仅表示收到 OK，仍不表示刷新。JSON v1 无消息 ID，无法严格逐条关联 OK；常驻模式不要求每条确认。dry-run 完成输出返回 0，配置/依赖错误返回 1。任何 `--once` 模式（含 dry-run）在等待 token、等待 OK 或其他完成前阶段按 Ctrl+C，返回 130，表示单次操作中断；常驻模式 Ctrl+C 正常退出仍返回 0。
+- **日志**：输出到 stderr，可用 `--log host.log` 留存。READY/OK/ERR 保持兼容；可选独立 `DISPLAY ...` 行原样记录为“固件报告的显示诊断”，不据此宣称实屏通过，不影响协议应答超时。该行非必需，主机不依赖它。
 - **token 数据**：tokscale 或 ccusage 在后台线程里运行，每 60 秒刷新一次（需要联网的额度查询每 180 秒一次）。主循环使用缓存的结果，所以这些工具运行慢或者卡住都不会影响发送。
 
 ## 3. 配置文件（可选）
@@ -48,7 +76,10 @@ python epaper_host.py --log host.log     日志同时写入文件
 |---|---|---|
 | `port` | `null` | 串口号，例如 `"COM5"`。`null` 表示自动探测 |
 | `baud` | `115200` | 波特率，必须和固件一致 |
-| `interval` | `10` | 发送间隔（秒） |
+| `interval` | `10` | 采样发送间隔（秒），不是屏幕刷新间隔 |
+| `handshake_timeout` | `120` | 初始协议响应诊断期限；once 等 ping OK 上限（秒） |
+| `response_timeout` | `180` | 响应静默告警间隔；once 等 stats OK 上限（秒） |
+| `reconnect_interval` | `10` | I/O 断线重连最小间隔（秒，最低 5） |
 | `token_source` | `"tokscale"` | token 数据源：`"tokscale"` 或 `"ccusage"` |
 | `token_interval` | `60` | token 数据的刷新间隔（秒） |
 | `token_timeout` | `45` | 单次命令行调用的超时时间（秒） |
@@ -127,3 +158,13 @@ schtasks /Create /TN "EpaperHost" /SC ONLOGON /RL LIMITED ^
 删除这个任务：`schtasks /Delete /TN "EpaperHost" /F`。
 
 注意：同一个串口同时只能被一个程序打开。用 PlatformIO 烧录固件或者打开串口监视器之前，要先关掉本程序。
+
+## 7. 软件验证与后续联调
+
+从仓库根目录运行：
+
+```bat
+python -m unittest discover -s host/tests -v
+```
+
+测试使用模拟串口，覆盖长刷新期间持续应答、无回应、乱码/ERR、读写断连、恢复与资源回收，以及原入口 dry-run 的真实系统采集格式。测试不打开真实设备、不安装驱动、不烧录；软件通过不能替代后续由员工61Te执行的实物联调。实物阶段需核对所选 COM、115200 波特率、协议回包和实际画面，并确认刷新完成后至少约 60 秒的固件节奏。
