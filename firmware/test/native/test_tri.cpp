@@ -13,6 +13,7 @@
 
 #include "epd_tri.h"
 #include "refresh_policy.h"
+#include "tri_calib.h"
 #include "tri_planes.h"
 
 static int failures = 0, checks = 0;
@@ -334,6 +335,134 @@ static void test_planes() {
   CHECK(p.black[3] == 0xFF && p.ry[3] == 0x00);
 }
 
+// P-21: the bring-up read 0xFF,0xFF,0xFF. That must be logged as the
+// vendor's else branch, never as a confirmed old panel.
+static void test_probe_ff_fallback() {
+  puts("auto_v2 reading 0xFF x3 -> v2_old, logged as fallback, not as identification");
+  FakePanel f(FakePanel::OLD);
+  f.floatBits = {0xFF};
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2));
+  CHECK(e.begin());
+  CHECK(e.path() == TRI_PATH_V2_OLD);
+  CHECK(e.probeValue() == 0xFF);
+  CHECK(f.logHas("probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback "
+                 "note=0xFF_same_as_undriven_DIN"));
+
+  FakePanel g(FakePanel::OLD);  // 0x00: still a fallback, but no 0xFF note
+  EpdTri e2(g, PINS, cfg(TRI_PROFILE_AUTO_V2));
+  CHECK(e2.begin());
+  CHECK(g.logHas("basis=else_fallback") && !g.logHas("note="));
+
+  FakePanel n(FakePanel::NEW);
+  EpdTri e3(n, PINS, cfg(TRI_PROFILE_AUTO_V2));
+  CHECK(e3.begin());
+  CHECK(n.logHas("basis=read_0x01") && !n.logHas("else_fallback"));
+}
+
+// DIAG planes line counts the bits that actually went out.
+static void test_planes_diag() {
+  puts("DIAG planes line reflects the sent bits (100 black px, 100 colour px)");
+  for (int inv = 0; inv < 2; inv++) {
+    FakePanel f(FakePanel::OLD);
+    EpdTri e(f, PINS, cfg(TRI_PROFILE_V2_OLD, inv != 0));
+    CHECK(e.begin());
+    makeImage();
+    CHECK(e.display(planes.black, planes.ry));
+    std::vector<uint8_t> sent = f.dataAfter(0x13);
+    long zeros = 0;
+    for (uint8_t b : sent)
+      for (int k = 0; k < 8; k++) zeros += !((b >> k) & 1);
+    CHECK(zeros == (inv ? 119900 : 100));
+    CHECK(f.logHas(inv ? "planes path=v2_old black_cmd=0x10 black_ink_px=100 ry_cmd=0x13 ry_invert=1 "
+                         "ry_color_px=100 ry_sent_zero_bits=119900 ry_sent_one_bits=100"
+                       : "planes path=v2_old black_cmd=0x10 black_ink_px=100 ry_cmd=0x13 ry_invert=0 "
+                         "ry_color_px=100 ry_sent_zero_bits=100 ry_sent_one_bits=119900"));
+  }
+  FakePanel n(FakePanel::NEW);
+  EpdTri e(n, PINS, cfg(TRI_PROFILE_V2_NEW));
+  CHECK(e.begin());
+  makeImage();
+  CHECK(e.display(planes.black, planes.ry));
+  CHECK(n.logHas("planes path=v2_new black_cmd=0x24 black_ink_px=100 ry_cmd=0x26 ry_invert=1 ry_color_px=100"));
+}
+
+// Calibration frame: expected bytes are written out by hand from the band
+// layout documented in tri_calib.h / docs/tricolor-red-screen-diagnosis.md.
+static void test_calibration(bool inv) {
+  printf("calibration frame through v2_old, ry_invert=%d: exact bytes on the wire\n", inv);
+  FakePanel f(FakePanel::OLD);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_V2_OLD, inv));
+  CHECK(e.begin());
+  tricalib::draw(planes);
+  CHECK(e.display(planes.black, planes.ry));
+  std::vector<uint8_t> b = f.dataAfter(0x10), r = f.dataAfter(0x13);
+  CHECK(b.size() == 15000 && r.size() == 15000);
+  if (b.size() != 15000 || r.size() != 15000) return;
+  const uint8_t R0 = inv ? 0x00 : 0xFF, R1 = inv ? 0xFF : 0x00;  // ry byte: no colour / colour
+  // y=130: band rows. col 0 margin, col 8 band 1, col 24 band 2, col 40 inside band 3, col 49 margin
+  const int row = 130 * 50;
+  CHECK(b[row + 0] == 0xFF && r[row + 0] == R0);
+  CHECK(b[row + 8] == 0x00 && r[row + 8] == R0);
+  CHECK(b[row + 1] == 0x00 && b[row + 16] == 0x00);  // band 1 = cols 1..16
+  CHECK(b[row + 24] == 0xFF && r[row + 24] == R1);
+  CHECK(r[row + 17] == R1 && r[row + 32] == R1);      // band 2 = cols 17..32
+  CHECK(b[row + 40] == 0xFF && r[row + 40] == R0);
+  CHECK(b[row + 33] == 0x3F && b[row + 48] == 0xFC);  // band 3 side frame, 2 px
+  CHECK(b[row + 49] == 0xFF && r[row + 49] == R0);
+  // y=20 above the bands: all white; y=40 top frame of band 3 is black
+  CHECK(b[20 * 50 + 24] == 0xFF && r[20 * 50 + 24] == R0);
+  CHECK(b[40 * 50 + 40] == 0x00 && r[40 * 50 + 40] == R0);
+  CHECK(f.logHas(inv ? "black_ink_px=24256 ry_cmd=0x13 ry_invert=1 ry_color_px=23040 ry_sent_zero_bits=96960"
+                     : "black_ink_px=24256 ry_cmd=0x13 ry_invert=0 ry_color_px=23040 ry_sent_zero_bits=23040"));
+}
+
+// Hypothesis model, not evidence: a panel that reads 0x13 the way the vendor
+// EPD_4in2bc / EPD_4in2b_V2_old code clears it (0xFF = no colour, so a 0 bit
+// is colour), with colour taking precedence over black. Under that model the
+// boot frame sent with ry_invert=1 comes out as colour everywhere except the
+// pixels drawn in colour, i.e. the reported "whole screen red, no text";
+// with ry_invert=0 it comes out as drawn. Real panel behaviour is what the
+// calibration run decides.
+static TriColor modelPanel(const std::vector<uint8_t>& b, const std::vector<uint8_t>& r, int x, int y) {
+  int i = (x + y * 400) / 8;
+  uint8_t m = 0x80 >> (x & 7);
+  if (!(r[i] & m)) return TRI_COLOR;
+  return (b[i] & m) ? TRI_WHITE : TRI_BLACK;
+}
+
+static void test_red_screen_model() {
+  puts("model: raw-0x13 panel + ry_invert=1 reproduces 'all red, no text'; ry_invert=0 shows the frame");
+  for (int inv = 0; inv < 2; inv++) {
+    FakePanel f(FakePanel::OLD);
+    f.floatBits = {0xFF};  // as observed
+    EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2, inv != 0));
+    CHECK(e.begin());
+    // boot-like frame: white, black frame + black "text" block, small colour title
+    planes.fill(TRI_WHITE);
+    tricalib::fillRect(planes, 5, 5, 390, 2, TRI_BLACK);
+    tricalib::fillRect(planes, 100, 150, 200, 20, TRI_BLACK);
+    tricalib::fillRect(planes, 120, 100, 160, 16, TRI_COLOR);
+    CHECK(e.display(planes.black, planes.ry));
+    std::vector<uint8_t> b = f.dataAfter(0x10), r = f.dataAfter(0x13);
+    CHECK(b.size() == 15000 && r.size() == 15000);
+    if (b.size() != 15000 || r.size() != 15000) continue;
+    long same = 0, colour = 0, black = 0;
+    for (int y = 0; y < 300; y++)
+      for (int x = 0; x < 400; x++) {
+        TriColor c = modelPanel(b, r, x, y);
+        same += c == planes.get(x, y);
+        colour += c == TRI_COLOR;
+        black += c == TRI_BLACK;
+      }
+    if (inv) {
+      CHECK(black == 0);                     // no text survives
+      CHECK(colour == 120000 - 160 * 16);    // everything but the colour title
+    } else {
+      CHECK(same == 120000);
+    }
+  }
+}
+
 static const RefreshPolicy TRI{true, 180000, 0, 0, 24UL * 3600 * 1000};
 static const RefreshPolicy BW{false, 5000, 20, 30UL * 60 * 1000, 0};
 
@@ -536,6 +665,11 @@ int main() {
   test_init_timeout();
   test_service_during_refresh();
   test_planes();
+  test_probe_ff_fallback();
+  test_planes_diag();
+  test_calibration(true);
+  test_calibration(false);
+  test_red_screen_model();
   test_policy();
   test_coalescing();
   test_boot_handoff();

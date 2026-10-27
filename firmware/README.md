@@ -227,8 +227,10 @@ build_flags =
 诊断行都以 `DIAG ` 开头，和 `OK`/`ERR`/`READY` 互不干扰（电脑端会忽略不认识的行），已有消息的字段和含义都没有改。
 
 ```
-DIAG epd probe cmd=0x2F reads=0x01,0x01,0x01 rule=0x01->v2_new,else->v2_old
+DIAG epd probe cmd=0x2F reads=0x01,0x01,0x01 rule=0x01->v2_new,else->v2_old basis=read_0x01
+DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback note=0xFF_same_as_undriven_DIN
 DIAG epd config profile=auto_v2 path=v2_new ry_invert=1 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000
+DIAG epd planes path=v2_new black_cmd=0x24 black_ink_px=21530 ry_cmd=0x26 ry_invert=1 ry_color_px=812 ry_sent_zero_bits=119188 ry_sent_one_bits=812
 DIAG epd refresh done path=v2_new busy_ms=15210 total_ms=16480
 DIAG epd warn refresh_fast busy_ms=3 (expected ~15000)
 DIAG epd fault busy_timeout stage=refresh waited_ms=45000 path=v2_new; refresh stopped until reboot
@@ -236,9 +238,15 @@ DIAG epd fault probe_unstable reads=0x01,0xFF,0x01 path=none; refresh stopped un
 DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 ```
 
+- `probe` 的 `basis`：`read_0x01` 表示读到 `0x01`，按厂商规则走新路径；`else_fallback` 表示没读到 `0x01`，旧路径只是厂商规则的 else 兜底，**不是型号识别**。`0xFF` 和 DIN 没有被驱动时读到的值相同，所以额外标注 `note=`。
+- `planes`：每次刷新前实际送出的位数。`black_ink_px` 是黑平面的 0 位数，`ry_color_px` 是画面要求的红/黄像素数，`ry_sent_zero_bits`/`ry_sent_one_bits` 是红/黄平面实际发出的 0/1 位数（反相后）。它只说明发出了什么，不说明屏幕显示了什么。
 - `refresh_fast`：BUSY 很快就释放了，通常说明 BUSY 引脚没有跟着屏幕变化，或者选错了路径。这只是警告，不算故障。
 - `busy_timeout` 的 `stage` 可能是 `init`、`swreset`、`power_on`、`refresh`、`power_off`。
 - 开机时的 `probe`/`config` 行会出现在 `READY` 之前。
+
+### 9.5a 诊断构建 `waveshare_esp32_42tri_calib`
+
+这是为“整屏红色、没有图文”准备的单次复测目标，**不是默认配置**：固定走 `v2_old`，`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`），开机画面换成三条竖色块（黑 | 红/黄 | 白）和黑字标签（`EPD_TRI_TEST_PATTERN=1`，见 `src/tri_calib.h`），仪表盘不变。期望的字节、日志、判读和停止条件见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)。
 
 ### 9.6 颜色
 
@@ -253,7 +261,7 @@ DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o test_tri && ./test_tri
 ```
 
-测试用一块模拟屏幕解码软件 SPI、回应 `0x2F` 并驱动 BUSY，覆盖以下内容：三条路径各自的命令序列、平面寄存器和 RY 极性；指定路径时不读回；读回结果不一致时报故障且不发送任何数据；BUSY 卡住时在超时内报故障，之后不再尝试；整个刷新过程中串口服务间隔不超过 1 ms、两次服务之间最多发送 51 个 SPI 字节；刷新策略（三色永远全刷、间隔从刷新结束算起、24 h 保底、故障后停止、黑白版行为不变）；模拟 1 小时的数据合并和节流；开机交接（用和 `main.cpp` 相同的 `RefreshScheduler` 驱动开机全刷和主循环）：开机画面刷新期间收到的多条 stats 只保留最后一条，主机随后断开时，在开机画面刷新完成满 180 s 时全刷显示这条 stats 并标记 OFFLINE，不会拖到 24 h 保底刷新。
+测试用一块模拟屏幕解码软件 SPI、回应 `0x2F` 并驱动 BUSY，覆盖以下内容：三条路径各自的命令序列、平面寄存器和 RY 极性；指定路径时不读回；读回结果不一致时报故障且不发送任何数据；BUSY 卡住时在超时内报故障，之后不再尝试；整个刷新过程中串口服务间隔不超过 1 ms、两次服务之间最多发送 51 个 SPI 字节；刷新策略（三色永远全刷、间隔从刷新结束算起、24 h 保底、故障后停止、黑白版行为不变）；模拟 1 小时的数据合并和节流；读回 `0xFF` 时日志标为兜底而不是识别；`planes` 诊断行的计数与线上解码出的位数一致；校准图在两种极性下送出的 `0x10`/`0x13` 逐字节符合手写期望；在“`0x13` 中 0=着色”的假设模型下，`ry_invert=1` 会把白底黑字变成整屏着色（只是模型，不是实屏证据）；开机交接（用和 `main.cpp` 相同的 `RefreshScheduler` 驱动开机全刷和主循环）：开机画面刷新期间收到的多条 stats 只保留最后一条，主机随后断开时，在开机画面刷新完成满 180 s 时全刷显示这条 stats 并标记 OFFLINE，不会拖到 24 h 保底刷新。
 
 ### 9.8 限制
 
