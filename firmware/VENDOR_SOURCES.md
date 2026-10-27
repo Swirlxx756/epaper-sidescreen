@@ -1,6 +1,8 @@
 # 三色驱动的厂商来源
 
-`src/epd_tri.cpp` 是按微雪（Waveshare）公开驱动重新实现的命令时序，没有直接拷贝厂商源文件。下表列出每一处行为对应的厂商代码。
+`src/epd_tri.cpp`（4.2 寸三色屏驱动）按微雪（Waveshare）公开驱动重新实现了命令时序，没有直接拷贝厂商源文件。本文是查证用的来源表：第 1 节列来源，第 2 节说明每个行为对应哪份厂商代码，第 3、4 节说明与厂商不一致的地方。只想用固件的话，看 [`README.md`](README.md) 第 9 节即可。
+
+名词：**路径**是驱动使用的一套命令（`v2_new`、`v2_old`、`bc_v1`）；**RY 平面**是红/黄色那一层图像数据；**BUSY** 是屏幕忙信号。
 
 ## 1. 来源
 
@@ -10,7 +12,7 @@
 | **GH-BC** | 同仓库 `RaspberryPi_JetsonNano/c/lib/e-Paper/EPD_4in2bc.c` | 同上提交 | 同上 |
 | **GH-PY** | 同仓库 `RaspberryPi_JetsonNano/python/lib/waveshare_epd/epd4in2b_V2.py` | 同上提交 | 同上 |
 | **GH-ARD** | 同仓库 `Arduino/epd4in2b_V2/epd4in2b_V2.cpp`、`epdif.cpp`（Copyright Waveshare, Nov 25 2020） | 同上提交 | 同上 |
-| **ESP32-PKG** | 微雪 E-Paper ESP32 Driver Board 官方示例包 `esp32-waveshare-epd`：`EPD_4in2b_V2.cpp`、`EPD_4in2b_V2_old.cpp`、`EPD_4in2bc.cpp`、`DEV_Config.cpp` | 本轮**没有**读取该包；引用的是仓库内已有的逐行核查记录 `docs/local-demo-review.md`（P-12）。官方下载入口在微雪 Wiki 的 E-Paper ESP32 Driver Board 页面 | 同上（微雪示例） |
+| **ESP32-PKG** | 微雪 E-Paper ESP32 Driver Board 官方示例包 `esp32-waveshare-epd`：`EPD_4in2b_V2.cpp`、`EPD_4in2b_V2_old.cpp`、`EPD_4in2bc.cpp`、`DEV_Config.cpp` | 本轮**没有**读取该包；只引用仓库内已有的逐行核查记录 `docs/local-demo-review.md`（P-12）。官方下载入口在微雪 Wiki 的 E-Paper ESP32 Driver Board 页面 | 同上（微雪示例） |
 | **WIKI** | 微雪 Wiki “4.2inch e-Paper Module (B) Manual”，<https://www.waveshare.com/wiki/4.2inch_e-Paper_Module_(B)_Manual> | 2026-10-28 访问 | — |
 
 ## 2. 行为与依据
@@ -48,11 +50,11 @@
 
 两种写法各自是自洽的：反相时“全白”对应 `0x00`，不反相时对应 `0xFF`。本固件只保留一份平面数据，发送时统一按同一个开关处理，所以不会出现“图像反相、背景不反相”的情况。
 
-默认值取 `1`（反相），理由是厂商 ESP32 主线文件 `EPD_4in2b_V2.cpp` 和 GitHub 上的两种参考实现（C、Python）都这样写。这只是选择了来源，**没有在实物上验证**。如果走 v2_old 路径时红/黄区域和白底颠倒，就把开关设为 `0`。固件不会根据 `_old` 文件名自动切换，也不会自动尝试另一种极性。
+默认值取 `1`（反相），理由是厂商 ESP32 主线文件 `EPD_4in2b_V2.cpp` 和 GitHub 上的两种参考实现（C、Python）都这样写。这只是选择了来源，**没有在实物上验证**。走 v2_old 路径时红/黄区域和白底颠倒，就把开关设为 `0`。固件不会根据 `_old` 文件名自动切换，也不会自动尝试另一种极性。
 
 ### 3.1 实物反馈后的对照（P-20 → P-21）
 
-P-20 实测走的是 `v2_old`、`ry_invert=1`（读回 `0xFF` ×3，属于 else 兜底），用户反馈“整屏红色，没有图文”。白底时 RY 平面全是 `0xFF`，反相后 `0x13` 几乎全部送出 `0x00`。同样使用 `0x04`/`0x00 0F`/`0x10`/`0x13`/`0x12` 旧命令集的 `EPD_4in2bc` 和 `EPD_4in2b_V2_old` 都以 `0xFF` 作为 `0x13` 的白色清屏值。按它们的约定，这组字节恰好对应整屏着色，与反馈一致。这只是推断，**默认值没有改**；单次复测方案和诊断 env `waveshare_esp32_42tri_calib` 见 `docs/tricolor-red-screen-diagnosis.md`。
+P-20 实测走的是 `v2_old`、`ry_invert=1`（读回 `0xFF` ×3，属于 else 兜底），用户反馈“整屏红色，没有图文”。白底时 RY 平面全是 `0xFF`，反相后 `0x13` 几乎全部送出 `0x00`。同样使用 `0x04`/`0x00 0F`/`0x10`/`0x13`/`0x12` 旧命令集的 `EPD_4in2bc` 和 `EPD_4in2b_V2_old` 都以 `0xFF` 作为 `0x13` 的白色清屏值。按它们的约定，这组字节恰好对应整屏着色，与反馈一致。这只是推断，**默认值没有改**，实屏结果也未确认；单次复测方案和诊断 env `waveshare_esp32_42tri_calib` 见 `docs/tricolor-red-screen-diagnosis.md`。
 
 ## 4. 与厂商实现的差异
 
