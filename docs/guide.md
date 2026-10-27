@@ -641,7 +641,7 @@ schtasks /Delete /TN "EpaperHost" /F
      "ccusage_cmd": "C:/Users/你的用户名/AppData/Roaming/npm/ccusage.cmd"
      ```
 
-     JSON 里反斜杠要写两个 `\`，或者像上面一样用正斜杠。
+     JSON 里反斜杠要写两个 `\\`，或者像上面一样用正斜杠。
   5. 用 ccusage 时，可以先手动试：`ccusage blocks --active --json`。
   数据源的完整说明见 [`host/README.md`](../host/README.md)。
 - **只有 `Block left` 是 `--`**：当前没有活跃的 5 小时块，正常。
