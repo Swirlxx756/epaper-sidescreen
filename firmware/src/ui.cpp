@@ -36,6 +36,7 @@ static void (*s_poll)() = nullptr;
 
 #if EPD_TRICOLOR
 #include "epd_tri.h"
+#include "tri_calib.h"
 #include "tri_planes.h"
 
 // Adafruit_GFX target backed by the two vendor-format planes (2 x 15000 B).
@@ -283,6 +284,26 @@ static void drawBoot() {
 #endif
 }
 
+#if EPD_TRICOLOR
+// Diagnostic build only (EPD_TRI_TEST_PATTERN=1): replaces the boot screen
+// with three byte-aligned bands (src/tri_calib.h) and black labels.
+static void drawCalibration() {
+  const Theme& t = theme();
+  using namespace tricalib;
+  draw(display.planes);
+  EpdTriPath p = epd.path();
+  bool inv = p == TRI_PATH_V2_NEW || (p == TRI_PATH_V2_OLD && EPD_TRI_V2_OLD_RY_INVERT);
+  textCenter(t.value, display.width() / 2, 28,
+             String("CALIBRATION  path ") + EpdTri::pathName(p) + "  ry_invert " + (inv ? "1" : "0"));
+  int16_t base = BAND_BOTTOM + 8 + ascent(t.value);
+  textCenter(t.value, BAND1_X + BAND_W / 2, base, "1 BLACK");
+  textCenter(t.value, BAND2_X + BAND_W / 2, base, "2 RED/YEL");
+  textCenter(t.value, BAND3_X + BAND_W / 2, base, "3 WHITE");
+  textCenter(t.label, display.width() / 2, base + ascent(t.label) + t.gap * 2,
+             "expected: black | red/yellow | white");
+}
+#endif
+
 // ---------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------
@@ -310,6 +331,8 @@ void render(const ViewState& view, bool /*full: always full*/) {
   display.fillScreen(GxEPD_WHITE);
   if (view.hasData) {
     drawDashboard(view);
+  } else if (EPD_TRI_TEST_PATTERN) {
+    drawCalibration();
   } else {
     drawBoot();
   }

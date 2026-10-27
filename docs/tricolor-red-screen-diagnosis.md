@@ -1,0 +1,171 @@
+# 4.2 寸三色屏“整屏红色、没有图文”：定位与单次复测方案（P-21）
+
+本文是 P-21 的定位结论和给员工 61Te 的复测交接。本任务没有接触硬件，下面所有“已证明”都只来自代码、厂商源码记录和 P-20 已审核的日志；**红屏是否解决，只能由复测和用户的文字反馈决定。**
+
+## 1. 输入证据（不扩大）
+
+来自 `docs/hardware-bringup-42tri.md`（P-20，提交 `54b4da8`）：
+
+| 编号 | 事实 |
+|---|---|
+| L1 | `DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF`，随后 `config profile=auto_v2 path=v2_old ry_invert=1` |
+| L2 | 两次 `refresh done path=v2_old busy_ms=22140 total_ms=23066`（开机画面、仪表盘），间隔约 180 s；期间 `OK` 正常 |
+| L3 | 用户文字反馈：整屏红色，没有图文 |
+
+厂商来源（`firmware/VENDOR_SOURCES.md` §1、`docs/local-demo-review.md` §3.5，均为既有记录，本任务没有重新下载厂商包）：
+
+| 来源 | 0x13 发送 | 0x13 清屏（全白）值 |
+|---|---|---|
+| ESP32-PKG `EPD_4in2b_V2.cpp` 旧路径、GH-C、GH-PY | `~ry` | `0x00` |
+| ESP32-PKG `EPD_4in2b_V2_old.cpp` 旧路径、GH-ARD | 原始 `ry` | `0xFF` |
+| ESP32-PKG `EPD_4in2bc.cpp`、GH-BC（同一套 `0x04`/`0x00 0F`/`0x10`/`0x13`/`0x12` 命令） | 原始 `ry` | `0xFF` |
+
+## 2. 逐层审查结果
+
+| 层 | 审查内容 | 结论 |
+|---|---|---|
+| 软件 SPI 写 | `writeByte`：每字节拉低 CS，SCK 低→放数据→SCK 高，MSB 先；命令 DC=0、数据 DC=1 | 与厂商 `EPD_SendData` 一致；命令能到达面板（L2 的 22 s BUSY 就是 `0x12` 生效的旁证） |
+| 读回与方向恢复 | `readByte`：DIN 改输入→8 个时钟采样→CS 抬起→DIN 改回输出；`probe` 为 DC=0 发 `0x2F`、等 50 ms、DC=1 读 | 与厂商一致，读完方向已恢复，后续写不受影响。三次 `0xFF` 不能区分“面板回 0xFF”和“DIN 无人驱动、读到高电平”，**只是厂商 else 兜底**。本次在日志里把这一点明确标出（见 §4） |
+| 失效策略 | 读值不一致→`probe_unstable` 故障，不发送任何数据 | 未改；L1 三次一致，所以没触发 |
+| 平面编码 | `TriPlanes`：1=白、0=着色；白底时两个平面都是 `0xFF`；每个像素只占一个平面 | 正确；UI 的黑字只写黑平面，红/黄只写 RY 平面 |
+| UI → 发送字节 | `ui::render` 先填白，再画开机画面/仪表盘，然后把 `planes.black` 送 `0x10`、`planes.ry` 送 `0x13` | 黑白图文确实到达 `0x10`；`0x13` 在 `ry_invert=1` 时逐字节取反后发送 |
+| 旧路径初始化/刷新/休眠 | `0x04`→等 BUSY→`0x00 0F`；`0x10`/`0x13`；`0x12`+100 ms；`0x71` 轮询；`0x50 F7`→`0x02`→`0x07 A5` | 与 GH-C 旧路径逐条一致 |
+
+### 关键推断（推断，不是实证）
+
+1. **当时实际发送的 `0x13` 几乎全是 `0x00`。** 这是确定性的代码事实：白底 RY 平面为 `0xFF`，`ry_invert=1` 取反后成为 `0x00`；只有画成红/黄的少量像素（开机标题、区段下划线）发出 `1`。新增测试 `test_planes_diag`、`test_red_screen_model` 直接对生产代码的发送序列核对了这一点。
+2. **按厂商 B/C 与 V2_old 的约定（`0x13` 清屏值 `0xFF`，即 0 表示着色），这组字节的预期画面恰好是“整屏红/黄、没有黑色图文”**（假设着色优先于黑色；若黑色优先，会看到红底黑字）。只有画成红色的少量像素会变白：开机画面是白色标题字，仪表盘只有两条 2 px 的白色下划线。L3 与此一致。
+3. 若面板按另一种约定（ESP32-PKG `EPD_4in2b_V2.cpp`：清屏值 `0x00`），同样的字节应显示白底黑字、红色标题，与 L3 不符。
+4. L2 的 22 s BUSY 在旧路径 `0x71` 轮询下出现了两次，说明面板执行了旧命令集的整屏刷新。若面板实际是新路径控制器（DIN 读回失败导致误判），它会在第一个平面命令处收到 `0x10`——厂商新路径正是用 `0x10` 进入深度休眠（`Sleep_new`），这与两次 22 s 刷新且画面变红很难对上。所以“新屏被误判成旧屏”被削弱，但**没有被排除**（我们不知道该状态下 BUSY 的具体行为）。
+
+由此得出的待验证假设：
+
+| 假设 | 内容 | 现有依据 | 状态 |
+|---|---|---|---|
+| **H1（首要）** | 面板用旧命令集，`0x13` 中 0 表示着色；`ry_invert=1` 把白底变成了全红 | 推断 1–3；三份旧命令集来源里有两份是原始 `ry` | 待复测 |
+| H2 | 面板其实是新路径控制器，`0xFF` 是 DIN 读回失败 | 只有 `0xFF` 不能确认旧路径这一点；推断 4 削弱了它 | 待复测排除 |
+| H3 | 黑平面数据没有正确送到（数据阶段损坏，或接触不良） | 没有正面证据；命令能执行 | 由校准图判断 |
+| H4 | 板卡开关档位或排线问题 | 没有证据；P-20 已提示可以检查 | 只在 H1–H3 都不成立时再考虑 |
+
+## 3. 已修复与未修复
+
+- **没有修改默认值**。`EPD_TRI_V2_OLD_RY_INVERT` 默认仍是 `1`，`EPD_TRI_PROFILE` 默认仍是 `auto_v2`。H1 没有经过实屏验证，所以不在默认构建里换极性。
+- 本任务交付的是一个**修复候选兼诊断目标**：env `waveshare_esp32_42tri_calib`（见 §5），相对 P-20 的运行只改了一个变量：`0x13` 改发原始 `ry`。
+
+## 4. 新增诊断（只在 `DIAG` 行和诊断构建中出现）
+
+1. 读回判定依据：`probe` 行末尾新增 `basis=`：
+   - `basis=read_0x01`：读到 `0x01`，按厂商规则走新路径；
+   - `basis=else_fallback`：没有读到 `0x01`，旧路径只是厂商 else 兜底，**不是识别结果**；读值为 `0xFF` 时再加 `note=0xFF_same_as_undriven_DIN`。
+
+   例：`DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback note=0xFF_same_as_undriven_DIN`
+2. 每次刷新都会输出一行，统计实际送出的位：
+   `DIAG epd planes path=v2_old black_cmd=0x10 black_ink_px=N ry_cmd=0x13 ry_invert=0 ry_color_px=M ry_sent_zero_bits=Z ry_sent_one_bits=O`
+   - `black_ink_px`：黑平面实际发出的 0 位数（黑色像素）；
+   - `ry_color_px`：画面要求的红/黄像素数；
+   - `ry_sent_zero_bits` / `ry_sent_one_bits`：`0x13`/`0x26` 实际发出的 0/1 位数。`ry_invert=1` 时 `zero = 120000 − ry_color_px`。
+   这一行只说明发出了哪些字节，不说明屏幕显示了什么。
+3. 校准图（`EPD_TRI_TEST_PATTERN=1`，只在诊断构建中启用）：开机画面换成三条按字节对齐的竖条，仪表盘不变。
+
+   | 区域 | x | y | 黑平面字节 | RY 平面（帧内） | `ry_invert=0` 时送出的 `0x13` |
+   |---|---|---|---|---|---|
+   | 条 1 黑 | 8–135（第 1–16 列字节） | 40–219 | `0x00` | `0xFF` | `0xFF` |
+   | 条 2 红/黄 | 136–263（第 17–32 列字节） | 40–219 | `0xFF` | `0x00` | `0x00` |
+   | 条 3 白（2 px 黑框） | 264–391（第 33–48 列字节） | 40–219 | 框内 `0xFF`，边列 `0x3F`/`0xFC` | `0xFF` | `0xFF` |
+   | 其余（白底、文字） | — | — | 白 `0xFF`，文字为黑 | `0xFF` | `0xFF` |
+
+   顶部是一行黑字 `CALIBRATION  path v2_old  ry_invert 0`，条下方是黑字标签 `1 BLACK`、`2 RED/YEL`、`3 WHITE` 和 `expected: black | red/yellow | white`。色块本身的预期计数：`ry_color_px=23040`、`ry_sent_zero_bits=23040`；`black_ink_px` = 24256 + 文字像素，因此会略大于 24256。
+
+## 5. 单次复测方案（交给 61Te）
+
+### 5.1 实验内容
+
+- **验证假设**：H1。同时用校准图区分 H2/H3。
+- **唯一变量**：`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`）。为了让路径和 P-20 运行完全相同，路径固定为 P-20 实际使用的 `v2_old`（`EPD_TRI_PROFILE=2`），因此本次不做 `0x2F` 读回。初始化、刷新、休眠的字节序列与 P-20 相同。
+- **厂商依据**：ESP32-PKG `EPD_4in2b_V2_old.cpp:295`、GH-ARD `Display_old()` 发原始 `ry`；同命令集的 `EPD_4in2bc.cpp:216` 也是原始 `ry`，清屏值为 `0xFF`。
+- **不做**：不试 `v2_new`/`bc_v1`，不改复位时长，不缩短 180 s 间隔，不轮刷，不要照片。
+
+### 5.2 命令（在本仓库工作区内，端口以现场枚举结果为准）
+
+```bash
+python -m platformio run -d firmware -e waveshare_esp32_42tri_calib                     # 编译
+python -m platformio run -d firmware -e waveshare_esp32_42tri_calib -t upload --upload-port COM3
+```
+
+上传后立刻用 P-20 的同一种方式抓开机日志：打开串口，复位一次，带时间戳记录约 90 s，不发送任何数据（不启动主机）。如果没有现成的包装器，可以把下面的脚本放在被忽略的 `.venv/` 下运行：
+
+```python
+import serial, time
+s = serial.Serial("COM3", 115200, timeout=0.5)
+s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False   # 复位一次
+end = time.time() + 90
+while time.time() < end:
+    line = s.readline().decode("utf-8", "replace").rstrip()
+    if line: print(time.strftime("%H:%M:%S"), line, flush=True)
+```
+
+### 5.3 期望日志（全部满足才算日志正常）
+
+```
+DIAG epd config profile=v2_old path=v2_old ry_invert=0 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000
+READY epaper-sidescreen v1 WS42TRI 400x300
+DIAG epd planes path=v2_old black_cmd=0x10 black_ink_px=<略大于24256> ry_cmd=0x13 ry_invert=0 ry_color_px=23040 ry_sent_zero_bits=23040 ry_sent_one_bits=96960
+DIAG epd refresh done path=v2_old busy_ms=<约22000，P-20 为 22140> total_ms=<约23000>
+```
+
+没有 `probe` 行是正常的，因为路径是固定的。
+
+### 5.4 请用户回答（只用文字，不要照片）
+
+刷新结束（约 25 s）后问用户：
+
+> 屏幕现在是哪一种？
+> A. 从左到右：黑色块、红（或黄）色块、带黑框的白色块，下面能看到黑色文字
+> B. 仍然整屏红色（或黄色），看不到色块和文字
+> C. 从左到右：红、白、红，看不到文字
+> D. 和刷新前比没有任何变化
+> E. 其他（请用文字描述）
+
+### 5.5 结果判读与后续
+
+| 结果 | 含义 | 下一步 |
+|---|---|---|
+| A | H1 成立：旧命令集面板，`0x13` 用原始 `ry`；黑平面和图文都能送到 | 可选：同一次烧录中启动主机，等开机画面刷新完成满 180 s 后出现仪表盘，再请用户确认“白底黑字，标题下有红/黄线”。然后另开修复任务，把默认值改为 `EPD_TRI_V2_OLD_RY_INVERT=0`（或把该 env 作为正式三色 env），并重跑模拟测试和构建 |
+| B | H1 不成立；发送的字节已按色块变化（看 `planes` 行），屏幕却没变 → 指向 H2 或 H3/H4 | **停止**。回报日志和用户回答。下一项候选实验是固定 `v2_new`（`EPD_TRI_PROFILE=2` 改成 `1`），但要单独派工和批准 |
+| C | 和 H1 的预测相反，而且原始红屏也无法由极性解释 | **停止**。先核对 `config` 行的 `ry_invert=0`，排除烧错固件；然后回报 |
+| D | 面板没有执行刷新，或者执行的不是这次的数据 | **停止**。回报 BUSY 时长；考虑 H2/H4 |
+| E 或部分符合（例如色块对、文字缺失） | 部分成立 | **停止**。原样回报 |
+
+### 5.6 停止条件（任何一条出现都立即停止，不再烧录其他配置）
+
+- 出现 `DIAG epd fault ...`、`DIAG display stopped` 或 `warn refresh_fast`；
+- `config` 行不是 `profile=v2_old path=v2_old ry_invert=0`；
+- `planes` 行的 `ry_color_px` 或 `ry_sent_zero_bits` 不是 23040；
+- 90 s 内没有 `refresh done`；
+- 用户回答不是 A。
+
+### 5.7 回退
+
+重新烧录现有默认构建，即 P-20 使用的同一配置：
+
+```bash
+python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload-port COM3
+```
+
+两次刷新之间仍需间隔 180 s，从上一次刷新完成算起；回退本身就是一次刷新。P-20 的整片 flash 备份按该任务记录保管，本实验不需要用它。
+
+## 6. 本任务的验证
+
+- 电脑端测试：`g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o test_tri && ./test_tri` → `250 checks, 0 failures`（P-18/P-19 原有用例全部保留）。新增用例：
+  - `test_probe_ff_fallback`：三次 `0xFF` 的日志必须标为 `else_fallback`，并带 `0xFF` 提示；读到 `0x01` 时不能出现 fallback；
+  - `test_planes_diag`：`planes` 行的计数等于测试从线上解码出的实际 0 位数（v2_old 两种极性，以及 v2_new）；
+  - `test_calibration`（两种极性）：按 §4 的表，逐字节核对送出的 `0x10`/`0x13`，期望值在测试里手写，不由实现推导；
+  - `test_red_screen_model`：H1 的模型复现，只说明“在该假设下，这组字节会是整屏着色、没有黑色”，**不是**实屏证据。
+- 构建（PlatformIO，espressif32 平台）：`waveshare_esp32_42tri`、`waveshare_esp32_42tri_calib`、`waveshare_esp32`、`esp32s3` 全部 SUCCESS。
+- JSON v1、`OK`/`ERR`、刷新期间的串口服务、有界故障、180 s 全刷间隔和“只显示最新快照”的调度都没有改动；相关用例仍然通过。
+
+## 7. 汇总
+
+- **已证明**（代码与测试层面）：P-20 运行中 `0x13` 几乎全部送出 `0x00`；UI 的黑白图文确实写进了 `0x10`；读回和方向恢复与厂商一致；`0xFF` 只是兜底。
+- **已修复**：读回判定依据和发送字节统计现在会写进日志，并补了校准诊断目标。显示问题本身尚未修复，默认值没有改。
+- **仍待实屏验证**：H1，也就是红屏的实际原因。要等 61Te 按 §5 复测，并拿到用户的文字回答。

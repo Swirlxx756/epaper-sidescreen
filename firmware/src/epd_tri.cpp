@@ -179,15 +179,20 @@ bool EpdTri::initPanel() {
   }
 }
 
-void EpdTri::sendPlane(uint8_t command, const uint8_t* plane, bool invert) {
+// Returns the number of 0 bits actually sent (for the DIAG planes line).
+uint32_t EpdTri::sendPlane(uint8_t command, const uint8_t* plane, bool invert) {
   hal_.service();
   cmd(command);
   hal_.write(p_.dc, true);
   const size_t row = WIDTH / 8;
+  uint32_t zeros = 0;
   for (size_t i = 0; i < PLANE_BYTES; i++) {
-    writeByte(invert ? (uint8_t)~plane[i] : plane[i]);
+    uint8_t b = invert ? (uint8_t)~plane[i] : plane[i];
+    writeByte(b);
+    for (uint8_t m = 0x80; m; m >>= 1) zeros += !(b & m);
     if ((i + 1) % row == 0) hal_.service();  // ~every 50 bytes
   }
+  return zeros;
 }
 
 void EpdTri::sleepPanel() {
@@ -250,7 +255,11 @@ bool EpdTri::begin() {
         return false;
       }
       path_ = first == 0x01 ? TRI_PATH_V2_NEW : TRI_PATH_V2_OLD;
-      logf("probe cmd=0x2F reads=%s rule=0x01->v2_new,else->v2_old", seen);
+      // basis=read_0x01: the panel answered as the vendor's new panel.
+      // basis=else_fallback: nothing confirmed the old path, it is only the
+      // vendor's else branch. 0xFF is also what an undriven (high) DIN reads.
+      logf("probe cmd=0x2F reads=%s rule=0x01->v2_new,else->v2_old basis=%s%s", seen,
+           first == 0x01 ? "read_0x01" : "else_fallback", first == 0xFF ? " note=0xFF_same_as_undriven_DIN" : "");
       break;
     }
   }
@@ -274,8 +283,16 @@ bool EpdTri::display(const uint8_t* black, const uint8_t* ry) {
   //   bc_v1:  0x10 black, 0x13  ry            (EPD_4IN2BC_Display)
   bool v2new = path_ == TRI_PATH_V2_NEW;
   bool inv = v2new || (path_ == TRI_PATH_V2_OLD && cfg_.v2OldRyInvert);
-  sendPlane(v2new ? 0x24 : 0x10, black, false);
-  sendPlane(v2new ? 0x26 : 0x13, ry, inv);
+  uint8_t bCmd = v2new ? 0x24 : 0x10, rCmd = v2new ? 0x26 : 0x13;
+  uint32_t bZeros = sendPlane(bCmd, black, false);
+  uint32_t rZeros = sendPlane(rCmd, ry, inv);
+  // What the frame asked for vs. the bits that went out. Says nothing about
+  // what the panel shows; it lets a screen report be matched to the bytes.
+  const uint32_t px = (uint32_t)WIDTH * HEIGHT;
+  logf("planes path=%s black_cmd=0x%02X black_ink_px=%lu ry_cmd=0x%02X ry_invert=%d ry_color_px=%lu "
+       "ry_sent_zero_bits=%lu ry_sent_one_bits=%lu",
+       pathName(path_), bCmd, (unsigned long)bZeros, rCmd, inv ? 1 : 0,
+       (unsigned long)(inv ? px - rZeros : rZeros), (unsigned long)rZeros, (unsigned long)(px - rZeros));
 
   uint32_t t1 = hal_.ms();
   if (v2new) {

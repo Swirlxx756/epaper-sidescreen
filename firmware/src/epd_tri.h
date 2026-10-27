@@ -93,7 +93,7 @@ class EpdTri {
   bool busyNow();
   bool waitIdle(const char* stage, uint32_t timeoutMs);
   bool initPanel();
-  void sendPlane(uint8_t command, const uint8_t* plane, bool invert);
+  uint32_t sendPlane(uint8_t command, const uint8_t* plane, bool invert);
   void sleepPanel();
   void fail(EpdTriFault f, const char* detail);
   void logf(const char* fmt, ...);

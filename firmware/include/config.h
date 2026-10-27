@@ -120,6 +120,14 @@
 #define EPD_TRI_ALERT_PCT 90
 #endif
 
+// Diagnostic build only: 1 = boot screen is the calibration frame
+// (src/tri_calib.h, three bands black | red/yellow | white) instead of the
+// normal boot text. The dashboard is unchanged. See env
+// waveshare_esp32_42tri_calib and docs/tricolor-red-screen-diagnosis.md.
+#ifndef EPD_TRI_TEST_PATTERN
+#define EPD_TRI_TEST_PATTERN 0
+#endif
+
 #if EPD_PANEL == PANEL_WS42_TRI
 static_assert(EPD_TRI_MIN_REFRESH_MS >= 60000UL, "three-colour refresh gap must be >= 60 s");
 static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE must be 0..3");
