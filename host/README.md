@@ -58,7 +58,7 @@ python epaper_host.py -v                 输出调试日志
 python epaper_host.py --log host.log     日志同时写入文件
 ```
 
-也可以直接双击 `run_host.bat`。程序出错退出时，窗口会停住，方便查看错误信息。命令行参数可以直接加在后面，例如 `run_host.bat --port COM5`。
+也可以直接双击 `run_host.bat`。程序出错退出时，窗口会停住，方便查看错误信息。用批处理时，Ctrl+C 后 cmd 会询问 `Terminate batch job (Y/N)?`（选 `Y`）；`--once` 非零退出也会 `pause` 停在 `Press any key`，需要直接读取 0/2/130 退出码时请改用 `python epaper_host.py ...`。命令行参数可以直接加在后面，例如 `run_host.bat --port COM5`。
 
 - **端口发现**：只枚举系统报告的端口、VID:PID 和描述，不打开或发送探测数据。VID `303A` / `1A86` / `10C4` 或 CH343 等名称仅是 USB 候选提示，不能证明 MCU、板卡或屏幕型号。只有一个候选才自动选择；多个候选时不发送，要求 `--port`（与旧版按 VID 优先级选取的行为不同）。自动模式每次重连重新枚举，可恢复拔插后的 COM 号变化，每次最多打开一个唯一候选。显式 `--port` 或配置 `port` 时只重连指定端口；这种情况下端口号改变需用新端口重启。
 - **三层状态**：`serial port opened` 仅表示串口句柄打开；`protocol response received` 表示收到 READY/OK/ERR；`OK` 仅表示消息接收，**不表示实际画面已显示**。ERR 明确记录为协议错误。实际画面必须后续人工联调确认。
