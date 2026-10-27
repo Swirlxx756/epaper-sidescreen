@@ -212,6 +212,10 @@ void setup() {
     sched.policy = {false, MIN_REFRESH_MS, FULL_REFRESH_EVERY, FULL_REFRESH_MS, 0};
   }
   ui::begin(pollSerial);
+#if EPD_PANEL == PANEL_WS42_TRI
+  // Tells the production build (test_pattern=0) from the calibration build.
+  Serial.printf("DIAG fw version=%s test_pattern=%d\n", FW_VERSION, EPD_TRI_TEST_PATTERN);
+#endif
   Serial.printf("READY %s %s %s %dx%d\n", FW_NAME, FW_PROTO, ui::panelName(), ui::width(), ui::height());
 
   // Boot screen (full refresh). Stats received while it is on the panel are
