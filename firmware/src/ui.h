@@ -11,7 +11,13 @@ const char* panelName();
 int width();
 int height();
 
+// Three-colour panels: every refresh is a full refresh (no partial path).
+bool fullRefreshOnly();
+// Driver gave up (BUSY timeout / undecidable read-back); stop refreshing.
+bool faulted();
+
 // Draw `view`. full=true: full refresh (slow, clears ghosting), else partial.
+// Ignored on three-colour panels (always full).
 void render(const ViewState& view, bool full);
 
 }  // namespace ui

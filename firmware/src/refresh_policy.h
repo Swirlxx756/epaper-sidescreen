@@ -1,0 +1,88 @@
+#pragma once
+// When to refresh the panel. Pure logic (no Arduino) so it can be tested on
+// the host, see test/native.
+
+#include <stdint.h>
+
+enum RefreshKind : uint8_t { REFRESH_NONE = 0, REFRESH_PARTIAL, REFRESH_FULL };
+
+struct RefreshPolicy {
+  bool fullOnly;           // three-colour: every refresh is a full refresh
+  uint32_t minIntervalMs;  // measured from the end of the previous refresh
+  int fullEvery;           // B/W: full refresh after N partial ones
+  uint32_t fullMs;         // B/W: full refresh at least this often
+  uint32_t maxIdleMs;      // refresh even if unchanged after this long (0 = never)
+};
+
+struct RefreshState {
+  uint32_t lastDoneMs = 0;  // millis() when the previous refresh finished
+  uint32_t lastFullMs = 0;
+  int partialCount = 0;
+  bool dashboardShown = false;
+};
+
+// changed: what should be shown differs from what is shown.
+// forceFull: host sent full_refresh. faulted: driver gave up.
+inline RefreshKind decideRefresh(const RefreshPolicy& p, const RefreshState& s, uint32_t now, bool changed,
+                                 bool forceFull, bool hasData, bool faulted) {
+  if (faulted) return REFRESH_NONE;
+  bool stale = p.maxIdleMs && now - s.lastDoneMs >= p.maxIdleMs;
+  if (!changed && !forceFull && !stale) return REFRESH_NONE;
+  if (now - s.lastDoneMs < p.minIntervalMs) return REFRESH_NONE;
+  if (p.fullOnly) return REFRESH_FULL;
+  bool full = forceFull || stale || (hasData && !s.dashboardShown) || s.partialCount >= p.fullEvery ||
+              now - s.lastFullMs >= p.fullMs;
+  return full ? REFRESH_FULL : REFRESH_PARTIAL;
+}
+
+// Call after the refresh returned; `doneMs` is millis() at that point.
+inline void noteRefresh(RefreshState& s, RefreshKind k, uint32_t doneMs, bool hasData) {
+  s.lastDoneMs = doneMs;
+  if (k == REFRESH_FULL) {
+    s.partialCount = 0;
+    s.lastFullMs = doneMs;
+  } else {
+    s.partialCount++;
+  }
+  if (hasData) s.dashboardShown = true;
+}
+
+// Offline is judged from message arrival only, independent of refreshes.
+inline bool isOnline(uint32_t lastMsgMs, uint32_t now, uint32_t timeoutMs) {
+  return lastMsgMs != 0 && now - lastMsgMs < timeoutMs;
+}
+
+// Snapshot bookkeeping shared by the boot refresh and the loop. `render`
+// may serve serial (and so change the live view) while the panel is busy;
+// only the snapshot actually drawn is recorded as shown, so anything that
+// arrives meanwhile stays pending for the next allowed refresh.
+//   View: copyable, has `hasData` and `signature()` returning Sig.
+template <class View, class Sig>
+struct RefreshScheduler {
+  RefreshPolicy policy{};
+  RefreshState state;
+  Sig shownSig{};
+  bool forceFull = false;  // set by the protocol on full_refresh
+
+  // Boot screen: unconditional full refresh (skipped if the driver faulted).
+  template <class Render, class Clock>
+  void boot(const View& live, bool faulted, Render render, Clock clock) {
+    View snap = live;
+    if (!faulted) render(snap, REFRESH_FULL);
+    shownSig = snap.signature();
+    noteRefresh(state, REFRESH_FULL, clock(), snap.hasData);
+  }
+
+  template <class Render, class Clock>
+  RefreshKind tick(const View& live, uint32_t now, bool faulted, Render render, Clock clock) {
+    View snap = live;
+    Sig sig = snap.signature();
+    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, snap.hasData, faulted);
+    if (kind == REFRESH_NONE) return kind;
+    forceFull = false;  // a full_refresh arriving during render stays pending
+    render(snap, kind);
+    shownSig = sig;
+    noteRefresh(state, kind, clock(), snap.hasData);
+    return kind;
+  }
+};

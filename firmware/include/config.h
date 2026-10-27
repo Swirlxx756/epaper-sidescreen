@@ -7,6 +7,8 @@
 #define PANEL_GDEY042T81 1  // 4.2"  400x300  B/W  (Waveshare 4.2" V2, SSD1683)  [default]
 #define PANEL_GDEY029T94 2  // 2.9"  296x128  B/W  (Waveshare 2.9" V2, SSD1680)
 #define PANEL_GDEY075T7  3  // 7.5"  800x480  B/W  (Waveshare 7.5" V2, UC8179)
+#define PANEL_WS42_TRI   4  // 4.2"  400x300  black/white + red/yellow, Waveshare 4.2" (B)/(C)
+                            // own driver (src/epd_tri.cpp), env waveshare_esp32_42tri
 
 #ifndef EPD_PANEL
 #define EPD_PANEL PANEL_GDEY042T81
@@ -50,7 +52,7 @@
 #error "Unknown board: build with -DBOARD_WAVESHARE_ESP32 or -DBOARD_ESP32S3 (use a platformio.ini env)"
 #endif
 
-#define EPD_MISO -1  // e-paper is write-only
+#define EPD_MISO -1  // B/W panels: write-only (three-colour reads back on DIN, see below)
 
 // Reset pulse in ms. Waveshare boards/HATs with the "clever" reset circuit
 // need a short pulse (2). Try 10 if a bare panel does not wake up.
@@ -68,6 +70,60 @@
 #define FULL_REFRESH_EVERY   20         // full refresh after N partial ones
 #define FULL_REFRESH_MS      (30UL * 60UL * 1000UL)
 #define OFFLINE_TIMEOUT_MS   60000UL    // no valid message for this long -> OFFLINE
+
+// =====================================================================
+//  4. Three-colour 4.2" (EPD_PANEL == PANEL_WS42_TRI) — see README §9
+// =====================================================================
+// Vendor code path:
+//   0 = auto_v2 (default): Waveshare EPD_4in2b_V2 rule — send 0x2F, read one
+//       byte back on DIN; 0x01 -> v2_new, anything else -> v2_old. Only picks
+//       between those two V2 paths; it does not identify the model or the
+//       third colour, and nothing is retried with another waveform.
+//   1 = v2_new  2 = v2_old  3 = bc_v1 (4.2" B/C V1, EPD_4in2bc; never auto)
+#ifndef EPD_TRI_PROFILE
+#define EPD_TRI_PROFILE 0
+#endif
+// v2_old only. The two vendor copies disagree: EPD_4in2b_V2 sends ~ry (1,
+// default, also the vendor's Raspberry Pi C/Python drivers) and
+// EPD_4in2b_V2_old / the vendor Arduino driver send ry unchanged (0).
+// Set 0 if red/yellow areas come out inverted on a v2_old panel.
+#ifndef EPD_TRI_V2_OLD_RY_INVERT
+#define EPD_TRI_V2_OLD_RY_INVERT 1
+#endif
+// Reset low pulse; 0 = vendor value for the path (V2 2 ms, B/C V1 200 ms).
+#ifndef EPD_TRI_RESET_LOW_MS
+#define EPD_TRI_RESET_LOW_MS 0
+#endif
+// auto_v2: number of identical 0x2F reads required (vendor reads once).
+// Disagreeing reads -> fault "probe_unstable", no refresh, set a profile.
+#ifndef EPD_TRI_PROBE_READS
+#define EPD_TRI_PROBE_READS 3
+#endif
+// BUSY bounds. Vendor spec: full refresh ~15 s.
+#ifndef EPD_TRI_BUSY_TIMEOUT_MS
+#define EPD_TRI_BUSY_TIMEOUT_MS 5000UL      // reset / power on / power off
+#endif
+#ifndef EPD_TRI_REFRESH_TIMEOUT_MS
+#define EPD_TRI_REFRESH_TIMEOUT_MS 45000UL  // refresh (3x the 15 s spec)
+#endif
+// Gap from the END of one refresh to the start of the next. Vendor wiki:
+// "refresh interval at least 180s"; never below 60 s.
+#ifndef EPD_TRI_MIN_REFRESH_MS
+#define EPD_TRI_MIN_REFRESH_MS 180000UL
+#endif
+// Vendor wiki: refresh three-colour panels at least once every 24 h.
+#ifndef EPD_TRI_MAX_IDLE_MS
+#define EPD_TRI_MAX_IDLE_MS (24UL * 60UL * 60UL * 1000UL)
+#endif
+// Bars at or above this percentage are drawn in the third colour.
+#ifndef EPD_TRI_ALERT_PCT
+#define EPD_TRI_ALERT_PCT 90
+#endif
+
+#if EPD_PANEL == PANEL_WS42_TRI
+static_assert(EPD_TRI_MIN_REFRESH_MS >= 60000UL, "three-colour refresh gap must be >= 60 s");
+static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE must be 0..3");
+#endif
 
 #define FW_NAME    "epaper-sidescreen"
 #define FW_PROTO   "v1"
