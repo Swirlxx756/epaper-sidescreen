@@ -149,6 +149,48 @@ class LinkTests(unittest.TestCase):
             self.assertFalse(self.link.connect())
         self.assertEqual(s.closed, 1)
 
+    def test_auto_reconnect_reenumerates_changed_com_number(self):
+        self.link.fixed_port = None
+        ports = [SimpleNamespace(device="COM_A", vid=0x1A86,
+                                 description="USB serial", manufacturer="USB")]
+        with patch.object(host, "list_ports", SimpleNamespace(comports=lambda: ports)):
+            self.assertTrue(self.link.connect())
+            old, reader = self.serials[-1], self.link._reader
+            self.assertEqual(old.port, "COM_A")
+            old.rx.put(OSError("USB unplugged"))
+            eventually(lambda: not self.link.connected)
+            ports[0].device = "COM_B"
+            self.assertTrue(self.link.connect())
+        self.assertIsNone(self.link.fixed_port)
+        self.assertEqual([s.port for s in self.serials], ["COM_A", "COM_B"])
+        self.assertFalse(old.is_open)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(self.link.wait_response(1, after_ok=0))
+
+    def test_explicit_port_does_not_follow_auto_candidate(self):
+        with patch.object(host, "find_port", return_value="COM_B") as discover:
+            self.assertTrue(self.link.connect())
+            self.link.close()
+            self.assertTrue(self.link.connect())
+        discover.assert_not_called()
+        self.assertEqual([s.port for s in self.serials], ["COM_TEST", "COM_TEST"])
+
+    def test_serial_write_timeout_marks_failed_and_recovers(self):
+        from serial import SerialException, SerialTimeoutException
+
+        self.assertTrue(self.link.connect())
+        old, reader = self.serials[-1], self.link._reader
+        with patch.object(host.serial, "SerialException", SerialException), patch.object(
+            old, "write", side_effect=SerialTimeoutException("write timeout during refresh")
+        ), self.assertLogs(host.log, level="WARNING") as logs:
+            self.assertFalse(self.link.send({"v": 1, "type": "stats"}))
+        self.assertIn("reconnect scheduled", " ".join(logs.output))
+        self.assertFalse(self.link.connected)
+        self.assertTrue(self.link.connect())
+        self.assertFalse(old.is_open)
+        self.assertFalse(reader.is_alive())
+        self.assertTrue(self.link.wait_response(1, after_ok=0))
+
     def test_protocol_error_noise_and_bounded_rx_recovery(self):
         self.respond = False
         self.link.connect()
@@ -219,6 +261,30 @@ class MainTests(unittest.TestCase):
         self.assertEqual([m["type"] for m in s.writes], ["ping", "stats"])
         self.assertEqual(s.baudrate, 9600)
         self.assertFalse(s.is_open)
+
+    def test_once_interrupted_during_token_wait_exits_130(self):
+        for args in (["--dry-run", "--once"], ["--once", "--port", "COM_TEST"]):
+            with self.subTest(args=args):
+                tok = self.token()
+                tok.wait_first.side_effect = KeyboardInterrupt
+                with patch.object(host, "TokscaleSource", return_value=tok), patch.object(host, "Link") as link:
+                    self.assertEqual(host.main(args), 130)
+                tok.stop.assert_called_once()
+                link.assert_not_called()
+
+    def test_once_interrupted_during_ping_or_stats_wait_exits_130(self):
+        for responses, expected_types in (([KeyboardInterrupt], ["ping"]),
+                                          ([True, KeyboardInterrupt], ["ping", "stats"])):
+            with self.subTest(expected_types=expected_types):
+                s, tok = FakeSerial(respond=False), self.token()
+                with patch.object(host, "serial", SimpleNamespace(Serial=lambda: s, SerialException=OSError)), patch.object(
+                    host, "TokscaleSource", return_value=tok
+                ), patch.object(host.Link, "wait_response", side_effect=responses), patch.object(host.time, "sleep"):
+                    self.assertEqual(host.main(["--once", "--port", "COM_TEST"]), 130)
+                self.assertEqual([m["type"] for m in s.writes], expected_types)
+                tok.stop.assert_called_once()
+                self.assertFalse(s.is_open)
+                self.assertFalse(any(t.name == "serial-rx" for t in threading.enumerate()))
 
     def test_continuous_sampling_proceeds_during_silence(self):
         s = FakeSerial(respond=False)

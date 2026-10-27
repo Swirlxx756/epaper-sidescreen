@@ -468,7 +468,7 @@ class Link:
                     pass
             log.warning("open %s failed (missing/busy port or permissions): %s", port, e)
             return False
-        self.fixed_port = port  # reconnect only this port, never walk other candidates
+        # Keep explicit port selection fixed; auto mode re-enumerates on reconnect.
         self.ser = s
         self._stop_rx.clear()
         self._failed.clear()
@@ -714,7 +714,7 @@ def main(argv=None) -> int:
             time.sleep(max(0.0, interval - (time.monotonic() - t0)))
     except KeyboardInterrupt:
         log.info("bye")
-        return 0
+        return 130 if args.once else 0
     finally:
         tokc.stop()
         if link is not None:
