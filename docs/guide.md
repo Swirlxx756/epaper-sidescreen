@@ -432,7 +432,9 @@ READY epaper-sidescreen v1 GDEY042T81 400x300
 
 ## 6. 运行电脑端程序
 
-固件烧好后，屏幕显示 “Waiting for host...”。现在让电脑端程序发数据。下面命令都在仓库的 `host` 目录执行。
+固件烧好后，屏幕显示 “Waiting for host...”。现在让电脑端程序发数据。
+
+**先退出串口监视器**（5.5 打开的那个）：在它的终端里按 `Ctrl + C`，或在 VS Code 里关掉监视器终端。COM 口同一时间只能被一个程序打开，不退出的话，电脑端程序会提示打开串口失败。下面命令都在仓库的 `host` 目录执行。
 
 > 小技巧：在文件资源管理器里打开 `host` 文件夹，地址栏输入 `powershell` 回车，就在该目录打开了 PowerShell。
 
@@ -545,7 +547,7 @@ schtasks /Create /TN "EpaperHost" /SC ONLOGON /RL LIMITED ^
   /TR "\"C:\Users\你的用户名\AppData\Local\Programs\Python\Python312\pythonw.exe\" \"C:\Lanes\P\host\epaper_host.py\" --port COM5 --log C:\Lanes\P\host\host.log"
 ```
 
-`pythonw.exe` 和 `epaper_host.py` 的路径换成你自己的（`where pythonw` 可查）。`pythonw` 没有窗口，**一定要加 `--log`**，否则出问题看不到原因。删除任务：
+`pythonw.exe` 和 `epaper_host.py` 的路径换成你自己的（`where.exe pythonw` 可查；cmd 里 `where pythonw` 也行）。`pythonw` 没有窗口，**一定要加 `--log`**，否则出问题看不到原因。删除任务：
 
 ```bat
 schtasks /Delete /TN "EpaperHost" /F
@@ -634,7 +636,7 @@ schtasks /Delete /TN "EpaperHost" /F
 - **全部 token 字段都是 `--`**：数据工具没装、不在 PATH，或调用失败。日志里会有 warning。按下面处理：
   1. 确认 Node.js 和 npm 正常：`node --version`、`npm --version`。
   2. 重新打开一个终端（新装的命令要新窗口才生效）。
-  3. 用 `ccusage --version`（或 `tokscale --version`）确认命令能运行，`where ccusage` 查它在哪。只有 `ccusage.cmd` 时，电脑端程序会自动去找 `.cmd`。
+  3. 用 `ccusage --version`（或 `tokscale --version`）确认命令能运行，`where.exe ccusage`（PowerShell 里 `where` 是别的命令，要写 `.exe`）查它在哪。只有 `ccusage.cmd` 时，电脑端程序会自动去找 `.cmd`。
   4. 仍找不到，就在 `host\config.json` 里把 `ccusage_cmd`（tokscale 用 `tokscale_cmd`）写成完整路径，改完重启程序：
 
      ```json
