@@ -35,7 +35,25 @@
 
 ### 1.1 构建与上传命令（仓库根目录，Windows PowerShell）
 
-PlatformIO 装在工作区忽略目录里的做法与 P-24 相同（`.venv/tools`、`.venv/pio`）。用别的安装方式也可以，命令不变。
+PlatformIO 装在工作区的忽略目录 `.venv\` 里，不用全局安装，也不用 pip 缓存。P-29 就是这样构建的（Python 3.14，PlatformIO Core 6.1.18）。
+
+第一次在新工作区使用时，先安装一次（只需一次）：
+
+```powershell
+$env:PIP_NO_CACHE_DIR = "1"; $env:PIP_CONFIG_FILE = "NUL"
+python -m pip install --no-cache-dir --target .venv\tools platformio==6.1.18
+```
+
+每打开一个新的 PowerShell 窗口，都要先设置下面的环境变量（在仓库根目录执行）。不设置时，`python -m platformio` 会报 `No module named platformio`：
+
+```powershell
+$env:PYTHONPATH = "$PWD\.venv\tools"           # 让 python 找到装在 .venv\tools 的 platformio
+$env:PLATFORMIO_CORE_DIR = "$PWD\.venv\pio"     # 工具链和平台包放在 .venv\pio
+$env:PIP_NO_CACHE_DIR = "1"; $env:PIP_CONFIG_FILE = "NUL"
+python -m platformio --version                  # 应显示 PlatformIO Core, version 6.1.18
+```
+
+第一次编译会把 espressif32 平台和工具链下载到 `.venv\pio`，要几分钟。然后在同一个窗口执行：
 
 ```powershell
 python -m platformio run -d firmware -e waveshare_esp32_42tri                              # 编译
@@ -117,7 +135,7 @@ DIAG epd planes path=v2_old black_cmd=0x10 black_ink_px=<N> ry_cmd=0x13 ry_inver
 DIAG epd refresh done path=v2_old busy_ms=<约 22000> total_ms=<约 23000>
 ```
 
-- `ry_color_px` 和 `ry_sent_zero_bits` 必须相等（`0x13` 不取反）。`M` 只是开机标题的像素，几百到几千，远小于 120000。
+- `ry_color_px` 和 `ry_sent_zero_bits` 必须相等（`0x13` 不取反）。`M` 只是开机标题的像素，应远小于 120000（具体数值没有实测，不作判据）。
 - 以上任一项不符，按 §6 停止。
 
 ## 4. 正式联调
@@ -153,7 +171,7 @@ python epaper_host.py --port COMx --log ..\.venv\prod-host.log
 3. 预期：停发后满 60 s 变为离线。之后最多再刷新两次，最后一次显示 `OFFLINE`：
    - 停发时如果还有没显示的新数据，并且“上一次刷新完成 + 180 s”早于“最后一条消息 + 60 s”，会先刷一次在线画面，再刷一次离线画面。其他情况只刷一次离线画面。
    - 依据 diagnosis §5 的同一推导（刷新上限 75 s）：最后一次刷新最晚在 S + 390 s 完成。所以 420 s 结束时，停发后的刷新都已完成。
-   - 离线那一帧多了红/黄底的 `OFFLINE` 标记，它的 `planes` 行 `ry_color_px` 会比之前的帧大约多两千。
+   - 离线那一帧多了红/黄底的 `OFFLINE` 标记，它的 `planes` 行 `ry_color_px` 应比之前的帧大（增加多少没有实测，只作参考，不作判据；判据是 Q2）。
    - 之后内容不变，不再刷新。
 4. 监听结束后，问用户 **Q2**。
 
