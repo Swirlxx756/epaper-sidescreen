@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -39,6 +40,9 @@ BAUD = 115200
 
 DEFAULT_CONFIG = {
     "port": None,              # null = auto-detect
+    "handshake_timeout": 120,   # diagnostic deadline; no reset on silence
+    "response_timeout": 180,   # silence warning interval during operation
+    "reconnect_interval": 10,  # I/O failures only
     "baud": BAUD,
     "interval": 10,            # seconds between stats messages
     "token_source": "tokscale",  # "tokscale" (all tools + Claude limits) or "ccusage"
@@ -52,8 +56,8 @@ DEFAULT_CONFIG = {
     "gpu": True,               # query nvidia-smi if available
 }
 
-# USB vendor IDs used for auto-detection, in priority order.
-VID_ESP32_NATIVE = 0x303A  # Espressif native USB (ESP32-S3)
+# USB hints for discovery only; these do not identify a board or MCU.
+VID_ESP32_NATIVE = 0x303A  # Espressif USB vendor
 VID_WCH = 0x1A86           # CH340 / CH343 / CH9102
 VID_SILABS = 0x10C4        # CP210x
 VID_PRIORITY = {VID_ESP32_NATIVE: 0, VID_WCH: 1, VID_SILABS: 1}
@@ -403,97 +407,186 @@ def describe_port(p) -> str:
     return f"{p.device:8} VID:PID={vid}:{pid}  {p.description}"
 
 
-def find_port() -> str | None:
-    if list_ports is None:
+def find_port(ports=None) -> str | None:
+    if ports is None and list_ports is None:
         return None
-    best = None
-    for p in list_ports.comports():
-        prio = VID_PRIORITY.get(p.vid)
-        if prio is None:
-            desc = f"{p.description} {p.manufacturer or ''}".upper()
-            if any(k in desc for k in ("CH340", "CH343", "CH910", "CP210", "ESP32")):
-                prio = 2
-        if prio is not None and (best is None or prio < best[0]):
-            best = (prio, p.device)
-    return best[1] if best else None
+    candidates = []
+    for p in list_ports.comports() if ports is None else ports:
+        desc = f"{p.description} {p.manufacturer or ''}".upper()
+        if p.vid in VID_PRIORITY or any(k in desc for k in ("CH340", "CH343", "CH910", "CP210", "ESP32")):
+            candidates.append(p.device)
+    # Never probe multiple devices or silently choose among ambiguous candidates.
+    return candidates[0] if len(candidates) == 1 else None
 
 
 class Link:
-    """Serial connection with auto (re)connect and a reader thread."""
+    """Main thread owns open/write/close; reader only reports state/events."""
 
-    def __init__(self, port: str | None, baud: int):
+    def __init__(self, port: str | None, baud: int, handshake_timeout=120,
+                 response_timeout=180):
         self.fixed_port = port
         self.baud = baud
+        self.handshake_timeout = handshake_timeout
+        self.response_timeout = response_timeout
         self.ser = None
         self._reader = None
+        self._stop_rx = threading.Event()
+        self._failed = threading.Event()
+        self._state = threading.Lock()
+        self.opened_at = 0.0
+        self.last_response = None
+        self.ok_count = 0
+        self.err_count = 0
+        self._next_warning = 0.0
 
     @property
     def connected(self) -> bool:
-        return self.ser is not None and self.ser.is_open
+        # Transport only, NOT proof of firmware response or displayed pixels.
+        return self.ser is not None and self.ser.is_open and not self._failed.is_set()
 
     def connect(self) -> bool:
+        self.close()
+        if self._reader is not None:
+            log.error("previous serial reader has not stopped; refusing another reader")
+            return False
         port = self.fixed_port or find_port()
         if not port:
-            log.info("no ESP32 serial port found (use --list-ports / --port)")
+            log.warning("no unique serial candidate; use --list-ports and --port (USB hints are not board identification)")
             return False
+        s = None
         try:
-            # dsrdtr/rtscts off and DTR/RTS low so opening the port doesn't
-            # reset the classic-ESP32 board via the auto-reset circuit.
             s = serial.Serial()
             s.port, s.baudrate, s.timeout, s.write_timeout = port, self.baud, 0.5, 2
             s.dtr = False
             s.rts = False
             s.open()
         except (serial.SerialException, OSError) as e:
-            log.warning("open %s failed: %s", port, e)
+            if s is not None:
+                try:
+                    s.close()
+                except (serial.SerialException, OSError):
+                    pass
+            log.warning("open %s failed (missing/busy port or permissions): %s", port, e)
             return False
+        self.fixed_port = port  # reconnect only this port, never walk other candidates
         self.ser = s
-        log.info("connected to %s @ %d", port, self.baud)
+        self._stop_rx.clear()
+        self._failed.clear()
+        with self._state:
+            self.opened_at = time.monotonic()
+            self.last_response = None
+            self.ok_count = self.err_count = 0
+            self._next_warning = self.opened_at + self.handshake_timeout
+        log.info("serial port opened: %s @ %d; protocol response pending; display unverified", port, self.baud)
         self._reader = threading.Thread(target=self._read_loop, args=(s,), daemon=True, name="serial-rx")
         self._reader.start()
-        # S3 native USB doesn't reset on open, so READY may never come: ping.
-        self.send({"v": 1, "type": "ping"})
-        return True
+        return self.send({"v": 1, "type": "ping"})
+
+    def _line(self, line: str) -> None:
+        kind = line.split(maxsplit=1)[0] if line else ""
+        if kind in ("READY", "OK", "ERR"):
+            with self._state:
+                first = self.last_response is None
+                self.last_response = time.monotonic()
+                self._next_warning = self.last_response + self.response_timeout
+                self.ok_count += kind == "OK"
+                self.err_count += kind == "ERR"
+            if first:
+                log.info("protocol response received; display remains unverified")
+            if kind == "ERR":
+                log.warning("board protocol error: %s", line)
+            elif kind == "OK":
+                log.info("board: %s (message received only; not display completion)", line)
+            else:
+                log.info("board: %s", line)
+        elif kind == "DISPLAY":
+            log.info("firmware display diagnostic (reported, not visually verified): %s", line)
+        elif line:
+            log.warning("unrecognized serial line (check port/baud/firmware): %.160s", line)
 
     def _read_loop(self, s) -> None:
-        buf = b""
-        while s.is_open:
-            try:
-                chunk = s.read(256)
-            except (serial.SerialException, OSError, TypeError, AttributeError):
+        buf = bytearray()
+        dropping = False
+        try:
+            while not self._stop_rx.is_set() and s.is_open:
+                for byte in s.read(256):
+                    if byte == 10:
+                        if not dropping:
+                            self._line(buf.decode("utf-8", "replace").strip())
+                        buf.clear()
+                        dropping = False
+                    elif not dropping:
+                        buf.append(byte)
+                        if len(buf) > MAX_LINE:
+                            buf.clear()
+                            dropping = True
+                            log.warning("overlong serial line discarded; check baud/port/firmware")
+        except (serial.SerialException, OSError, TypeError, AttributeError) as e:
+            if not self._stop_rx.is_set():
+                log.warning("serial read failed, reconnect scheduled: %s", e)
+        finally:
+            if not self._stop_rx.is_set():
+                self._failed.set()
+
+    def diagnose(self, now=None) -> None:
+        if not self.connected:
+            return
+        now = time.monotonic() if now is None else now
+        with self._state:
+            if now < self._next_warning:
+                return
+            initial = self.last_response is None
+            self._next_warning = now + self.response_timeout
+        log.warning("%s; check selected port, baud, firmware or long refresh. "
+                    "Continuing stats without reset/reopen; display unverified",
+                    "handshake deadline: no READY/OK/ERR" if initial else "protocol response timeout")
+
+    def wait_response(self, timeout, *, after_ok=None) -> bool:
+        deadline = time.monotonic() + timeout
+        while self.connected:
+            with self._state:
+                if self.err_count:
+                    return False
+                if (self.last_response is not None if after_ok is None else self.ok_count > after_ok):
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
-            if not chunk:
-                continue
-            buf += chunk
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                line = raw.decode("utf-8", "replace").strip()
-                if line.startswith("ERR"):
-                    log.warning("board: %s", line)
-                elif line.startswith(("READY", "OK")):
-                    log.info("board: %s", line)
-                elif line:
-                    log.debug("board: %s", line)
+            time.sleep(min(0.05, remaining))
+        self.diagnose()
+        return False
 
     def send(self, msg: dict) -> bool:
+        data = encode(msg)
         if not self.connected:
             return False
         try:
-            self.ser.write(encode(msg))
-            self.ser.flush()
+            # write_timeout bounds this operation; avoid an unbounded flush().
+            if self.ser.write(data) != len(data):
+                raise OSError("short serial write")
             return True
         except (serial.SerialException, OSError) as e:
-            log.warning("serial write failed, will reconnect: %s", e)
-            self.close()
+            log.warning("serial write failed, reconnect scheduled: %s", e)
+            self._failed.set()
             return False
 
     def close(self) -> None:
+        self._stop_rx.set()
         if self.ser is not None:
             try:
+                if hasattr(self.ser, "cancel_read"):
+                    self.ser.cancel_read()
+            except (OSError, serial.SerialException):
+                pass
+            try:
                 self.ser.close()
-            except Exception:  # noqa: BLE001
+            except (OSError, serial.SerialException):
                 pass
         self.ser = None
+        if self._reader is not None:
+            self._reader.join(timeout=3)
+            if not self._reader.is_alive():
+                self._reader = None
 
 
 # ---------------------------------------------------------------------------
@@ -522,13 +615,14 @@ def cmd_list_ports() -> int:
         print("No serial ports found.")
     for p in ports:
         print(describe_port(p))
-    print(f"Auto-detect would pick: {find_port() or '(none)'}")
+    print(f"Unique USB-hint candidate (not board identification): {find_port(ports) or '(none)'}")
     return 0
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ESP32 e-paper side screen host")
     ap.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect)")
+    ap.add_argument("--baud", type=int, help="serial baud rate (default 115200)")
     ap.add_argument("--interval", type=float, help="seconds between updates (default 10)")
     ap.add_argument("--config", type=Path, help="config JSON (default: config.json next to this script)")
     ap.add_argument("--dry-run", action="store_true", help="don't open serial, print JSON to stdout")
@@ -553,7 +647,14 @@ def main(argv=None) -> int:
 
     try:
         cfg = load_config(args.config)
-    except (OSError, ValueError) as e:
+        for key in ("handshake_timeout", "response_timeout", "reconnect_interval"):
+            cfg[key] = float(cfg[key])
+            if not math.isfinite(cfg[key]) or cfg[key] <= 0:
+                raise ValueError(f"{key} must be a positive finite number")
+        baud = args.baud if args.baud is not None else int(cfg["baud"])
+        if baud <= 0:
+            raise ValueError("baud must be positive")
+    except (OSError, ValueError, TypeError) as e:
         log.error("bad config file: %s", e)
         return 1
     port = args.port or cfg["port"]
@@ -576,15 +677,16 @@ def main(argv=None) -> int:
         return 1
     tokc.start()
     log.info("token source: %s (%s)", tokc.source, tokc.cmd)
-    if args.once:
-        # Make the single snapshot useful: wait for the first token result
-        # and give the net/cpu counters a sampling window.
-        tokc.wait_first(tok_timeout * 3 + 5)
-        time.sleep(1.0)
-
-    link = None if args.dry_run else Link(port, int(cfg["baud"]))
+    link = None
     next_retry = 0.0
     try:
+        if args.once:
+            log.info("waiting for first token snapshot (up to %.0fs); Ctrl+C to exit", tok_timeout * 3 + 5)
+            tokc.wait_first(tok_timeout * 3 + 5)
+            time.sleep(1.0)
+        if not args.dry_run:
+            link = Link(port, baud, float(cfg["handshake_timeout"]),
+                        float(cfg["response_timeout"]))
         while True:
             t0 = time.monotonic()
             msg = build_stats(sysc, tokc)
@@ -592,17 +694,22 @@ def main(argv=None) -> int:
                 print(encode(msg).decode("utf-8"), end="", flush=True)
             else:
                 if not link.connected and t0 >= next_retry:
-                    if not link.connect():
-                        next_retry = t0 + 5
-                    elif args.once:
-                        time.sleep(0.5)
-                if link.send(msg):
-                    log.debug("sent %d bytes", len(encode(msg)))
-            if args.once:
-                if link is not None:
-                    time.sleep(1.0)  # let the reader print OK / ERR
-                    if not link.connected:
+                    link.connect()
+                    next_retry = time.monotonic() + max(5.0, float(cfg["reconnect_interval"]))
+                if args.once:
+                    if not link.wait_response(link.handshake_timeout, after_ok=0):
+                        log.error("no handshake response; port open alone is not protocol success")
                         return 2
+                    # Ping OK precedes stats; v1 has no message IDs for stronger correlation.
+                    with link._state:
+                        baseline = link.ok_count
+                    if not link.send(msg) or not link.wait_response(link.response_timeout, after_ok=baseline):
+                        log.error("stats receipt not confirmed (timeout, ERR or disconnect); display unverified")
+                        return 2
+                else:
+                    link.send(msg)
+                    link.diagnose()
+            if args.once:
                 return 0
             time.sleep(max(0.0, interval - (time.monotonic() - t0)))
     except KeyboardInterrupt:
