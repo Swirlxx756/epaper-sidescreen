@@ -48,7 +48,7 @@
 | 固件 env（见 4.4） | `waveshare_esp32` | `esp32s3` |
 | 烧录 | 一般自动进入下载模式 | 有时要手动进入 |
 | USB 口 | 板载 USB 转串口 | 插标 `USB` 的原生口 |
-| 预计时间 | 40～60 分钟 | 60～90 分钟 |
+| 预计时间（估计） | 40～60 分钟 | 60～90 分钟 |
 
 时间主要花在第一次下载工具链（几百 MB）。同一块屏可以在两条路线间换，重新接线并烧对应 env 的固件即可。
 
@@ -458,8 +458,8 @@ python -c "import serial, psutil; print('ok')"
 
 只有想显示 token 用量才需要。没装也能跑，token 字段显示 `--`，其他数据照常。
 
-- **tokscale（默认数据源）**：装了 Token Monitor 桌面程序就不用另装，程序会自动用它自带的 `tokscale.exe`。没装时执行 `npm i -g tokscale`（需要 Node.js 20+，<https://nodejs.org/>）。
-- **ccusage（备选，只统计 Claude Code）**：`npm i -g ccusage`，并在 `host/config.json` 里设 `"token_source": "ccusage"`。
+- **tokscale（默认数据源）**：装了 Token Monitor 桌面程序就不用另装，程序会自动用它自带的 `tokscale.exe`。没装时执行 `npm i -g tokscale`（需要 Node.js 或 Bun，<https://nodejs.org/>）。
+- **ccusage（备选，只统计 Claude Code）**：`npm i -g ccusage`（需要 Node.js），并在 `host/config.json` 里设 `"token_source": "ccusage"`。
 
 数据源的详细说明和找不到命令时的处理见 [`host/README.md`](../host/README.md)。
 
@@ -631,7 +631,19 @@ schtasks /Delete /TN "EpaperHost" /F
 
 ### 8.4 token 显示 `--`
 
-- **全部 token 字段都是 `--`**：数据工具没装、不在 PATH，或调用失败。日志里会有 warning。tokscale / ccusage 的安装和排错见 [`host/README.md`](../host/README.md)。
+- **全部 token 字段都是 `--`**：数据工具没装、不在 PATH，或调用失败。日志里会有 warning。按下面处理：
+  1. 确认 Node.js 和 npm 正常：`node --version`、`npm --version`。
+  2. 重新打开一个终端（新装的命令要新窗口才生效）。
+  3. 用 `ccusage --version`（或 `tokscale --version`）确认命令能运行，`where ccusage` 查它在哪。只有 `ccusage.cmd` 时，电脑端程序会自动去找 `.cmd`。
+  4. 仍找不到，就在 `host\config.json` 里把 `ccusage_cmd`（tokscale 用 `tokscale_cmd`）写成完整路径，改完重启程序：
+
+     ```json
+     "ccusage_cmd": "C:/Users/你的用户名/AppData/Roaming/npm/ccusage.cmd"
+     ```
+
+     JSON 里反斜杠要写两个 `\`，或者像上面一样用正斜杠。
+  5. 用 ccusage 时，可以先手动试：`ccusage blocks --active --json`。
+  数据源的完整说明见 [`host/README.md`](../host/README.md)。
 - **只有 `Block left` 是 `--`**：当前没有活跃的 5 小时块，正常。
 - **块的 tokens / 费用为 0，或今日为 0**：当前没有活跃块，或今天还没产生 token，正常。
 
