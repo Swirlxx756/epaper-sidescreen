@@ -2,7 +2,7 @@
 
 > 适用：Waveshare e-Paper ESP32 Driver Board + 4.2 寸三色屏（黑白红或黑白黄），但不知道具体型号。
 >
-> 先说结论：**当前项目固件只支持黑白屏，三色屏尚未适配，不能直接烧。** 这篇指南不要求你认芯片；先断电拍照、准备电脑环境，等标签或订单证据齐了，再决定 1 号开关和官方例程。
+> 先说结论：**当前项目固件只支持黑白屏，三色屏尚未适配，不能直接烧。** 这篇指南不要求你认芯片；先断电拍照、准备电脑环境，等标签或订单证据齐了，再决定 1 号开关和驱动板 ESP32 例程。
 >
 > **本文没有识别你的具体型号。** 仅凭“4.2 寸三色”分不出 (B) 黑白红还是 (C) 黑白黄，下面的分支都要等证据。
 
@@ -16,8 +16,8 @@
 | 确认开发板类型 | **可以做** |
 | 断电插好 24 针 FPC 排线 | 可以做，不依赖型号；没把握就等照片确认 |
 | 1 号开关拨 0.47Ω 还是 3Ω | **必须等证据** |
-| 选 4.2 (B) 还是 (C) 的官方例程 | **必须等证据** |
-| 烧录官方例程或项目固件 | **必须等证据；尤其不要先烧黑白固件** |
+| 选驱动板 ESP32 示例包里的 4.2 (B) 还是 (C) 例程 | **必须等证据** |
+| 烧录驱动板 ESP32 例程或项目固件 | **必须等证据；尤其不要先烧黑白固件** |
 
 不要用“两个例程都烧一遍”或“两个档位轮流试”来代替确认。B/C 的驱动波形和颜色映射不同，烧错可能一直 BUSY、花屏或颜色异常，而且没法从现象倒推出型号。
 
@@ -44,7 +44,7 @@
 
 ### 2.1 USB 数据线
 
-- 2024-12-30 之后的板子是 **Type-C**，之前是 **micro-USB**，按你板子上的口选。
+- 2024-12-30 起的新版是 **Type-C**；更早的板子是 **micro-USB**。按你板子上的口选，不要按购买时间猜。
 - 必须是**能传数据**的线，不是只能充电的线。
 - 第一次尽量直接插电脑的 USB 口，不要经过扩展坞或前置面板。
 
@@ -52,14 +52,15 @@
 
 打开**设备管理器 → 端口 (COM 和 LPT)**：
 
-| 板子版本 | 串口芯片 | 驱动 |
-|---|---|---|
-| 2022-07-28 之后（CH343 版；2024-12-30 起为 Type-C） | CH343 | WCH 官网 `CH343SER` |
-| 2022-07-28 之前（micro-USB 旧版） | CP2102 | Silicon Labs `CP210x VCP Driver` |
+| 板子改版时间 | 串口芯片 | USB 口 | 驱动 |
+|---|---|---|---|
+| 2022-07-28 之前 | CP2102 | micro-USB | Silicon Labs `CP210x VCP Driver` |
+| 2022-07-28 至 2024-12-30 | CH343 | micro-USB | WCH 官网 `CH343SER` |
+| 2024-12-30 起 | CH343 | Type-C | WCH 官网 `CH343SER` |
 
 以设备管理器里显示的芯片名为准；有些兼容板是 CH340，按卖家资料装对应驱动。微雪英文 wiki 的 [Serial Driver](https://www.waveshare.com/wiki/E-Paper_ESP32_Driver_Board#Serial_Driver) 一节有 CP2102 / CH343 的 Windows 驱动下载，也可以去 WCH、Silicon Labs 官网下载。
 
-装好后重新插拔 USB，应该出现 `COMx`（例如 `COM5`），并且**没有黄色感叹号**。记住这个编号，后面官方例程要用。如果一直看不到 COM 口，先检查 2 号开关是不是在 ON。
+装好后重新插拔 USB，应该出现 `COMx`（例如 `COM5`），并且**没有黄色感叹号**。记住这个编号，后面驱动板 ESP32 例程要用。如果一直看不到 COM 口，先检查 2 号开关是不是在 ON。
 
 ### 2.3 2 号开关拨到 ON
 
@@ -73,7 +74,7 @@
 - 本项目固件：路线 A 用 `waveshare_esp32` 这个 env。
 - 不要选成 ESP32-S3；S3 是另一条接线路线，不适用于这块驱动板。
 
-现在不用急着装 Arduino 或 PlatformIO，等型号有证据、准备跑官方例程时再装也来得及。第一次跑官方例程前，先按官方 Arduino 开发页装好 ESP32 开发板包。
+现在不用急着装 Arduino 或 PlatformIO，等型号有证据、准备跑驱动板 ESP32 例程时再装也来得及。第一次跑例程前，先按官方 Arduino 开发页装好 ESP32 开发板包。
 
 ### 2.5 不需要杜邦线，也不需要自己接引脚
 
@@ -100,17 +101,19 @@
 
 只有标签、包装或订单**明确写出**下面某一行的内容，才按对应行做；否则停在准备阶段。
 
-| 证据 | 1 号开关 | 官方例程 |
+| 证据 | 1 号开关 | 驱动板 ESP32 示例包里的例程 |
 |---|---|---|
-| 商品名带 `(B)` / 黑白红（屏背可能是 `GDEY042Z98` 等 B 屏型号） | **3Ω 档**（微雪中文文档标 B） | `epd4in2b_V2`（V2 屏）；明确是旧版 V1 时用官方包里的旧版例程，分不清就停 |
-| 商品名带 `(C)` / 黑白黄 | **0.47Ω 档**（微雪中文文档标 A） | `epd4in2bc` |
+| 商品名带 `(B)` / 黑白红（屏背可能是 `GDEY042Z98` 等 B 屏型号） | **3Ω 档**（微雪中文文档标 B） | `epd4in2b_V2-demo`（B V2 的非 old 版本）；只有证据表明是较早批次时才用 `epd4in2b_V2_old-demo`，分不清就停，不要两个都烧 |
+| 商品名带 `(C)` / 黑白黄 | **0.47Ω 档**（微雪中文文档标 A） | `epd4in2bc-demo` |
 | 只写“4.2 寸三色”，型号或颜色仍不明 | **不动，保持原样** | **不选、不烧**，继续补证据 |
+
+> 当前驱动板 ESP32 示例包里没有看到不带 V2 的 4.2 B 例程。如果标签明确写 V1，先停下来补证据，不要拿 V2 例程硬套。
 
 注意事项：
 
 - 微雪中文页和英文 wiki 对 A / B 字母的标注历史上出现过相反情况。**记阻值档，不要只记字母**（本项目 `docs/guide.md` 2.3 也写了这一点）。
-- 4.2 (B) 有 V1 / V2 两代，外观兼容但芯片和驱动可能不同。官方说明：屏背有 V2 标签才用 V2 例程，V1 用 V1 例程。分不清 V1 / V2 时先停下来，拍版本标签。
-- 不要在 3Ω 和 0.47Ω 之间来回拨着“试”，也不要把 B / C 两个例程都烧一遍。
+- 4.2 (B) 有 V1 / V2 两代，外观兼容但芯片和驱动可能不同。官方说明：屏背有 V2 标签才用 V2 例程；当前 ESP32 包只看到 V2 系列例程，V1 或分不清 V1 / V2 时先停下来，拍版本标签，不要硬套。
+- 不要在 3Ω 和 0.47Ω 之间来回拨着“试”，也不要把 B / C 或 B V2 / old 两个例程都烧一遍。
 
 官方标称参数（供核对，不用来猜型号）：
 
@@ -120,26 +123,30 @@
 | 分辨率 | 400 × 300 | 400 × 300 |
 | 刷新时间（官方实验值） | 约 15 秒 | 约 25 秒 |
 
-### 3.1 先用官方例程验证，再谈项目适配
+### 3.1 先用驱动板官方 ESP32 示例验证，再谈项目适配
 
 只有上表某一行已经对得上，才做这一步：
 
-1. 下载微雪官方示例包 `E-Paper_code.zip` 并解压。
-2. 用 Arduino IDE 打开对应例程：
-   - B（V2 屏）：`E-Paper_code/Arduino/epd4in2b_V2/epd4in2b_V2.ino`；
-   - C：`E-Paper_code/Arduino/epd4in2bc/epd4in2bc.ino`。
+1. 从微雪驱动板“相关资料”页下载 **`E-Paper_ESP32_Driver_Board_Code.7z`**（驱动板专用 ESP32 示例包，不是通用 `E-Paper_code.zip`）。Windows 用 7-Zip 解压。
+2. 解压后进入 `E-Paper_ESP32_Driver_Board_Code/examples`，按官方 Arduino 开发页，把整个 `esp32-waveshare-epd` 文件夹放到 Arduino 的 `libraries` 目录（项目文件夹或 Arduino 安装目录下的 `libraries` 均可）。
+3. 关掉所有 Arduino IDE 窗口再重新打开，从解压目录（或复制后的 `libraries/esp32-waveshare-epd`）打开对应例程，也可以从 **File → Examples → waveshare-e-Paper** 打开（Arduino 菜单显示库名 `waveshare-e-Paper`，文件夹名是 `esp32-waveshare-epd`；以下路径相对解压包根目录）：
+   - B（黑白红，B V2 的非 old 版本）：`examples/esp32-waveshare-epd/examples/epd4in2b_V2-demo/epd4in2b_V2-demo.ino`；
+   - B 旧批次（只有证据表明是较早批次时才用）：`examples/esp32-waveshare-epd/examples/epd4in2b_V2_old-demo/epd4in2b_V2_old-demo.ino`；分不清就停，不要两个都烧；
+   - C（黑白黄）：`examples/esp32-waveshare-epd/examples/epd4in2bc-demo/epd4in2bc-demo.ino`。
+4. 开发板选 **ESP32 Dev Module**，端口选设备管理器里的 `COMx`。
+5. 确认已断电插好 FPC、2 号开关 ON、1 号开关按上表拨好，再插 USB。
+6. 点上传，观察屏幕是否按驱动板 ESP32 例程正常刷新。
+7. 正常就记录“例程名 + 屏幕照片”；不正常就停下来查 FPC、开关、供电，**不要改项目代码**，也不要换另一个例程硬试。
 
-   > 如果 B 屏标签明确写的是旧版 V1，不要用 V2 例程硬套，改用官方包内对应的旧版例程（以包内目录为准）；分不清 V1 / V2 就先停。
-3. 开发板选 **ESP32 Dev Module**，端口选设备管理器里的 `COMx`。
-4. 确认已断电插好 FPC、2 号开关 ON、1 号开关按上表拨好，再插 USB。
-5. 点上传，观察屏幕是否按官方例程正常刷新。
-6. 正常就记录“例程名 + 屏幕照片”；不正常就停下来查 FPC、开关、供电，**不要改项目代码**。
+> **不要用通用 `E-Paper_code.zip` 里的 `Arduino/epd4in2b_V2/` 或 `Arduino/epd4in2bc/`**：它们的 `epdif.h` 是 Arduino UNO 引脚（RST 8 / DC 9 / CS 10 / BUSY 7 / PWR 6），和这块驱动板的固定 GPIO 14/13/15/27/26/25 冲突，不能用来验证驱动板。那个包根目录下就是 `Arduino/`，没有 `E-Paper_code/` 顶层目录，也没有 ESP32 驱动板目录。
 
-> 这一步只证明“这块屏 + 这块驱动板”能按官方例程工作，**不等于**本项目的三色固件已经适配。
+> **包内容已核对（本文下载解压时；包内 `Version_EN.txt` 最新记录为 2025-12-05）**：官方 Arduino 页没有逐型号列出 B/C，但包内 `examples/esp32-waveshare-epd/examples/` 下确实有 `epd4in2b_V2-demo`、`epd4in2b_V2_old-demo`、`epd4in2bc-demo`；`src/DEV_Config.h` 定义 SCK=13、MOSI=14、CS=15、RST=26、DC=27、BUSY=25，与驱动板固定接线一致。包内 `readme_CN.txt` 也说明例程均在 E-Paper ESP32 Driver Board 上验证过。这些只是包内文件名，仍要按上表证据选择；包更新后以包内文件为准。
 
-### 3.2 官方例程通过之后（项目适配，另开任务）
+> 这一步只证明“这块屏 + 这块驱动板”能按驱动板 ESP32 例程工作，**不等于**本项目的三色固件已经适配。
 
-1. **留证据**：屏背型号 / 版本、B 还是 C、1 号开关档位、官方例程名、能正常显示的照片。
+### 3.2 驱动板 ESP32 例程通过之后（项目适配，另开任务）
+
+1. **留证据**：屏背型号 / 版本、B 还是 C、1 号开关档位、驱动板 ESP32 例程名、能正常显示的照片。
 2. **单独做适配**：B 屏基于 `GxEPD2_3C` 增加三色驱动分支；C 屏先评估是否有可用驱动。不要改坏当前黑白路径。
 3. **改 UI 和刷新策略**：三色绘制、颜色映射、全屏刷新和刷新间隔都要按三色屏特性重做。
 4. **真机验证前不下结论**：在硬件上验证通过之前，只能说“尚未支持”，不承诺完成时间或显示效果。
@@ -148,7 +155,7 @@
 
 - `firmware/include/config.h` 里只有三种**黑白**屏的宏（`PANEL_GDEY042T81`、`PANEL_GDEY029T94`、`PANEL_GDEY075T7`），没有三色屏选项。
 - 项目 UI 用的是 `GxEPD2_BW` 单色绘图；三色屏需要 `GxEPD2_3C`、两块显存和颜色映射，不是改一个宏就能完成。
-- 当前项目最快 5 秒、默认 10 秒一次，内容变化时用局部刷新；三色屏官方标称刷新要 15～25 秒，常见做法是全屏刷新，官方还建议三色屏至少每 24 小时刷新一次。即使个别三色型号支持黑白快刷，也不等于彩色局部刷新，本项目没有做。
+- 固件最小刷新间隔 5 秒（`MIN_REFRESH_MS=5000`），内容变化时才刷新；host 默认每 10 秒发一次统计（`interval`），这不是屏幕刷新间隔。三色屏官方标称刷新要 15～25 秒，常见做法是全屏刷新，官方还建议三色屏至少每 24 小时刷新一次。即使个别三色型号支持黑白快刷，也不等于彩色局部刷新，本项目没有做。
 - GxEPD2 里有 4.2 寸黑白红的候选类（`GxEPD2_420c`、`GxEPD2_420c_Z21`、`GxEPD2_420c_GDEY042Z98`），但用哪个取决于你屏背标签上的具体型号和 V1 / V2，**不能按外观猜**。
 - 截至本文查到的 GxEPD2 README，3 色列表里没有 4.2 寸黑白黄的驱动类；如果确定是 (C)，项目适配需要单独评估驱动，不能承诺“改一下就能用”。
 
@@ -162,9 +169,9 @@
 - 订单或商品页截图（能看到 `(B)` / `(C)` 和黑白红 / 黑白黄）；
 - 板子版本（Type-C 还是 micro-USB，设备管理器里是 CH343 还是 CP2102）；
 - 电脑识别到的 `COMx`；
-- 如果已经跑过官方例程，附上例程名和结果。
+- 如果已经跑过驱动板 ESP32 例程，附上例程名和结果。
 
-我们会先帮你读标签，确认是 B 还是 C、1 号开关该拨哪档；然后你按对应官方例程验证。**官方例程通过之后**，才讨论项目适配的范围和验证方式。
+我们会先帮你读标签，确认是 B 还是 C、1 号开关该拨哪档；然后你按对应驱动板 ESP32 例程验证。**驱动板 ESP32 例程通过之后**，才讨论项目适配的范围和验证方式。
 
 在你提供证据之前，我们不会声称已经识别你的屏，也不会保证三色一定显示成什么样。
 
@@ -175,7 +182,8 @@
 - [ ] 准备了能传数据的 USB 线，直接插电脑。
 - [ ] 装了对应串口驱动，设备管理器有 `COMx`，没有黄色感叹号。
 - [ ] 2 号开关在 ON。
-- [ ] 知道官方例程选 ESP32 Dev Module，项目用 `waveshare_esp32`。
+- [ ] 知道驱动板 ESP32 例程选 ESP32 Dev Module，项目用 `waveshare_esp32`。
+- [ ] 下载的是驱动板专用 `E-Paper_ESP32_Driver_Board_Code.7z`，不是通用 `E-Paper_code.zip`。
 - [ ] 知道只用 24 针 FPC，不需要杜邦线，也不给屏幕另接 5V。
 - [ ] 没有把当前黑白固件烧到三色屏上。
 - [ ] 型号仍未知时，1 号开关没动、没有烧录，正在补标签或订单证据。
@@ -186,9 +194,10 @@
 - 微雪 e-Paper ESP32 Driver Board 使用说明（1 号 / 2 号开关、接线）：<https://docs.waveshare.net/E-Paper_ESP32_Driver_Board/Instructions-For-Use/>
 - 微雪 e-Paper ESP32 Driver Board Arduino 开发（ESP32 Dev Module、例程）：<https://docs.waveshare.net/E-Paper_ESP32_Driver_Board/Arduino>
 - 微雪 e-Paper ESP32 Driver Board 英文 wiki（串口驱动下载、A/B 字母差异）：<https://www.waveshare.com/wiki/E-Paper_ESP32_Driver_Board>
-- 微雪 4.2inch e-Paper (B) 手册（黑白红、400×300、15 秒、V1/V2、`epd4in2b_V2`）：<https://www.waveshare.com/wiki/4.2inch_e-Paper_Module_%28B%29_Manual>
-- 微雪 4.2inch e-Paper (C) 手册（黑白黄、400×300、25 秒、`epd4in2bc`）：<https://www.waveshare.com/wiki/4.2inch_e-Paper_Module_%28C%29_Manual>
-- 微雪官方示例包 `E-Paper_code.zip`：<https://files.waveshare.com/upload/7/71/E-Paper_code.zip>
+- 微雪 4.2inch e-Paper (B) 手册（黑白红、400×300、15 秒、V1/V2）：<https://www.waveshare.com/wiki/4.2inch_e-Paper_Module_%28B%29_Manual>
+- 微雪 4.2inch e-Paper (C) 手册（黑白黄、400×300、25 秒）：<https://www.waveshare.com/wiki/4.2inch_e-Paper_Module_%28C%29_Manual>
+- 微雪驱动板相关资料页（官方 ESP32 示例包入口）：<https://docs.waveshare.net/E-Paper_ESP32_Driver_Board/Resources-And-Documents/>
+- 微雪驱动板官方 ESP32 示例包 `E-Paper_ESP32_Driver_Board_Code.7z`（内含 `esp32-waveshare-epd` 库和 B/C 示例）：<https://www.waveshare.net/w/upload/5/50/E-Paper_ESP32_Driver_Board_Code.7z>（镜像：<https://files.waveshare.com/upload/5/50/E-Paper_ESP32_Driver_Board_Code.7z>）
 - GxEPD2 库与支持型号列表：<https://github.com/ZinggJM/GxEPD2>
 - GxEPD2 三色驱动头文件：<https://github.com/ZinggJM/GxEPD2/blob/master/src/GxEPD2_3C.h>
 - [本项目黑白屏指南](guide.md)
