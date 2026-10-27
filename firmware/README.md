@@ -1,6 +1,8 @@
 # ESP32 墨水屏副屏固件
 
-PlatformIO（Arduino 框架）工程。ESP32 通过 USB 串口按行接收 JSON（协议 v1），在墨水屏上显示 Claude token 用量和系统监控。
+ESP32 墨水屏副屏的固件，用 PlatformIO（Arduino 框架）构建。ESP32 通过 USB 串口一行一行接收 JSON（协议 v1），在墨水屏上显示 token 用量和系统监控。
+
+第一次使用请先看 [`docs/guide.md`](../docs/guide.md)（从接线到运行的完整步骤）。本文是固件的参考手册：改屏幕型号、引脚、协议、三色屏参数时查它。
 
 ```
 firmware/
@@ -19,16 +21,18 @@ firmware/
 
 ## 1. 准备环境
 
-1. 安装 VS Code，在扩展里搜索安装 **PlatformIO IDE**。
-2. 用 VS Code 打开 `firmware/` 这个文件夹（不是仓库根目录）。第一次打开时会自动下载 ESP32 工具链和库，需要等几分钟。
-3. 命令行用户可以直接用 `pio` 命令（PlatformIO Core）。下面的命令都在 `firmware/` 目录下执行。
+1. 在 VS Code 里安装 **PlatformIO IDE** 扩展。
+2. 用 VS Code 打开 `firmware/` 文件夹（不是仓库根目录）。第一次打开会自动下载工具链和库，要等几分钟。
+3. 也可以直接用命令行的 `pio`（PlatformIO Core）。下面的命令都在 `firmware/` 目录下执行。
 
 ## 2. 选择板子（env）
+
+env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄） | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄），**实屏未验证** | 同上，详见第 9 节 |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
 ## 3. 切换屏幕型号
@@ -46,17 +50,17 @@ firmware/
 | `PANEL_GDEY075T7`  | 7.5 寸黑白 | 800x480 | 7.5inch e-Paper (V2) |
 | `PANEL_WS42_TRI`（4） | 4.2 寸三色 | 400x300 | 4.2inch e-Paper (B)/(C)，V2 或 V1；用 `waveshare_esp32_42tri`，见第 9 节 |
 
-型号看屏幕背面或排线上的丝印。三种分辨率各有一套字号和间距，布局会根据分辨率自动选用。
+型号看屏幕背面或排线上的丝印。布局会按分辨率自动选字号和间距。
 
-不改文件也可以临时指定型号：`PLATFORMIO_BUILD_FLAGS="-DEPD_PANEL=2" pio run -e esp32s3`（1 = 4.2 寸，2 = 2.9 寸，3 = 7.5 寸）。
+不改文件也可以临时指定型号：`PLATFORMIO_BUILD_FLAGS="-DEPD_PANEL=2" pio run -e esp32s3`（1 = 4.2 寸，2 = 2.9 寸，3 = 7.5 寸）。PowerShell 写法：`$env:PLATFORMIO_BUILD_FLAGS='-DEPD_PANEL=2'; pio run -e esp32s3`。
 
-> 屏幕刷不出来或者只闪一下时，把 `config.h` 里的 `EPD_RESET_MS` 从 2 改成 10 再试。微雪的驱动板和 HAT 需要 2，裸屏有时需要 10。
+> 屏幕刷不出来或只闪一下：把 `config.h` 里的 `EPD_RESET_MS` 从 2 改成 10 再试。微雪驱动板和 HAT 用 2，裸屏有时要 10。
 
 ## 4. 引脚
 
 ### 微雪 ESP32 驱动板（`waveshare_esp32`）
 
-引脚是驱动板上固定的，不要改：
+引脚是驱动板上固定的，不用接线，也不要改：
 
 | 屏幕信号 | GPIO |
 |---|---|
@@ -69,7 +73,7 @@ firmware/
 
 ### ESP32-S3（`esp32s3`）
 
-用杜邦线连接屏幕转接板。默认接法如下，如果要改，就改 `include/config.h` 里 `BOARD_ESP32S3` 那一段：
+用杜邦线连屏幕转接板。默认接法如下；要改就改 `include/config.h` 里 `BOARD_ESP32S3` 那一段：
 
 | 转接板引脚 | ESP32-S3 |
 |---|---|
@@ -82,7 +86,7 @@ firmware/
 | RST | GPIO 8 |
 | BUSY | GPIO 7 |
 
-转接板上如果有 PWR 引脚，接 3V3。S3 固件使用芯片原生 USB（已开启 `ARDUINO_USB_CDC_ON_BOOT=1`），所以 USB 线要插在板子上标 **USB** 的口，不要插标 **UART/COM** 的口。
+转接板上有 PWR 引脚时，也接 3V3。S3 固件用芯片原生 USB（已开 `ARDUINO_USB_CDC_ON_BOOT=1`），USB 线要插板上标 **USB** 的口，不要插标 **UART/COM** 的口。
 
 ## 5. 编译与烧录
 
@@ -92,7 +96,7 @@ pio run -e waveshare_esp32
 pio run -e waveshare_esp32_42tri   # 4.2 寸三色
 pio run -e esp32s3
 
-# 烧录（会自动找串口；指定串口加 --upload-port COM5）
+# 烧录（自动找串口；指定串口加 --upload-port COM5）
 pio run -e waveshare_esp32 -t upload
 pio run -e esp32s3 -t upload
 
@@ -100,9 +104,9 @@ pio run -e esp32s3 -t upload
 pio device monitor -e waveshare_esp32
 ```
 
-VS Code 里也可以操作：先在底部状态栏选择 env，再点 ✓ 编译、→ 烧录、🔌 打开串口监视器。
+VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、🔌 串口监视器。
 
-ESP32-S3 烧录失败时，按住 **BOOT** 键，按一下 **RST** 键，然后松开 BOOT，让板子进入下载模式后再烧录。烧完后按一次 RST。
+烧录失败时手动进入下载模式：按住 **BOOT**，按一下 **RST**（微雪板叫 **EN**），松开 RST，再松开 BOOT，然后重新烧录。烧完按一次 RST / EN。更多排错见 [`docs/guide.md`](../docs/guide.md) 5.4。
 
 ## 6. 串口协议 v1（简要）
 
@@ -150,20 +154,19 @@ ESP32-S3 烧录失败时，按住 **BOOT** 键，按一下 **RST** 键，然后�
 
 上面这些参数都可以在 `config.h` 的「Behaviour」一节修改。三色屏的刷新规则不同，见第 9 节。
 
-## 8. 字体选择说明
+## 8. 字体
 
-所有标签都用英文，字体只用 U8g2 自带的 Helvetica（标签和数值）和 Logisoso（大号数字），没有引入中文字库。原因：
-- 显示的内容都是数字和简短的英文单词，不需要中文。
-- U8g2 自带的 `wqy` 中文字库（gb2312）每个字号要占 100–200 KB Flash。如果只想要少量字，就得自己用 bdfconv 生成子集，以后每改一个字都要重新生成，维护成本高。
-- 英文 Latin 字体每个字号只有几 KB，换屏或改字号都很轻松。
+标签都是英文，只用 U8g2 自带的 Helvetica（标签和数值）和 Logisoso（大号数字），没有中文字库。原因：显示内容只有数字和简短英文；`wqy` 中文字库每个字号占 100–200 KB Flash，英文字体每个字号只有几 KB。
 
-如果以后需要中文，可以在 `ui.cpp` 的 Theme 里把 `label` 换成 `u8g2_font_wqy12_t_gb2312` 等字体（需要确认 Flash 空间够用）。
+以后要中文，可在 `ui.cpp` 的 Theme 里把 `label` 换成 `u8g2_font_wqy12_t_gb2312` 等字体（先确认 Flash 够用）。
 
 ## 9. 4.2 寸三色屏（`waveshare_esp32_42tri`）
 
 适用：微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（黑/白 + 红或黄）。驱动是 `src/epd_tri.cpp`，按微雪官方驱动 `EPD_4in2b_V2` / `EPD_4in2bc` 的命令时序重新实现，逐项依据见 [`VENDOR_SOURCES.md`](VENDOR_SOURCES.md)。串口协议、JSON v1 字段、`OK`/`ERR` 和布局都和黑白版一样。
 
-> 目前只确认了**编译通过**和**电脑端模拟测试通过**，还没有在实物屏上验证。
+> **状态**：编译通过，电脑端模拟测试通过。**实屏还没验证通过**：上次实测屏幕整屏红色、没有图文，原因还在查（见 [`docs/hardware-bringup-42tri.md`](../docs/hardware-bringup-42tri.md) 和 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)）。`OK` 和 `DIAG ... refresh done` 只说明串口收到、驱动报告刷新完成，不说明屏幕画面正确。
+>
+> 型号不明时先看 [`docs/quickstart-42-tricolor.md`](../docs/quickstart-42-tricolor.md)。
 
 ### 9.1 构建与烧录
 
@@ -173,7 +176,7 @@ pio run -e waveshare_esp32_42tri -t upload     # 烧录
 pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 ```
 
-上电后的 `READY` 行是 `READY epaper-sidescreen v1 WS42TRI 400x300`。驱动板上的型号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。
+上电后的 `READY` 行是 `READY epaper-sidescreen v1 WS42TRI 400x300`。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
 
 ### 9.2 驱动路径（`EPD_TRI_PROFILE`）
 
@@ -246,7 +249,7 @@ DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 
 ### 9.5a 诊断构建 `waveshare_esp32_42tri_calib`
 
-这是为“整屏红色、没有图文”准备的单次复测目标，**不是默认配置**：固定走 `v2_old`，`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`），开机画面换成三条竖色块（黑 | 红/黄 | 白）和黑字标签（`EPD_TRI_TEST_PATTERN=1`，见 `src/tri_calib.h`），仪表盘不变。期望的字节、日志、判读和停止条件见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)。
+这是为“整屏红色、没有图文”准备的单次复测目标，**不是默认配置，不要日常使用**。它固定走 `v2_old`，`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`），开机画面换成三条竖色块（黑 | 红/黄 | 白）和黑字标签（`EPD_TRI_TEST_PATTERN=1`，见 `src/tri_calib.h`），仪表盘不变。期望的字节、日志、判读和停止条件见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)。
 
 ### 9.6 颜色
 
@@ -261,7 +264,13 @@ DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o test_tri && ./test_tri
 ```
 
-测试用一块模拟屏幕解码软件 SPI、回应 `0x2F` 并驱动 BUSY，覆盖以下内容：三条路径各自的命令序列、平面寄存器和 RY 极性；指定路径时不读回；读回结果不一致时报故障且不发送任何数据；BUSY 卡住时在超时内报故障，之后不再尝试；整个刷新过程中串口服务间隔不超过 1 ms、两次服务之间最多发送 51 个 SPI 字节；刷新策略（三色永远全刷、间隔从刷新结束算起、24 h 保底、故障后停止、黑白版行为不变）；模拟 1 小时的数据合并和节流；读回 `0xFF` 时日志标为兜底而不是识别；`planes` 诊断行的计数与线上解码出的位数一致；校准图在两种极性下送出的 `0x10`/`0x13` 逐字节符合手写期望；在“`0x13` 中 0=着色”的假设模型下，`ry_invert=1` 会把白底黑字变成整屏着色（只是模型，不是实屏证据）；开机交接（用和 `main.cpp` 相同的 `RefreshScheduler` 驱动开机全刷和主循环）：开机画面刷新期间收到的多条 stats 只保留最后一条，主机随后断开时，在开机画面刷新完成满 180 s 时全刷显示这条 stats 并标记 OFFLINE，不会拖到 24 h 保底刷新。
+测试用一块模拟屏幕：解码软件 SPI、回应 `0x2F`、驱动 BUSY。这只是软件模拟，**不是实屏证据**。覆盖内容：
+
+- **驱动**：三条路径各自的命令序列、平面寄存器和红/黄极性；指定路径时不读回；读回结果不一致时报故障且不发送数据；BUSY 卡住时在超时内报故障，之后不再尝试；读回 `0xFF` 时日志标为兜底而不是识别。
+- **串口不中断**：整个刷新过程中串口服务间隔不超过 1 ms，两次服务之间最多发 51 个 SPI 字节。
+- **刷新策略**：三色永远全刷；间隔从刷新结束算起；24 h 保底；故障后停止；黑白版行为不变；模拟 1 小时的数据合并和节流。
+- **诊断**：`planes` 行的计数与线上解码出的位数一致；校准图在两种极性下送出的 `0x10`/`0x13` 与手写期望逐字节相符。在“`0x13` 中 0 = 着色”的假设模型下，`ry_invert=1` 会把白底黑字变成整屏着色（只是模型）。
+- **开机交接**：用与 `main.cpp` 相同的 `RefreshScheduler`，开机画面刷新期间收到的多条 stats 只保留最后一条；主机随后断开时，开机画面刷新完成满 180 s 就全刷显示这条 stats 并标记 OFFLINE，不会拖到 24 h 保底刷新。
 
 ### 9.8 限制
 
