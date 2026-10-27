@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -463,6 +464,129 @@ static void test_red_screen_model() {
   }
 }
 
+// ---------------------------------------------------------------------
+// Production env (P-29). The flags live in platformio.ini, so read them
+// from there: run the test from firmware/ (see README §9.7).
+// ---------------------------------------------------------------------
+typedef std::map<std::string, std::vector<std::string>> EnvFlags;  // env -> -D tokens
+
+static EnvFlags readEnvFlags(const char* path) {
+  EnvFlags out;
+  FILE* f = fopen(path, "r");
+  if (!f) return out;
+  char line[512];
+  std::string env;
+  while (fgets(line, sizeof(line), f)) {
+    std::string l(line);
+    size_t c = l.find(';');
+    if (c != std::string::npos) l.erase(c);
+    if (l.compare(0, 5, "[env:") == 0) {
+      env = l.substr(5, l.find(']') - 5);
+      out[env];
+      continue;
+    }
+    if (!l.empty() && l[0] == '[') env.clear();
+    if (env.empty()) continue;
+    for (size_t i = l.find("-D"); i != std::string::npos; i = l.find("-D", i + 2)) {
+      size_t e = l.find_first_of(" \t\r\n", i);
+      out[env].push_back(l.substr(i, e == std::string::npos ? std::string::npos : e - i));
+    }
+  }
+  fclose(f);
+  return out;
+}
+
+static bool hasFlag(const std::vector<std::string>& v, const char* flag) {
+  for (auto& t : v)
+    if (t == flag) return true;
+  return false;
+}
+static int countPrefix(const std::vector<std::string>& v, const char* prefix) {
+  int n = 0;
+  for (auto& t : v) n += t.compare(0, strlen(prefix), prefix) == 0;
+  return n;
+}
+
+static void test_env_flags() {
+  puts("platformio.ini: production env pinned to the calibrated parameters, others unchanged");
+  EnvFlags envs = readEnvFlags("platformio.ini");
+  CHECK(envs.size() == 4);
+  if (envs.size() != 4) {
+    puts("  (run from firmware/ so platformio.ini is found)");
+    return;
+  }
+  const auto& prod = envs["waveshare_esp32_42tri"];
+  CHECK(hasFlag(prod, "-DEPD_PANEL=4"));
+  CHECK(hasFlag(prod, "-DEPD_TRI_PROFILE=2"));          // v2_old, no 0x2F read-back
+  CHECK(hasFlag(prod, "-DEPD_TRI_V2_OLD_RY_INVERT=0"));  // 0x13 = raw ry (P-24 result A)
+  CHECK(hasFlag(prod, "-DEPD_TRI_TEST_PATTERN=0"));      // normal boot screen, not calibration
+  CHECK(countPrefix(prod, "-DEPD_TRI_MIN_REFRESH_MS") == 0);  // 180 s default kept
+  CHECK(countPrefix(prod, "-DEPD_TRI_PROFILE") == 1 && countPrefix(prod, "-DEPD_TRI_V2_OLD_RY_INVERT") == 1 &&
+        countPrefix(prod, "-DEPD_TRI_TEST_PATTERN") == 1);  // one definition each, no clash
+  const auto& cal = envs["waveshare_esp32_42tri_calib"];
+  CHECK(hasFlag(cal, "-DEPD_TRI_PROFILE=2") && hasFlag(cal, "-DEPD_TRI_V2_OLD_RY_INVERT=0") &&
+        hasFlag(cal, "-DEPD_TRI_TEST_PATTERN=1"));
+  for (const char* bw : {"waveshare_esp32", "esp32s3"}) {
+    const auto& v = envs[bw];
+    CHECK(!v.empty());
+    CHECK(countPrefix(v, "-DEPD_TRI_") == 0 && countPrefix(v, "-DEPD_PANEL") == 0);  // B/W default panel
+  }
+}
+
+// The production driver configuration (fixed v2_old, ry_invert 0) on a
+// dashboard-like frame, twice in a row (online, then with the OFFLINE
+// badge): no read-back, every refresh starts from reset, both planes go out
+// exactly as drawn. Under the H1 panel model (supported by the P-24 run,
+// still a model) the panel shows the frame as drawn: white background,
+// black text, colour only where drawn in colour.
+static void drawDashboardLike(bool offline) {
+  planes.fill(TRI_WHITE);
+  tricalib::fillRect(planes, 0, 0, 400, 28, TRI_BLACK);     // header bar
+  tricalib::fillRect(planes, 8, 8, 60, 12, TRI_WHITE);      // time text cut out of the bar
+  tricalib::fillRect(planes, 199, 32, 1, 264, TRI_BLACK);   // column divider
+  tricalib::fillRect(planes, 10, 40, 120, 2, TRI_COLOR);    // section underline
+  tricalib::fillRect(planes, 210, 40, 120, 2, TRI_COLOR);
+  tricalib::fillRect(planes, 10, 60, 150, 32, TRI_BLACK);   // big number
+  tricalib::fillRect(planes, 210, 60, 170, 12, TRI_BLACK);  // CPU bar
+  tricalib::fillRect(planes, 210, 80, 160, 12, TRI_COLOR);  // bar >= alert %
+  if (offline) {
+    tricalib::fillRect(planes, 300, 2, 96, 24, TRI_COLOR);  // OFFLINE badge
+    tricalib::fillRect(planes, 310, 8, 70, 12, TRI_WHITE);  // white text in it
+  }
+}
+
+static void test_production_dashboard() {
+  puts("production config (v2_old fixed, ry_invert=0): two dashboard frames sent as drawn");
+  FakePanel f(FakePanel::OLD);
+  f.floatBits = {0xFF};
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_V2_OLD, false));
+  CHECK(e.begin());
+  CHECK(f.countCmd(0x2F) == 0);  // fixed path: no read-back
+  CHECK(f.logHas("config profile=v2_old path=v2_old ry_invert=0"));
+  for (int frame = 0; frame < 2; frame++) {
+    drawDashboardLike(frame == 1);
+    CHECK(e.display(planes.black, planes.ry));
+    std::vector<uint8_t> b = f.dataAfter(0x10, frame), r = f.dataAfter(0x13, frame);
+    CHECK(equals(b, planes.black, false));
+    CHECK(equals(r, planes.ry, false));  // raw ry, not inverted
+    if (b.size() != 15000 || r.size() != 15000) continue;
+    long same = 0, white = 0, colour = 0;
+    for (int y = 0; y < 300; y++)
+      for (int x = 0; x < 400; x++) {
+        TriColor c = modelPanel(b, r, x, y);
+        same += c == planes.get(x, y);
+        white += c == TRI_WHITE;
+        colour += c == TRI_COLOR;
+      }
+    CHECK(same == 120000);
+    CHECK(white > 120000 / 2);  // white background, not a coloured screen
+    CHECK(colour < 120000 / 20);
+  }
+  // reset -> power on -> refresh -> deep sleep for each frame
+  CHECK(f.countCmd(0x04) == 2 && f.countCmd(0x12) == 2 && f.countCmd(0x07) == 2);
+  CHECK(!e.faulted());
+}
+
 static const RefreshPolicy TRI{true, 180000, 0, 0, 24UL * 3600 * 1000};
 static const RefreshPolicy BW{false, 5000, 20, 30UL * 60 * 1000, 0};
 
@@ -652,6 +776,45 @@ static void test_boot_handoff_bw() {
   if (d.shown.size() >= 2) CHECK(d.shown[1].v.value == 7 && d.shown[1].start == d.shown[0].done + 5000);
 }
 
+// Host stops (disconnect) and later comes back: OFFLINE is drawn once at the
+// first allowed refresh after the 60 s timeout, nothing is refreshed while
+// the host stays away, and the first refresh after it returns shows ONLINE
+// with the newest values. All gaps >= 180 s from the end of the previous one.
+static void test_offline_recovery() {
+  puts("host gone -> OFFLINE once; host back -> ONLINE with newest value; 180 s gaps kept");
+  SimDevice d(TRI);
+  d.refreshMs = 23000;  // P-24 measured total_ms ~23 s
+  const uint32_t stop = 400000, resume = 1000000, end = 1600000;
+  for (uint32_t t = 1000; t < stop; t += 10000) d.msgs.push_back({t, (int)t});
+  for (uint32_t t = resume; t < end; t += 10000) d.msgs.push_back({t, (int)t});
+  const int lastBefore = 391000;
+  d.boot();
+  d.runUntil(end);
+  for (size_t i = 1; i < d.shown.size(); i++) CHECK(d.shown[i].start - d.shown[i - 1].done >= 180000);
+  int offlineIdx = -1;
+  for (size_t i = 0; i < d.shown.size(); i++)
+    if (d.shown[i].v.hasData && !d.shown[i].v.online) {
+      offlineIdx = (int)i;
+      break;
+    }
+  CHECK(offlineIdx > 0);
+  if (offlineIdx <= 0) return;
+  const auto& off = d.shown[offlineIdx];
+  printf("  OFFLINE refresh started at %u ms (last message %d ms)\n", off.start, lastBefore);
+  CHECK(off.v.value == lastBefore);  // last values kept
+  CHECK(off.start >= (uint32_t)lastBefore + 60000);
+  CHECK(off.start < resume);
+  CHECK((size_t)offlineIdx + 1 < d.shown.size());
+  if ((size_t)offlineIdx + 1 >= d.shown.size()) return;
+  const auto& back = d.shown[offlineIdx + 1];  // nothing else drawn while the host is away
+  printf("  first refresh after resume started at %u ms, online=%d value=%d\n", back.start, back.v.online,
+         back.v.value);
+  CHECK(back.start >= resume);
+  CHECK(back.start < resume + 10);  // OFFLINE was long enough ago: shown right away
+  CHECK(back.v.online);
+  CHECK(back.v.value == (int)(resume + (back.start - resume) / 10000 * 10000));  // newest
+}
+
 int main() {
   test_auto_new();
   test_auto_old(true);
@@ -675,6 +838,9 @@ int main() {
   test_boot_handoff();
   test_boot_handoff_online();
   test_boot_handoff_bw();
+  test_env_flags();
+  test_production_dashboard();
+  test_offline_recovery();
   printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

@@ -74,6 +74,10 @@
 // =====================================================================
 //  4. Three-colour 4.2" (EPD_PANEL == PANEL_WS42_TRI) — see README §9
 // =====================================================================
+// The values below are generic defaults. env waveshare_esp32_42tri (the
+// production build for this project's panel) overrides PROFILE, RY_INVERT
+// and TEST_PATTERN with -D flags in platformio.ini; a -D flag always wins
+// over the #ifndef default here.
 // Vendor code path:
 //   0 = auto_v2 (default): Waveshare EPD_4in2b_V2 rule — send 0x2F, read one
 //       byte back on DIN; 0x01 -> v2_new, anything else -> v2_old. Only picks
@@ -135,3 +139,7 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 
 #define FW_NAME    "epaper-sidescreen"
 #define FW_PROTO   "v1"
+// Firmware release. Three-colour builds print it before READY as
+// "DIAG fw version=... test_pattern=N" (READY itself is unchanged).
+//   1.1.0  P-29: production three-colour env pinned to v2_old / ry_invert 0
+#define FW_VERSION "1.1.0"

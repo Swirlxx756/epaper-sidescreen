@@ -6,7 +6,7 @@ ESP32 墨水屏副屏的固件，用 PlatformIO（Arduino 框架）构建。ESP3
 
 ```
 firmware/
-├── platformio.ini      三个 env：waveshare_esp32 / waveshare_esp32_42tri / esp32s3
+├── platformio.ini      四个 env：waveshare_esp32 / waveshare_esp32_42tri / waveshare_esp32_42tri_calib（诊断用）/ esp32s3
 ├── include/config.h    选屏幕型号、引脚、刷新参数   ← 一般只改这里
 ├── VENDOR_SOURCES.md   三色驱动的厂商来源和逐项依据
 ├── src/
@@ -32,7 +32,8 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄），**实屏未验证** | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.1.0，参数按 P-24 实屏校准固定；**正式仪表盘实屏待验证** | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
 ## 3. 切换屏幕型号
@@ -164,9 +165,25 @@ VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、�
 
 适用：微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（黑/白 + 红或黄）。驱动是 `src/epd_tri.cpp`，按微雪官方驱动 `EPD_4in2b_V2` / `EPD_4in2bc` 的命令时序重新实现，逐项依据见 [`VENDOR_SOURCES.md`](VENDOR_SOURCES.md)。串口协议、JSON v1 字段、`OK`/`ERR` 和布局都和黑白版一样。
 
-> **状态**：编译通过，电脑端模拟测试通过。**实屏还没验证通过**：上次实测屏幕整屏红色、没有图文，原因还在查（见 [`docs/hardware-bringup-42tri.md`](../docs/hardware-bringup-42tri.md) 和 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)）。`OK` 和 `DIAG ... refresh done` 只说明串口收到、驱动报告刷新完成，不说明屏幕画面正确。
+> **状态（2026-10-28，P-29）**：正式 env 改为 P-24 实屏校准用过的参数（固定 `v2_old`、`EPD_TRI_V2_OLD_RY_INVERT=0`），开机显示正常画面和仪表盘，不显示校准图。编译和电脑端模拟测试通过。**正式仪表盘还没有实屏验证**，由后续硬件任务按 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md) 联调。
 >
-> 型号不明时先看 [`docs/quickstart-42-tricolor.md`](../docs/quickstart-42-tricolor.md)。
+> 历史：P-20（2026-10-28）用旧默认 `auto_v2`/`ry_invert=1` 实测整屏红色、没有图文；P-24 同日用校准构建（`v2_old`/`ry_invert=0`）实测，用户选 A“黑红黄，显示正常”。这支持假设 H1（旧路径 RY 极性），但只在一块屏、一张校准图上验证过，不算已证实的唯一根因。详见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md) 和 [`docs/tricolor-red-screen-retest.md`](../docs/tricolor-red-screen-retest.md)。
+>
+> `OK` 和 `DIAG ... refresh done` 只说明串口收到、驱动报告刷新完成，不说明屏幕画面正确。型号不明时先看 [`docs/quickstart-42-tricolor.md`](../docs/quickstart-42-tricolor.md)。
+
+### 9.0 正式 env 的参数和优先级
+
+| 宏 | `config.h` 通用默认 | 正式 env `waveshare_esp32_42tri` | 诊断 env `..._calib` |
+|---|---|---|---|
+| `EPD_TRI_PROFILE` | `0`（`auto_v2`） | `2`（`v2_old`，不做 0x2F 读回） | `2` |
+| `EPD_TRI_V2_OLD_RY_INVERT` | `1` | `0`（`0x13` 发原始 ry） | `0` |
+| `EPD_TRI_TEST_PATTERN` | `0` | `0`（正常开机画面） | `1`（校准图） |
+| 其他（180 s 间隔、超时、24 h 保底等） | 见 9.3 | 用通用默认，未改 | 同左 |
+
+- **为什么改**：P-24 在本项目这块屏上实测，`v2_old` + 原始 ry 显示正确；旧默认 `auto_v2`/invert1 在 P-20 显示整屏红色。正式 env 直接用有实屏依据的这组参数。固定 `v2_old` 也去掉了“读回 `0xFF` 只是兜底”的不确定性，与 P-24 实测的路径完全一致。
+- **为什么只改 env，不改 `config.h` 默认**：这只是单块屏的结果。别的三色屏（例如真正的 `v2_new` 屏）可能需要 `auto_v2`，所以通用默认保持不变。
+- **优先级**：`platformio.ini` 里 env 的 `-D` 参数 > `config.h` 里的 `#ifndef` 默认值。要改正式 env 的某个值，直接改 env 里那一行，不要再追加同名 `-D`（重复定义只会出编译警告，取值不可靠）。`test/native` 会检查正式 env 每个宏只定义一次。
+- **其他 env 不受影响**：`waveshare_esp32`、`esp32s3` 没有任何 `EPD_TRI_*` 参数，仍用 4.2 寸黑白默认屏；诊断 env `waveshare_esp32_42tri_calib` 保持原样。
 
 ### 9.1 构建与烧录
 
@@ -176,15 +193,17 @@ pio run -e waveshare_esp32_42tri -t upload     # 烧录
 pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 ```
 
-上电后的 `READY` 行是 `READY epaper-sidescreen v1 WS42TRI 400x300`。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
+烧录时用 `--upload-port COMx` 指定唯一的目标端口；端口号每次以 `python host/epaper_host.py --list-ports` 当场列出的为准，不要沿用旧记录里的 COM 号。
+
+上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.1.0 test_pattern=0`，然后是 `READY epaper-sidescreen v1 WS42TRI 400x300`（READY 格式没有变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
 
 ### 9.2 驱动路径（`EPD_TRI_PROFILE`）
 
 | 值 | 名称 | 行为 | 厂商来源 |
 |---|---|---|---|
-| `0`（默认） | `auto_v2` | 复位后发 `0x2F`，把 DIN（GPIO14）切成输入读回 1 字节；`0x01` 走 `v2_new`，其他值走 `v2_old` | `EPD_4in2b_V2` 的 `Init()` |
+| `0`（`config.h` 默认；正式 env 不用） | `auto_v2` | 复位后发 `0x2F`，把 DIN（GPIO14）切成输入读回 1 字节；`0x01` 走 `v2_new`，其他值走 `v2_old` | `EPD_4in2b_V2` 的 `Init()` |
 | `1` | `v2_new` | `0x24`/`0x26` 写两平面，`0x22 F7`+`0x20` 刷新，BUSY 高电平=忙，休眠 `0x10 03` | `*_new` 函数 |
-| `2` | `v2_old` | `0x04` 上电，`0x10`/`0x13` 写两平面，`0x12` 刷新，查 BUSY 前先发 `0x71`，低电平=忙，休眠 `0x50 F7`→`0x02`→`0x07 A5` | `*_old` 函数 |
+| `2`（正式 env、诊断 env） | `v2_old` | `0x04` 上电，`0x10`/`0x13` 写两平面，`0x12` 刷新，查 BUSY 前先发 `0x71`，低电平=忙，休眠 `0x50 F7`→`0x02`→`0x07 A5` | `*_old` 函数 |
 | `3` | `bc_v1` | 4.2 寸 B/C 第一代：`0x06` 升压、`0x04`、`0x10`/`0x13`、`0x12`，复位低电平 200 ms，休眠 `0x02`→`0x07 A5` | `EPD_4in2bc` |
 
 - 自动模式只做厂商自己的“新/旧”二选一，**不能**识别商品型号，**不能**区分红色和黄色，也**不能**识别 `bc_v1`（第一代屏要手动设成 `3`）。
@@ -195,7 +214,7 @@ pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 
 | 宏 | 默认 | 说明 |
 |---|---|---|
-| `EPD_TRI_V2_OLD_RY_INVERT` | `1` | 只影响 `v2_old`。两份厂商 V2 代码的旧路径极性相反（见 VENDOR_SOURCES §3）；红/黄和白底颠倒时设为 `0` |
+| `EPD_TRI_V2_OLD_RY_INVERT` | `1`（正式 env 为 `0`） | 只影响 `v2_old`。两份厂商 V2 代码的旧路径极性相反（见 VENDOR_SOURCES §3）；红/黄和白底颠倒时设为 `0` |
 | `EPD_TRI_RESET_LOW_MS` | `0` | 复位低电平时长；`0` 表示用厂商值（V2 2 ms，B/C V1 200 ms） |
 | `EPD_TRI_PROBE_READS` | `3` | 自动模式要求结果一致的读回次数（厂商只读 1 次） |
 | `EPD_TRI_BUSY_TIMEOUT_MS` | `5000` | 复位、上电、断电时等待 BUSY 的上限 |
@@ -204,7 +223,7 @@ pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 | `EPD_TRI_MAX_IDLE_MS` | 24 h | 内容一直不变时，也至少隔这么久刷新一次（厂商建议三色屏至少每 24 h 刷新一次） |
 | `EPD_TRI_ALERT_PCT` | `90` | CPU/MEM/DISK/GPU 条达到这个百分比时用红/黄色填充 |
 
-例如强制走 `v2_new` 并缩短间隔：
+正式 env 现在的写法如下。要改某个值（例如换一块需要 `v2_new` 的屏），就地改对应那一行，不要追加第二个同名 `-D`；改了就不再是 P-24 校准过的配置，需要重新实测：
 
 ```ini
 [env:waveshare_esp32_42tri]
@@ -212,8 +231,9 @@ build_flags =
     ${env.build_flags}
     -DBOARD_WAVESHARE_ESP32
     -DEPD_PANEL=4
-    -DEPD_TRI_PROFILE=1
-    -DEPD_TRI_MIN_REFRESH_MS=120000UL
+    -DEPD_TRI_PROFILE=2
+    -DEPD_TRI_V2_OLD_RY_INVERT=0
+    -DEPD_TRI_TEST_PATTERN=0
 ```
 
 ### 9.4 刷新、复位、BUSY 和休眠
@@ -230,6 +250,7 @@ build_flags =
 诊断行都以 `DIAG ` 开头，和 `OK`/`ERR`/`READY` 互不干扰（电脑端会忽略不认识的行），已有消息的字段和含义都没有改。
 
 ```
+DIAG fw version=1.1.0 test_pattern=0
 DIAG epd probe cmd=0x2F reads=0x01,0x01,0x01 rule=0x01->v2_new,else->v2_old basis=read_0x01
 DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback note=0xFF_same_as_undriven_DIN
 DIAG epd config profile=auto_v2 path=v2_new ry_invert=1 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000
@@ -245,11 +266,12 @@ DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 - `planes`：每次刷新前实际送出的位数。`black_ink_px` 是黑平面的 0 位数，`ry_color_px` 是画面要求的红/黄像素数，`ry_sent_zero_bits`/`ry_sent_one_bits` 是红/黄平面实际发出的 0/1 位数（反相后）。它只说明发出了什么，不说明屏幕显示了什么。
 - `refresh_fast`：BUSY 很快就释放了，通常说明 BUSY 引脚没有跟着屏幕变化，或者选错了路径。这只是警告，不算故障。
 - `busy_timeout` 的 `stage` 可能是 `init`、`swreset`、`power_on`、`refresh`、`power_off`。
-- 开机时的 `probe`/`config` 行会出现在 `READY` 之前。
+- 开机时的 `probe`/`config`/`fw` 行会出现在 `READY` 之前。正式 env 固定路径，所以没有 `probe` 行，`config` 行是 `profile=v2_old path=v2_old ry_invert=0`。
+- `fw`：固件版本和是否为诊断构建（`test_pattern=1`）。只有三色构建打印这一行，黑白构建的输出不变。
 
 ### 9.5a 诊断构建 `waveshare_esp32_42tri_calib`
 
-这是为“整屏红色、没有图文”准备的单次复测目标，**不是默认配置，不要日常使用**。它固定走 `v2_old`，`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`），开机画面换成三条竖色块（黑 | 红/黄 | 白）和黑字标签（`EPD_TRI_TEST_PATTERN=1`，见 `src/tri_calib.h`），仪表盘不变。期望的字节、日志、判读和停止条件见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)。
+这是为“整屏红色、没有图文”准备的单次复测目标，**不是默认配置，不要日常使用**。P-24 已用它完成校准（用户选 A）；日常请烧正式 env `waveshare_esp32_42tri`，驱动参数相同，只是不显示校准图。它固定走 `v2_old`，`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`），开机画面换成三条竖色块（黑 | 红/黄 | 白）和黑字标签（`EPD_TRI_TEST_PATTERN=1`，见 `src/tri_calib.h`），仪表盘不变。期望的字节、日志、判读和停止条件见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md)。
 
 ### 9.6 颜色
 
@@ -271,10 +293,14 @@ g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o t
 - **刷新策略**：三色永远全刷；间隔从刷新结束算起；24 h 保底；故障后停止；黑白版行为不变；模拟 1 小时的数据合并和节流。
 - **诊断**：`planes` 行的计数与线上解码出的位数一致；校准图在两种极性下送出的 `0x10`/`0x13` 与手写期望逐字节相符。在“`0x13` 中 0 = 着色”的假设模型下，`ry_invert=1` 会把白底黑字变成整屏着色（只是模型）。
 - **开机交接**：用与 `main.cpp` 相同的 `RefreshScheduler`，开机画面刷新期间收到的多条 stats 只保留最后一条；主机随后断开时，开机画面刷新完成满 180 s 就全刷显示这条 stats 并标记 OFFLINE，不会拖到 24 h 保底刷新。
+- **正式 env（P-29）**：
+  - `test_env_flags` 读 `platformio.ini`：正式 env 是 `PROFILE=2`、`RY_INVERT=0`、`TEST_PATTERN=0`，每个只定义一次，没有改 180 s 间隔；诊断 env 不变；两个黑白 env 没有任何三色参数。所以测试必须在 `firmware/` 下运行。
+  - `test_production_dashboard`：用正式 env 的驱动配置连发两帧仪表盘样图（在线、带 OFFLINE 标记）。不发 `0x2F`；`0x10`/`0x13` 与绘制的平面逐字节相同（`0x13` 不取反）；每帧都从复位、上电开始，以休眠结束。在 H1 模型下画面与绘制一致、以白底为主（只是模型）。
+  - `test_offline_recovery`：主机停发后，超时满 60 s 后的第一次允许刷新显示 OFFLINE 和停发前最后的值；主机不在期间不再刷新；主机恢复后第一次刷新显示 ONLINE 和最新值；所有间隔从刷新完成算都不少于 180 s。
 
 ### 9.8 限制
 
-- 没有在实物上验证。颜色是否正确、BUSY 是否正常释放、休眠后能否再次初始化，都要实物联调确认。
+- 正式 env 的参数只在一块屏、一张校准图上实测过（P-24）。正式仪表盘的图文和颜色、数据更新、断线与恢复、休眠后多次再初始化，都要后续硬件任务实测确认，步骤见 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md)。
 - 软件 SPI 每次刷新要传约 30 KB，传输时间预计不到 1 秒（未实测），远小于约 15 秒的刷新时间。
 - 帧缓冲是两块 15000 字节的静态内存。
 - 只实现了 ESP32 驱动板的 env。S3 理论上可以通过 `-DEPD_PANEL=4` 使用，但没有提供 env，也没有测试过。
