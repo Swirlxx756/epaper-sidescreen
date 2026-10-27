@@ -1,6 +1,9 @@
 # 本机官方示例 4.2 寸三色分支核查（P-12）
 
-核查对象：本机只读资料 `C:\Users\27189\Downloads\E-Paper_ESP32_Driver_Board_Code\E-Paper_ESP32_Driver_Board_Code`。对照对象：当前仓库的 `firmware/include/config.h`、`firmware/src/ui.cpp`、`firmware/src/main.cpp`。
+> **记录性质**：P-12 当时的核查记录。记录日期：2026-10-28（P-12 提交日，依据 git log `eff9391`；不代表实际核查时刻）。
+> 下文的“当时”指 P-12 核查时的代码状态：当时的 firmware 只有黑白驱动。之后 firmware 已加入三色驱动（`epd_tri.h`、`TriPlanes`、`EPD_TRI_PROFILE`），下文关于固件的描述不代表现在的状态。
+
+核查对象：本机只读资料 `C:\Users\27189\Downloads\E-Paper_ESP32_Driver_Board_Code\E-Paper_ESP32_Driver_Board_Code`。对照对象：P-12 核查时仓库中的 `firmware/include/config.h`、`firmware/src/ui.cpp`、`firmware/src/main.cpp`。
 
 本次只写核查报告。没有修改固件，没有烧录，没有连接硬件，没有编译，也不宣称实测通过。型号确认与通用兼容性指南属于 P-7 和 `docs/guide.md` 的范围，本文不重复。
 
@@ -8,8 +11,8 @@
 
 1. 官方包有 3 个 4.2 寸三色入口：`epd4in2bc-demo`、`epd4in2b_V2-demo`、`epd4in2b_V2_old-demo`。都是 400×300、双平面（黑白 + 红或黄），但分属两代命令集。
 2. 三个三色入口都没有声明控制器型号或商品型号。整个 `examples` 唯一的控制器字符串 `//UC8176C` 在单色分支，不能用于推断三色屏。
-3. 三色例程的引脚与当前 `BOARD_WAVESHARE_ESP32` 完全一致，可直接复用。
-4. 当前固件是纯黑白：默认 `GDEY042T81`（SSD1683），`GxEPD2_BW`，单平面。不能直接驱动三色屏。
+3. 三色例程的引脚与当时 `BOARD_WAVESHARE_ESP32` 完全一致，可直接复用。
+4. 当时固件是纯黑白：默认 `GDEY042T81`（SSD1683），`GxEPD2_BW`，单平面。不能直接驱动三色屏。
 5. 代码不能确定用户手中屏的型号。要看屏背丝印、FPC 或订单。因此本轮不挑分支、不自动轮试、不烧录。
 
 ## 下一步
@@ -48,7 +51,7 @@
 
 - Demo 的 `Imagesize` 公式为 `((WIDTH % 8 == 0) ? WIDTH / 8 : WIDTH / 8 + 1) * HEIGHT`，对 400×300 即 `400/8*300` = 15000 字节。三个三色 Demo 各申请两个同样大小的缓冲区（`epd4in2bc-demo.ino:21-29`、`epd4in2b_V2-demo.ino:21-29`、`epd4in2b_V2_old-demo.ino:21-29`）。
 - `epd4in2b_V2-demo/ImageData.c:34` 的 `gImage_4in2bc_b[]` 与 `gImage_4in2bc_ry[]` 各含 15000 个 payload 字节。数组声明行末的 `/* 0X00,0X01,0X90,0X01,0X2C,0X01, */` 只是 400/300 的十六进制注释，不属于数据。三个三色 Demo 的 `ImageData.c` 都经去注释后逐字节统计确认。
-- 对当前固件的含义：三色需要两块 15000 字节平面（黑/白 + 红/黄），约 30 KB 帧缓冲；当前黑白驱动只需一块。能否容纳还要看 JSON、String、栈的余量，本文未做堆占用实测。
+- 对当时固件的含义：三色需要两块 15000 字节平面（黑/白 + 红/黄），约 30 KB 帧缓冲；当时黑白驱动只需一块。能否容纳还要看 JSON、String、栈的余量，本文未做堆占用实测。
 
 ### 3.2 控制器：三个三色分支都没有声明
 
@@ -63,10 +66,10 @@
 - `src/DEV_Config.cpp:32-44` 初始化上述引脚；`:80-98` 用软件翻转 SCK/MOSI 实现 `DEV_SPI_WriteByte()`。
 - `:100-117` 的 `DEV_SPI_ReadByte()` 会把 **MOSI 引脚切换为输入** 再逐位读取。代码中没有独立的 MISO 引脚定义。也就是说，官方 V2 的 `0x2F` 探测是在 MOSI 引脚上反向读取，不是常规硬件 SPI 的 MISO。
 
-与当前固件的关系：
+与当时固件的关系：
 
 - `<项目根>/firmware/include/config.h:19-26` 的 `BOARD_WAVESHARE_ESP32` 引脚与上表逐项一致；`firmware/platformio.ini:24-25` 也注明这组固定引脚。引脚层面可以直接复用。
-- `<项目根>/firmware/include/config.h:53` 定义 `EPD_MISO -1`，注释为 "e-paper is write-only"。`firmware/src/ui.cpp:233-234` 用 `SPI.begin(EPD_SCK, EPD_MISO, EPD_MOSI, EPD_CS)` 走硬件 SPI。所以当前代码路径不会执行官方的 `0x2F` 读回，也没有可用的读回线。
+- `<项目根>/firmware/include/config.h:53` 定义 `EPD_MISO -1`，注释为 "e-paper is write-only"。`firmware/src/ui.cpp:233-234` 用 `SPI.begin(EPD_SCK, EPD_MISO, EPD_MOSI, EPD_CS)` 走硬件 SPI。所以当时的代码路径不会执行官方的 `0x2F` 读回，也没有可用的读回线。
 
 ### 3.4 复位与 BUSY
 
@@ -81,7 +84,7 @@
 
 `EPD_4in2b_V2_old.cpp` 是同一套逻辑的独立副本，复位/BUSY 行号分别为 `:39-47`、`:79-105`、`:184-207`。因此"old-demo 会强制旧面板"不成立：它同样先做 `0x2F` 自动检测（`:184-207`），只是公开函数加了 `_1` 后缀。
 
-对当前固件：`config.h:57-59` 只有一个 `EPD_RESET_MS`，默认 2 ms。这能匹配 V2，但不匹配 `EPD_4in2bc` 的 200 ms。BUSY 极性也不能用同一个常量覆盖新/旧路径。`ui.cpp:236-237` 把 BUSY 处理交给 GxEPD2 的 busy callback，接入三色驱动时必须确认该回调的极性。
+对当时固件：`config.h:57-59` 只有一个 `EPD_RESET_MS`，默认 2 ms。这能匹配 V2，但不匹配 `EPD_4in2bc` 的 200 ms。BUSY 极性也不能用同一个常量覆盖新/旧路径。`ui.cpp:236-237` 把 BUSY 处理交给 GxEPD2 的 busy callback，接入三色驱动时必须确认该回调的极性。
 
 ### 3.5 色平面与反相
 
@@ -114,11 +117,11 @@
 
 Demo 调用顺序一致：`Init()` → `Clear()` → `Display()` → 绘图 → `Display()` → `Clear()` → `Sleep()`（`epd4in2b_V2-demo.ino:15-16,42,77,82,85`、`epd4in2bc-demo.ino:15-16,42,77,82,85`、`epd4in2b_V2_old-demo.ino:15-16,42,77,82,85`，`_old` 版调用 `_1` 后缀）。
 
-## 4. 对照当前固件
+## 4. 对照当时固件（P-12 核查时）
 
-### 4.1 现状
+### 4.1 当时的状态
 
-- **选屏**：`firmware/include/config.h:7` 默认 `PANEL_GDEY042T81`（4.2" 400×300 黑白，Waveshare 4.2" V2，SSD1683）；`:8-9` 另两个也是黑白；`:11-13` 编译期选择。没有任何三色宏。
+- **选屏**：`firmware/include/config.h:7` 默认 `PANEL_GDEY042T81`（4.2" 400×300 黑白，Waveshare 4.2" V2，SSD1683）；`:8-9` 另两个也是黑白；`:11-13` 编译期选择。当时没有任何三色宏。
 - **驱动**：`firmware/src/ui.cpp:3` 只包含 `GxEPD2_BW.h`；`:29` 实例化 `GxEPD2_BW<EPD_DRIVER, EPD_DRIVER::HEIGHT>`；`:12-26` 的面板映射全是单色类。
 - **绘制**：`ui.cpp:74-78` 的 `text()` 只在 `GxEPD_BLACK`/`GxEPD_WHITE` 间切换；`:133-146` 的页眉和反色徽章也只用黑白；`:257` 每次 `fillScreen(GxEPD_WHITE)` 后绘制。没有红/黄前景色，也没有第二个平面。
 - **刷新**：`firmware/src/main.cpp:185-211` 的 `refreshIfNeeded()` 默认局部刷新；`:193` 只在强制全刷、首次仪表盘、达到 `FULL_REFRESH_EVERY` 或 `FULL_REFRESH_MS` 时才 `full=true`；`:201` 调 `ui::render(snap, full)`。`config.h:67-69` 为 5 秒最小间隔、20 次局部刷新、30 分钟全刷。
@@ -127,7 +130,7 @@ Demo 调用顺序一致：`Init()` → `Clear()` → `Display()` → 绘图 → 
 
 ### 4.2 差距表
 
-| 维度 | 官方 4.2 三色 | 当前固件 | 差距/适配方向 |
+| 维度 | 官方 4.2 三色 | 当时固件 | 差距/适配方向 |
 |---|---|---|---|
 | 面板与驱动 | 未声明型号/控制器；`EPD_4in2bc`、`EPD_4in2b_V2` 两代命令集 | `GDEY042T81`/SSD1683 黑白，`GxEPD2_BW` | 需要三色驱动类，或按官方命令集实现的最小驱动；不能沿用 `GxEPD2_BW` |
 | 分辨率 | 400×300 | 400×300（`config.h:7`） | 布局、字号可复用 |
@@ -151,12 +154,12 @@ Demo 调用顺序一致：`Init()` → `Clear()` → `Display()` → 绘图 → 
 
 ### 4.4 适配所需修改（本轮不做）
 
-1. **选屏层**：`config.h` 增加"三色 + 已确认型号"的编译期选项。默认仍是黑白 `GDEY042T81`，型号不明时不改默认值。
+1. **选屏层**：`config.h` 增加"三色 + 已确认型号"的编译期选项。当时默认是黑白 `GDEY042T81`，型号不明时不改默认值。
 2. **驱动层**：用支持三色的驱动类（如 GxEPD2 的三色家族，具体类要等型号确认）或最小自写驱动替换 `GxEPD2_BW`，需要两个 15000 字节平面。
 3. **绘制层**：`ui.cpp` 的 `text()`、`barRow()`、页眉等处增加红/黄前景色；`fillScreen` 和清屏同时处理两个平面。`display.width()/height()` 仍可复用。
 4. **刷新层**：三色路径禁用 `setPartialWindow`，每次全屏更新；重新评估 `MIN_REFRESH_MS`、`FULL_REFRESH_EVERY`、`FULL_REFRESH_MS`。
 5. **时序层**：复位脉宽、BUSY 极性、休眠序列做成按面板选择的常量。不能靠一个 `EPD_RESET_MS` 覆盖旧 B/C 的 200 ms 和 V2 的 2 ms。
-6. **自动检测层**：当前 `EPD_MISO -1` 读不到 `0x2F` 的返回。若要复用官方新/旧自动分支，需要硬件提供可读回的数据线，并改 SPI 初始化；否则只能先由标签或订单确认型号，再选一条固定路径。
+6. **自动检测层**：当时 `EPD_MISO -1` 读不到 `0x2F` 的返回。若要复用官方新/旧自动分支，需要硬件提供可读回的数据线，并改 SPI 初始化；否则只能先由标签或订单确认型号，再选一条固定路径。
 7. **内存层**：第二平面约 +15 KB；还要叠加 JSON 文档、String、栈。上板时看 Free Heap 和最大连续块。本文未做运行时测量。
 
 ## 5. 这些例程能否确定实物型号
@@ -179,7 +182,7 @@ Demo 调用顺序一致：`Init()` → `Clear()` → `Display()` → 绘图 → 
 1. 按 `readme_EN.txt:16-18` 了解官方安装方式：把整个 `esp32-waveshare-epd` 放到 Arduino 的 `hardware/espressif/esp32/libraries` 下，或用 Arduino IDE 的库方式引入。本项目是 PlatformIO，不能直接把 `.ino` 当 PlatformIO 源文件编译。
 2. 只读打开三个入口，确认首行打印和调用序列：`examples/epd4in2bc-demo/epd4in2bc-demo.ino:11-16`、`examples/epd4in2b_V2-demo/epd4in2b_V2-demo.ino:11-16`、`examples/epd4in2b_V2_old-demo/epd4in2b_V2_old-demo.ino:11-16`。
 3. 对照 `src/utility/EPD_4in2bc.h:90-95`、`EPD_4in2b_V2.h:36-41`、`EPD_4in2b_V2_old.h:38-44`，确认分辨率与双平面签名。不要把 `epd4in2-demo`、`epd4in2_V2-demo` 当三色例程。
-4. 阅读 `src/DEV_Config.cpp:100-117`，确认 `0x2F` 读回依赖 MOSI 反向读取，这与当前 `EPD_MISO -1` 的硬件 SPI 路径不同。
+4. 阅读 `src/DEV_Config.cpp:100-117`，确认 `0x2F` 读回依赖 MOSI 反向读取，这与当时 `EPD_MISO -1` 的硬件 SPI 路径不同。
 
 ### 6.2 硬件验证入口（仅在型号已确认且用户同意烧录后）
 
@@ -219,6 +222,6 @@ Demo 调用顺序一致：`Init()` → `Clear()` → `Display()` → 绘图 → 
 
 - 用户实物的商品型号、控制器型号、B/C 颜色、V2/非 V2 批次仍未知。本文不能也不应替用户选定分支。
 - 官方两份 V2 副本在旧路径的 RY 反相与清屏值上不一致，哪份适用于实物需要硬件验证。本文只记录差异。
-- `0x2F` 自动检测在当前 `EPD_MISO -1` 的硬件 SPI 路径下不可用。若后续要复用，需要改硬件和驱动层，不能只改一个宏。
+- `0x2F` 自动检测在当时 `EPD_MISO -1` 的硬件 SPI 路径下不可用。若后续要复用，需要改硬件和驱动层，不能只改一个宏。
 - 本轮没有改固件，没有新增第三方源码，没有重复 `docs/guide.md` 的接线和型号指南。P-7 继续负责通用兼容性与操作指南。
 - 下一步需要用户提供屏幕背面、FPC 或包装的型号照片或订单名。确认后才谈"选哪个官方入口"和"是否烧录验证"。
