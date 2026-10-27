@@ -5,7 +5,7 @@
 **先看你的屏幕：**
 
 - **黑白屏**（4.2 / 2.9 / 7.5 寸）：照本指南第 1 到 7 节做。
-- **4.2 寸三色屏**（黑白红或黑白黄）：固件里有三色版本，但**只通过了电脑模拟测试，实屏还没验证通过**（上次实测整屏红色、没有图文，原因还在查）。不要烧黑白固件。型号不明时先看 [4.2 寸三色屏上手指南](quickstart-42-tricolor.md)，三色固件的细节见 [`firmware/README.md`](../firmware/README.md) 第 9 节，实测记录见 [`hardware-bringup-42tri.md`](hardware-bringup-42tri.md) 和 [`tricolor-red-screen-diagnosis.md`](tricolor-red-screen-diagnosis.md)。
+- **4.2 寸三色屏**（黑白红或黑白黄）：三色软件和诊断已交付，但**实屏仍未通过**（截至 2026-10-28 的实测：整屏红色、没有图文，原因还在查），生产画面未验收。不要烧黑白固件。型号不明时先看 [4.2 寸三色屏当前最短指南](quickstart-42-tricolor.md)，**不需要先提供照片或型号证据**；三色固件的细节见 [`firmware/README.md`](../firmware/README.md) 第 9 节，实测记录见 [`hardware-bringup-42tri.md`](hardware-bringup-42tri.md) 和 [`tricolor-red-screen-diagnosis.md`](tricolor-red-screen-diagnosis.md)。
 - 其他尺寸或颜色：本项目没有对应驱动，先不要烧录。
 
 本文命令里的 `C:\Lanes\P` 是仓库目录，换成你自己的路径。
@@ -101,10 +101,10 @@
 
 | 屏幕型号 | 尺寸 | 状态 |
 |---|---|---|
-| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 有固件 env `waveshare_esp32_42tri`，**只有模拟测试，实屏未验证**，用法见 `firmware/README.md` 第 9 节 |
+| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 有独立 env `waveshare_esp32_42tri`；软件和诊断已交付，但截至 2026-10-28 实屏整屏红无图文、生产画面未验收，见 [三色最短指南](quickstart-42-tricolor.md) |
 | 2.9 寸 (B)、7.5 寸 (B) 等 | — | **不支持**，不要烧录 |
 
-型号不在表里，先不要烧录：拍下丝印，确认驱动芯片和分辨率后再改代码。
+型号不在表里，先不要烧录：先确认驱动芯片和分辨率；4.2 寸三色按 [三色最短指南](quickstart-42-tricolor.md) 继续，不需要先提供照片或型号证据。
 
 ### 1.3 微雪驱动板的两个拨码开关（路线 A）
 
@@ -322,7 +322,7 @@ env 是 `platformio.ini` 里的一套构建配置，对应一种板子。在 VS 
 |---|---|
 | `waveshare_esp32`（默认） | 路线 A：微雪驱动板 + 黑白屏 |
 | `esp32s3` | 路线 B：ESP32-S3 |
-| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏（实屏未验证） |
+| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏（截至 2026-10-28 实屏仍整屏红，生产画面未验收） |
 
 选错 env，引脚就不对，屏幕不亮或串口没反应。
 
@@ -703,7 +703,7 @@ schtasks /Delete /TN "EpaperHost" /F
 
 ### 9.4 已知限制
 
-- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。三色屏只有 4.2 寸一个 env，实屏未验证。
+- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立 env `waveshare_esp32_42tri`，但截至 2026-10-28 实屏仍整屏红无图文、生产画面未验收，见 [三色最短指南](quickstart-42-tricolor.md)；2.9 / 7.5 寸三色不支持。
 - 屏幕标签是英文，固件没有中文字库。
 - 不是高刷屏：黑白最快 5 秒刷新一次，三色至少隔 180 秒。
 - token 依赖 tokscale 或 ccusage；GPU 依赖 `nvidia-smi`。
