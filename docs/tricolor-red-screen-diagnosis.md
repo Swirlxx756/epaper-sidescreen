@@ -50,7 +50,7 @@
 ## 3. 已修复与未修复
 
 - **没有修改默认值**。`EPD_TRI_V2_OLD_RY_INVERT` 默认仍是 `1`，`EPD_TRI_PROFILE` 默认仍是 `auto_v2`。H1 没有经过实屏验证，所以不在默认构建里换极性。
-- 本任务交付的是一个**修复候选兼诊断目标**：env `waveshare_esp32_42tri_calib`（见 §5），相对 P-20 的运行只改了一个变量：`0x13` 改发原始 `ry`。
+- 本任务交付的是一个**修复候选兼诊断目标**：env `waveshare_esp32_42tri_calib`（见 §5），相对 P-20 的运行，唯一改变的驱动参数是 `ry_invert`（`0x13` 改发原始 `ry`）；此外路径固定为 `v2_old`、开机画面换成校准图（见 §5.1）。
 
 ## 4. 新增诊断（只在 `DIAG` 行和诊断构建中出现）
 
@@ -81,7 +81,11 @@
 ### 5.1 实验内容
 
 - **验证假设**：H1。同时用校准图区分 H2/H3。
-- **唯一变量**：`0x13` 发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`）。为了让路径和 P-20 运行完全相同，路径固定为 P-20 实际使用的 `v2_old`（`EPD_TRI_PROFILE=2`），因此本次不做 `0x2F` 读回。初始化、刷新、休眠的字节序列与 P-20 相同。
+- **唯一改变的驱动参数是 `ry_invert`**：`0x13` 改发原始 `ry`（`EPD_TRI_V2_OLD_RY_INVERT=0`）。这个构建还有两处不涉及驱动参数的差异，需要说明：
+  - 开机画面换成了校准图（`EPD_TRI_TEST_PATTERN=1`），所以送出的平面内容和 P-20 不同，这是故意的；
+  - 路径固定为 P-20 实际走的 `v2_old`（`EPD_TRI_PROFILE=2`），所以开机时不做 `0x2F` 读回，日志里也没有 `probe` 行。这样做是为了防止读回结果变化后换走另一条路径。
+  
+  每次刷新的初始化、写平面、刷新、休眠命令序列与 P-20 相同。
 - **厂商依据**：ESP32-PKG `EPD_4in2b_V2_old.cpp:295`、GH-ARD `Display_old()` 发原始 `ry`；同命令集的 `EPD_4in2bc.cpp:216` 也是原始 `ry`，清屏值为 `0xFF`。
 - **不做**：不试 `v2_new`/`bc_v1`，不改复位时长，不缩短 180 s 间隔，不轮刷，不要照片。
 
@@ -92,19 +96,31 @@ python -m platformio run -d firmware -e waveshare_esp32_42tri_calib             
 python -m platformio run -d firmware -e waveshare_esp32_42tri_calib -t upload --upload-port COM3
 ```
 
-上传后立刻用 P-20 的同一种方式抓开机日志：打开串口，复位一次，带时间戳记录约 90 s，不发送任何数据（不启动主机）。如果没有现成的包装器，可以把下面的脚本放在被忽略的 `.venv/` 下运行：
+**刷新间隔规则**：每两次刷新之间，必须从上一次刷新**完成**算起间隔至少 180 s。上传和复位都会让固件重新启动并做一次开机全刷，所以都算一次刷新。整个实验按下面的顺序**一共只做两次刷新**，不在任何一次刷新进行中复位或上传：
+
+1. **上传前**：关闭主机程序，不再发送任何数据。从关闭主机起至少等 **240 s**，确保旧固件可能还在等待的那次刷新已经完成并满 180 s。如果能确认上一次刷新的完成时间，就从那个时间起算满 180 s。
+2. **上传**：执行上面的 upload 命令。上传完成时 esptool 会自动复位一次，固件随即开机，并用校准图做**刷新 #1**（约 23 s）。这次刷新没有抓日志，屏幕上的内容和 #2 完全相同。
+3. **等待**：从上传命令结束起至少等 **240 s**。计算方法：刷新最长 45 s（超时上限）+ 180 s 间隔，再留出余量。等待期间不启动主机，因为没有数据时固件不会再刷新。
+4. **复位并抓日志**：运行下面的脚本。它先在 DTR/RTS 都不动作的状态下打开串口，再拉一次 RTS 复位，带时间戳记录 90 s，不发送任何数据。这次复位产生**刷新 #2**，§5.3 的日志都属于 #2。脚本放在被忽略的 `.venv/` 下运行；如果用 P-20 的包装器，同样必须满足第 3 步的等待，而且只复位一次。
 
 ```python
 import serial, time
-s = serial.Serial("COM3", 115200, timeout=0.5)
-s.dtr = False; s.rts = True; time.sleep(0.1); s.rts = False   # 复位一次
+s = serial.Serial()                       # 先设置好线路再打开，打开时不复位
+s.port, s.baudrate, s.timeout = "COM3", 115200, 0.5
+s.dtr = False; s.rts = False
+s.open()
+s.rts = True; time.sleep(0.1); s.rts = False   # 唯一一次复位 -> 刷新 #2
 end = time.time() + 90
 while time.time() < end:
     line = s.readline().decode("utf-8", "replace").rstrip()
     if line: print(time.strftime("%H:%M:%S"), line, flush=True)
 ```
 
-### 5.3 期望日志（全部满足才算日志正常）
+### 5.3 期望刷新次数与日志
+
+整个实验只有两次刷新：#1 在上传后自动发生（不抓日志），#2 在第 4 步复位后发生；两者间隔不少于 180 s，从 #1 完成算起。之后不再有刷新，直到可选的仪表盘步骤（§5.5 A 行）或回退（§5.7）。
+
+刷新 #2 的日志必须全部满足以下各行，并且 90 s 内只能出现一组 `planes` 行和 `refresh done` 行：
 
 ```
 DIAG epd config profile=v2_old path=v2_old ry_invert=0 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000
@@ -117,13 +133,13 @@ DIAG epd refresh done path=v2_old busy_ms=<约22000，P-20 为 22140> total_ms=<
 
 ### 5.4 请用户回答（只用文字，不要照片）
 
-刷新结束（约 25 s）后问用户：
+刷新 #2 的 `refresh done` 出现后问用户（复位后约 25 s）：
 
 > 屏幕现在是哪一种？
 > A. 从左到右：黑色块、红（或黄）色块、带黑框的白色块，下面能看到黑色文字
 > B. 仍然整屏红色（或黄色），看不到色块和文字
 > C. 从左到右：红、白、红，看不到文字
-> D. 和刷新前比没有任何变化
+> D. 和本次烧录之前的画面一样，看不出刷新过
 > E. 其他（请用文字描述）
 
 ### 5.5 结果判读与后续
@@ -141,7 +157,8 @@ DIAG epd refresh done path=v2_old busy_ms=<约22000，P-20 为 22140> total_ms=<
 - 出现 `DIAG epd fault ...`、`DIAG display stopped` 或 `warn refresh_fast`；
 - `config` 行不是 `profile=v2_old path=v2_old ry_invert=0`；
 - `planes` 行的 `ry_color_px` 或 `ry_sent_zero_bits` 不是 23040；
-- 90 s 内没有 `refresh done`；
+- 90 s 内没有 `refresh done`，或者出现了不止一组 `planes`/`refresh done`；
+- 无法确认距上一次刷新完成已满 180 s（例如忘了记录上传结束时间）：先等满 240 s，再做下一步，不要提前复位；
 - 用户回答不是 A。
 
 ### 5.7 回退
@@ -152,7 +169,7 @@ DIAG epd refresh done path=v2_old busy_ms=<约22000，P-20 为 22140> total_ms=<
 python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload-port COM3
 ```
 
-两次刷新之间仍需间隔 180 s，从上一次刷新完成算起；回退本身就是一次刷新。P-20 的整片 flash 备份按该任务记录保管，本实验不需要用它。
+回退上传同样会自动复位并做一次开机刷新，所以要在刷新 #2 完成满 180 s 之后才执行（保守做法：复位抓日志结束后再等 240 s）。P-20 的整片 flash 备份按该任务记录保管，本实验不需要用它。
 
 ## 6. 本任务的验证
 
