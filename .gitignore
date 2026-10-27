@@ -5,3 +5,6 @@ __pycache__/
 *.log
 .DS_Store
 Thumbs.db
+
+# 本机配置（从 config.example.json 复制后自己改）
+host/config.json

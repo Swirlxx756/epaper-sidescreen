@@ -1,0 +1,40 @@
+#pragma once
+#include <Arduino.h>
+
+// Everything the dashboard shows, already formatted for display.
+// Missing / null fields are stored as "--" (strings) or -1 (percentages).
+struct Stats {
+  String time = "--";
+  // System
+  int cpu = -1, mem = -1, disk = -1;  // 0..100, -1 = unknown
+  String netUp = "--", netDown = "--";
+  bool hasGpu = false;  // false -> GPU row hidden
+  int gpu = -1;
+  String gpuTemp = "--";
+  // Claude tokens
+  String blockTokens = "--", blockCost = "--", burn = "--", remain = "--";
+  String todayTokens = "--", todayCost = "--";
+};
+
+// What the screen should look like right now.
+struct ViewState {
+  bool hasData = false;  // false -> boot / waiting screen
+  bool online = false;
+  Stats s;
+
+  // Used to detect "content changed".
+  String signature() const {
+    if (!hasData) return "boot";
+    String sig;
+    sig.reserve(160);
+    sig += online ? '1' : '0';
+    const String parts[] = {s.time, String(s.cpu), String(s.mem), String(s.disk), s.netUp, s.netDown,
+                            String(s.hasGpu), String(s.gpu), s.gpuTemp, s.blockTokens, s.blockCost,
+                            s.burn, s.remain, s.todayTokens, s.todayCost};
+    for (const String& p : parts) {
+      sig += '|';
+      sig += p;
+    }
+    return sig;
+  }
+};

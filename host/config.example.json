@@ -1,0 +1,15 @@
+{
+  "_comment": "Copy to config.json (same folder) and edit. null = auto. Command-line flags override these.",
+  "port": null,
+  "baud": 115200,
+  "interval": 10,
+  "token_source": "tokscale",
+  "token_interval": 60,
+  "token_timeout": 45,
+  "tokscale_cmd": null,
+  "tokscale_clients": null,
+  "limits_interval": 180,
+  "ccusage_cmd": null,
+  "disk": null,
+  "gpu": true
+}
