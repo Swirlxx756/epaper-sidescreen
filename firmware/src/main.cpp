@@ -6,16 +6,16 @@
 
 #include "config.h"
 #include "model.h"
+#include "refresh_policy.h"
 #include "ui.h"
 
 static ViewState view;
 static bool forceFull = false;
 static uint32_t lastMsgMs = 0;  // 0 = nothing received yet
-static uint32_t lastRefreshMs = 0;
-static uint32_t lastFullMs = 0;
-static int partialCount = 0;
-static bool dashboardShown = false;
+static RefreshPolicy policy;
+static RefreshState refreshState;
 static String shownSig;
+static bool faultReported = false;
 
 // ---------------------------------------------------------------------
 // Field conversion: anything missing / null / unparsable -> "--" or -1
@@ -184,30 +184,27 @@ static void pollSerial() {
 // ---------------------------------------------------------------------
 static void refreshIfNeeded() {
   uint32_t now = millis();
+  // Offline is judged from message arrival only, independent of refreshes.
   view.online = lastMsgMs != 0 && now - lastMsgMs < OFFLINE_TIMEOUT_MS;
 
+  bool faulted = ui::faulted();
+  if (faulted && !faultReported) {
+    // Serial keeps working (OK/ERR unchanged); only the display stops.
+    Serial.println("DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry");
+    faultReported = true;
+  }
+
   String sig = view.signature();
-  if (sig == shownSig && !forceFull) return;            // nothing changed
-  if (now - lastRefreshMs < MIN_REFRESH_MS) return;      // rate limit
+  RefreshKind kind = decideRefresh(policy, refreshState, now, sig != shownSig, forceFull, view.hasData, faulted);
+  if (kind == REFRESH_NONE) return;
 
-  bool full = forceFull || (view.hasData && !dashboardShown) || partialCount >= FULL_REFRESH_EVERY ||
-              now - lastFullMs >= FULL_REFRESH_MS;
-
-  // Render a snapshot: the busy callback may update `view` meanwhile; that
-  // newer data is picked up on the next pass.
+  // Render a snapshot: the busy callback may update `view` meanwhile; only
+  // the newest data survives and is picked up on the next pass.
   ViewState snap = view;
   forceFull = false;
   shownSig = sig;
-  ui::render(snap, full);
-
-  lastRefreshMs = millis();
-  if (full) {
-    partialCount = 0;
-    lastFullMs = lastRefreshMs;
-  } else {
-    partialCount++;
-  }
-  if (snap.hasData) dashboardShown = true;
+  ui::render(snap, kind == REFRESH_FULL);
+  noteRefresh(refreshState, kind, millis(), snap.hasData);
 }
 
 // ---------------------------------------------------------------------
@@ -218,13 +215,18 @@ void setup() {
   Serial.setTxTimeoutMs(0);  // don't stall when no host has the port open
 #endif
 
+  if (ui::fullRefreshOnly()) {
+    policy = {true, EPD_TRI_MIN_REFRESH_MS, 0, 0, EPD_TRI_MAX_IDLE_MS};
+  } else {
+    policy = {false, MIN_REFRESH_MS, FULL_REFRESH_EVERY, FULL_REFRESH_MS, 0};
+  }
   ui::begin(pollSerial);
   Serial.printf("READY %s %s %s %dx%d\n", FW_NAME, FW_PROTO, ui::panelName(), ui::width(), ui::height());
 
   // Boot screen (full refresh).
-  ui::render(view, true);
+  if (!ui::faulted()) ui::render(view, true);
   shownSig = view.signature();
-  lastRefreshMs = lastFullMs = millis();
+  noteRefresh(refreshState, REFRESH_FULL, millis(), false);
 }
 
 void loop() {

@@ -1,6 +1,6 @@
 #include "ui.h"
 
-#include <GxEPD2_BW.h>
+#include <GxEPD2.h>  // colour constants
 #include <SPI.h>
 #include <U8g2_for_Adafruit_GFX.h>
 
@@ -9,7 +9,10 @@
 // ---------------------------------------------------------------------
 // Panel driver selection (see config.h)
 // ---------------------------------------------------------------------
-#if EPD_PANEL == PANEL_GDEY042T81
+#if EPD_PANEL == PANEL_WS42_TRI
+#define EPD_TRICOLOR 1
+#define EPD_NAME "WS42TRI"
+#elif EPD_PANEL == PANEL_GDEY042T81
 #define EPD_DRIVER GxEPD2_420_GDEY042T81
 #define EPD_ROTATION 0  // 400x300
 #define EPD_NAME "GDEY042T81"
@@ -25,10 +28,66 @@
 #error "Unsupported EPD_PANEL, see include/config.h"
 #endif
 
+#ifndef EPD_TRICOLOR
+#define EPD_TRICOLOR 0
+#endif
+
+static void (*s_poll)() = nullptr;
+
+#if EPD_TRICOLOR
+#include "epd_tri.h"
+#include "tri_planes.h"
+
+// Adafruit_GFX target backed by the two vendor-format planes (2 x 15000 B).
+class TriCanvas : public Adafruit_GFX {
+ public:
+  TriCanvas() : Adafruit_GFX(EpdTri::WIDTH, EpdTri::HEIGHT) {}
+  TriPlanes<EpdTri::WIDTH, EpdTri::HEIGHT> planes;
+
+  void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+    if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+    int16_t t;
+    switch (getRotation()) {
+      case 1: t = x; x = WIDTH - 1 - y; y = t; break;
+      case 2: x = WIDTH - 1 - x; y = HEIGHT - 1 - y; break;
+      case 3: t = x; x = y; y = HEIGHT - 1 - t; break;
+    }
+    planes.set(x, y, triFromGfx(color));
+  }
+  void fillScreen(uint16_t color) override { planes.fill(triFromGfx(color)); }
+};
+
+// Arduino side of the driver HAL: GPIO + millis, serial serviced while waiting.
+class ArduinoTriHal : public EpdTriHal {
+ public:
+  void pinOutput(int pin) override { pinMode(pin, OUTPUT); }
+  void pinInput(int pin) override { pinMode(pin, INPUT); }
+  void write(int pin, bool level) override { digitalWrite(pin, level ? HIGH : LOW); }
+  bool read(int pin) override { return digitalRead(pin) == HIGH; }
+  uint32_t ms() override { return millis(); }
+  void pause1ms() override { delay(1); }
+  void service() override {
+    if (s_poll) s_poll();
+  }
+  void log(const char* line) override { Serial.println(line); }
+};
+
+static TriCanvas display;
+static ArduinoTriHal triHal;
+static EpdTri epd(triHal, EpdTriPins{EPD_SCK, EPD_MOSI, EPD_CS, EPD_DC, EPD_RST, EPD_BUSY},
+                  EpdTriConfig{(EpdTriProfile)EPD_TRI_PROFILE, EPD_TRI_V2_OLD_RY_INVERT != 0,
+                               (uint16_t)EPD_TRI_RESET_LOW_MS, (uint8_t)EPD_TRI_PROBE_READS,
+                               EPD_TRI_BUSY_TIMEOUT_MS, EPD_TRI_REFRESH_TIMEOUT_MS});
+#define EPD_ROTATION 0
+// Third colour (red on B, yellow on C panels; the planes don't care).
+static const uint16_t ACCENT = GxEPD_RED;
+#else
+#include <GxEPD2_BW.h>
 // Full frame buffer (max 800x480/8 = 48 KB), single page per refresh.
 static GxEPD2_BW<EPD_DRIVER, EPD_DRIVER::HEIGHT> display(EPD_DRIVER(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
+static const uint16_t ACCENT = GxEPD_BLACK;
+#endif
 static U8G2_FOR_ADAFRUIT_GFX u8g2;
-static void (*s_poll)() = nullptr;
 
 // ---------------------------------------------------------------------
 // Theme: fonts and sizes per resolution class. Labels are English-only so
@@ -74,7 +133,7 @@ static int16_t textW(const uint8_t* f, const String& s) {
 static void text(const uint8_t* f, int16_t x, int16_t y, const String& s, uint16_t fg = GxEPD_BLACK) {
   u8g2.setFont(f);
   u8g2.setForegroundColor(fg);
-  u8g2.setBackgroundColor(fg == GxEPD_BLACK ? GxEPD_WHITE : GxEPD_BLACK);
+  u8g2.setBackgroundColor(fg == GxEPD_WHITE ? GxEPD_BLACK : GxEPD_WHITE);
   u8g2.drawUTF8(x, y, s.c_str());
 }
 
@@ -82,8 +141,8 @@ static void textRight(const uint8_t* f, int16_t xRight, int16_t y, const String&
   text(f, xRight - textW(f, s), y, s, fg);
 }
 
-static void textCenter(const uint8_t* f, int16_t xMid, int16_t y, const String& s) {
-  text(f, xMid - textW(f, s) / 2, y, s);
+static void textCenter(const uint8_t* f, int16_t xMid, int16_t y, const String& s, uint16_t fg = GxEPD_BLACK) {
+  text(f, xMid - textW(f, s) / 2, y, s, fg);
 }
 
 // Section title with an underline; returns the y just below it.
@@ -91,7 +150,8 @@ static int16_t sectionTitle(const Theme& t, int16_t x, int16_t y, int16_t w, con
   int16_t base = y + ascent(t.title);
   text(t.title, x, base, title);
   int16_t ly = base + 3;
-  display.drawFastHLine(x, ly, w, GxEPD_BLACK);
+  display.drawFastHLine(x, ly, w, ACCENT);
+  if (EPD_TRICOLOR) display.drawFastHLine(x, ly + 1, w, ACCENT);  // thicker so the colour reads
   return ly + 2;
 }
 
@@ -114,7 +174,9 @@ static void barRow(const Theme& t, int16_t x, int16_t w, int16_t base, const cha
   display.drawRect(bx, by, bw, t.barH, GxEPD_BLACK);
   if (pct > 0) {
     int16_t fw = (int32_t)(bw - 4) * min(pct, 100) / 100;
-    display.fillRect(bx + 2, by + 2, fw, t.barH - 4, GxEPD_BLACK);
+    // Three-colour: high load is filled in the third colour.
+    uint16_t fill = (EPD_TRICOLOR && pct >= EPD_TRI_ALERT_PCT) ? ACCENT : GxEPD_BLACK;
+    display.fillRect(bx + 2, by + 2, fw, t.barH - 4, fill);
   }
 }
 
@@ -137,12 +199,12 @@ static void drawHeader(const Theme& t, const ViewState& v) {
   if (v.online) {
     textRight(t.header, w - t.pad, base, "ONLINE", GxEPD_WHITE);
   } else {
-    // Inverted badge so OFFLINE stands out.
+    // Badge so OFFLINE stands out: inverted on B/W, white on colour otherwise.
     String s = "OFFLINE";
     int16_t bw = textW(t.header, s) + t.pad * 2;
     int16_t bx = w - t.pad / 2 - bw;
-    display.fillRect(bx, 2, bw, t.headerH - 4, GxEPD_WHITE);
-    text(t.header, bx + t.pad, base, s);
+    display.fillRect(bx, 2, bw, t.headerH - 4, EPD_TRICOLOR ? ACCENT : GxEPD_WHITE);
+    text(t.header, bx + t.pad, base, s, EPD_TRICOLOR ? GxEPD_WHITE : GxEPD_BLACK);
   }
 }
 
@@ -209,11 +271,16 @@ static void drawBoot() {
 
   int16_t lh = ascent(t.value) + t.gap * 2;
   int16_t y = h / 2 - lh;
-  textCenter(t.header, w / 2, y, "E-Paper Sidescreen");
+  textCenter(t.header, w / 2, y, "E-Paper Sidescreen", ACCENT);
   textCenter(t.value, w / 2, y + lh, "Waiting for host...");
   textCenter(t.label, w / 2, y + lh * 2, "USB serial " + String(SERIAL_BAUD) + "  protocol " FW_PROTO);
   textCenter(t.label, w / 2, y + lh * 3,
              String(EPD_NAME) + "  " + String(display.width()) + "x" + String(display.height()));
+#if EPD_TRICOLOR
+  textCenter(t.label, w / 2, y + lh * 4,
+             String("3-colour, path ") + EpdTri::pathName(epd.path()) + ", full refresh >= " +
+                 String(EPD_TRI_MIN_REFRESH_MS / 1000) + "s");
+#endif
 }
 
 // ---------------------------------------------------------------------
@@ -221,6 +288,35 @@ static void drawBoot() {
 // ---------------------------------------------------------------------
 namespace ui {
 
+#if EPD_TRICOLOR
+void begin(void (*pollFn)()) {
+  s_poll = pollFn;
+  epd.begin();  // AUTO: reset + 0x2F read-back on DIN; logs DIAG lines
+  display.setRotation(EPD_ROTATION);
+  display.setTextWrap(false);
+  u8g2.begin(display);
+  u8g2.setFontMode(1);  // transparent background
+  u8g2.setFontDirection(0);
+}
+
+const char* panelName() { return EPD_NAME; }
+int width() { return display.width(); }
+int height() { return display.height(); }
+bool fullRefreshOnly() { return true; }
+bool faulted() { return epd.faulted(); }
+
+void render(const ViewState& view, bool /*full: always full*/) {
+  if (epd.faulted()) return;
+  display.fillScreen(GxEPD_WHITE);
+  if (view.hasData) {
+    drawDashboard(view);
+  } else {
+    drawBoot();
+  }
+  epd.display(display.planes.black, display.planes.ry);  // ends in deep sleep
+}
+
+#else
 static void busyTrampoline(const void*) {
   if (s_poll) s_poll();
   delay(1);
@@ -245,6 +341,8 @@ void begin(void (*pollFn)()) {
 const char* panelName() { return EPD_NAME; }
 int width() { return display.width(); }
 int height() { return display.height(); }
+bool fullRefreshOnly() { return false; }
+bool faulted() { return false; }
 
 void render(const ViewState& view, bool full) {
   if (full) {
@@ -263,5 +361,6 @@ void render(const ViewState& view, bool full) {
   } while (display.nextPage());
   display.powerOff();
 }
+#endif
 
 }  // namespace ui

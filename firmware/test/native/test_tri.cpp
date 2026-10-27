@@ -1,0 +1,437 @@
+// Host-side tests for the three-colour driver sequencing, the two-plane
+// buffer and the refresh policy. No hardware involved: a simulated panel
+// decodes the bit-banged SPI, answers the 0x2F read-back on DIN and drives
+// BUSY. Build + run (from firmware/):
+//   g++ -std=c++17 -Wall -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o test_tri && ./test_tri
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <string>
+#include <vector>
+
+#include "epd_tri.h"
+#include "refresh_policy.h"
+#include "tri_planes.h"
+
+static int failures = 0, checks = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    checks++;                                                          \
+    if (!(cond)) {                                                     \
+      failures++;                                                      \
+      printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
+    }                                                                  \
+  } while (0)
+
+enum { SCK = 13, DIN = 14, CS = 15, DC = 27, RST = 26, BUSY = 25 };
+
+struct Byte {
+  bool dc;  // false = command
+  uint8_t v;
+};
+
+// Simulated panel. kind NEW: answers 0x2F with 0x01, BUSY high = busy.
+// kind OLD: never drives DIN (reads return `floatBits`), BUSY low = busy.
+struct FakePanel : EpdTriHal {
+  enum Kind { NEW, OLD } kind;
+  uint32_t now = 1000;
+  uint32_t busyUntil = 0;
+  bool stuckBusy = false;  // BUSY never releases
+  uint32_t refreshMs = 15000;
+  std::vector<uint8_t> floatBits;  // per read for OLD (cycled)
+  size_t floatIdx = 0;
+
+  bool level[64] = {};
+  bool isInput[64] = {};
+  int bits = 0;
+  uint8_t shift = 0;
+  uint8_t readVal = 0xFF;
+  bool readArmed = false;
+  std::vector<Byte> bytes;
+  std::vector<std::string> logs;
+  uint32_t rstLowAt = 0, rstLowMs = 0;
+
+  // serial-service accounting
+  uint32_t lastService = 0, maxServiceGapMs = 0;
+  size_t bytesSinceService = 0, maxBytesBetweenService = 0;
+  long services = 0;
+
+  explicit FakePanel(Kind k) : kind(k) { lastService = now; }
+
+  bool busyLevel() const {
+    bool busy = stuckBusy || now < busyUntil;
+    return kind == NEW ? busy : !busy;
+  }
+  void startBusy(uint32_t ms) { busyUntil = now + ms; }
+
+  void onByte(bool dc, uint8_t v) {
+    bytes.push_back({dc, v});
+    bytesSinceService++;
+    if (bytesSinceService > maxBytesBetweenService) maxBytesBetweenService = bytesSinceService;
+    if (dc) return;
+    if (kind == NEW) {
+      if (v == 0x2F) {
+        readVal = 0x01;
+        readArmed = true;
+      }
+      if (v == 0x12) startBusy(5);
+      if (v == 0x20) startBusy(refreshMs);
+    } else {
+      if (v == 0x2F) {
+        readVal = floatBits.empty() ? 0x00 : floatBits[floatIdx++ % floatBits.size()];
+        readArmed = true;
+      }
+      if (v == 0x04) startBusy(40);
+      if (v == 0x12) startBusy(refreshMs);
+      if (v == 0x02) startBusy(20);
+    }
+  }
+
+  void pinOutput(int pin) override { isInput[pin] = false; }
+  void pinInput(int pin) override { isInput[pin] = true; }
+  void write(int pin, bool v) override {
+    bool old = level[pin];
+    level[pin] = v;
+    if (pin == CS && v) bits = 0;  // frame end
+    if (pin == RST) {
+      if (old && !v) rstLowAt = now;
+      if (!old && v && rstLowAt) {
+        rstLowMs = now - rstLowAt;
+        startBusy(3);
+      }
+    }
+    if (pin == SCK && !old && v && !level[CS]) {  // rising edge, CS active
+      if (!isInput[DIN]) {
+        shift = (uint8_t)((shift << 1) | (level[DIN] ? 1 : 0));
+        if (++bits == 8) {
+          onByte(level[DC], shift);
+          bits = 0;
+        }
+      } else {
+        bits++;
+      }
+    }
+  }
+  bool read(int pin) override {
+    if (pin == BUSY) return busyLevel();
+    if (pin == DIN && isInput[DIN]) {
+      // bit sampled before the rising edge -> MSB first
+      return readArmed ? ((readVal >> (7 - bits)) & 1) : true;
+    }
+    return level[pin];
+  }
+  uint32_t ms() override { return now; }
+  void pause1ms() override { now++; }
+  void service() override {
+    services++;
+    uint32_t gap = now - lastService;
+    if (gap > maxServiceGapMs) maxServiceGapMs = gap;
+    lastService = now;
+    bytesSinceService = 0;
+  }
+  void log(const char* line) override { logs.push_back(line); }
+
+  // helpers
+  int countCmd(uint8_t c) const {
+    int n = 0;
+    for (auto& b : bytes) n += !b.dc && b.v == c;
+    return n;
+  }
+  // data bytes following the first occurrence of command c (until next command)
+  std::vector<uint8_t> dataAfter(uint8_t c, int nth = 0) const {
+    std::vector<uint8_t> out;
+    int seen = -1;
+    for (size_t i = 0; i < bytes.size(); i++) {
+      if (!bytes[i].dc && bytes[i].v == c && ++seen == nth) {
+        for (size_t j = i + 1; j < bytes.size() && bytes[j].dc; j++) out.push_back(bytes[j].v);
+        break;
+      }
+    }
+    return out;
+  }
+  bool logHas(const char* s) const {
+    for (auto& l : logs)
+      if (l.find(s) != std::string::npos) return true;
+    return false;
+  }
+};
+
+static EpdTriConfig cfg(EpdTriProfile p, bool oldInv = true, uint8_t reads = 3) {
+  return EpdTriConfig{p, oldInv, 0, reads, 5000, 45000};
+}
+static const EpdTriPins PINS{SCK, DIN, CS, DC, RST, BUSY};
+
+static TriPlanes<400, 300> planes;
+static void makeImage() {
+  planes.fill(TRI_WHITE);
+  for (int x = 0; x < 100; x++) planes.set(x, 10, TRI_BLACK);
+  for (int x = 200; x < 300; x++) planes.set(x, 20, TRI_COLOR);
+}
+static bool equals(const std::vector<uint8_t>& v, const uint8_t* p, bool inv) {
+  if (v.size() != EpdTri::PLANE_BYTES) return false;
+  for (size_t i = 0; i < v.size(); i++)
+    if (v[i] != (inv ? (uint8_t)~p[i] : p[i])) return false;
+  return true;
+}
+
+static void test_auto_new() {
+  puts("auto_v2 on a panel answering 0x01 -> v2_new");
+  FakePanel f(FakePanel::NEW);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2));
+  CHECK(e.begin());
+  CHECK(e.path() == TRI_PATH_V2_NEW);
+  CHECK(e.probeValue() == 0x01);
+  CHECK(f.countCmd(0x2F) == 3);
+  CHECK(f.logHas("probe cmd=0x2F reads=0x01,0x01,0x01"));
+  f.bytes.clear();
+  makeImage();
+  CHECK(e.display(planes.black, planes.ry));
+  CHECK(f.rstLowMs == 2);
+  CHECK(f.countCmd(0x2F) == 0);  // no re-probe per refresh
+  CHECK(f.dataAfter(0x44) == (std::vector<uint8_t>{0x00, 0x31}));
+  CHECK(f.dataAfter(0x45) == (std::vector<uint8_t>{0x00, 0x00, 0x2B, 0x01}));
+  CHECK(equals(f.dataAfter(0x24), planes.black, false));
+  CHECK(equals(f.dataAfter(0x26), planes.ry, true));  // ~ry
+  CHECK(f.dataAfter(0x22) == std::vector<uint8_t>{0xF7});
+  CHECK(f.countCmd(0x20) == 1);
+  CHECK(f.countCmd(0x13) == 0);  // never the old plane command
+  CHECK(f.dataAfter(0x10) == std::vector<uint8_t>{0x03});  // deep sleep, last
+  CHECK(!f.bytes[f.bytes.size() - 2].dc && f.bytes[f.bytes.size() - 2].v == 0x10);
+  CHECK(e.lastRefreshMs() >= 15000);
+  CHECK(f.logHas("refresh done path=v2_new"));
+}
+
+static void test_auto_old(bool inv) {
+  printf("auto_v2 on a panel not answering -> v2_old, ry_invert=%d\n", inv);
+  FakePanel f(FakePanel::OLD);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2, inv));
+  CHECK(e.begin());
+  CHECK(e.path() == TRI_PATH_V2_OLD);
+  CHECK(e.probeValue() == 0x00);
+  f.bytes.clear();
+  makeImage();
+  CHECK(e.display(planes.black, planes.ry));
+  CHECK(f.countCmd(0x04) == 1);
+  CHECK(f.dataAfter(0x00) == std::vector<uint8_t>{0x0F});
+  CHECK(equals(f.dataAfter(0x10), planes.black, false));
+  CHECK(equals(f.dataAfter(0x13), planes.ry, inv));
+  CHECK(f.countCmd(0x24) == 0 && f.countCmd(0x26) == 0 && f.countCmd(0x20) == 0);
+  CHECK(f.countCmd(0x71) > 0);  // ReadBusy_old polls GET_STATUS
+  CHECK(f.dataAfter(0x50) == std::vector<uint8_t>{0xF7});
+  CHECK(f.dataAfter(0x07) == std::vector<uint8_t>{0xA5});
+}
+
+static void test_bc() {
+  puts("forced bc_v1");
+  FakePanel f(FakePanel::OLD);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_BC_V1));
+  CHECK(e.begin());
+  CHECK(f.countCmd(0x2F) == 0);  // forced profiles never probe
+  makeImage();
+  CHECK(e.display(planes.black, planes.ry));
+  CHECK(f.rstLowMs == 200);
+  CHECK(f.dataAfter(0x06) == (std::vector<uint8_t>{0x17, 0x17, 0x17}));
+  CHECK(equals(f.dataAfter(0x13), planes.ry, false));  // raw ry
+  CHECK(f.countCmd(0x71) == 0);
+  CHECK(f.countCmd(0x50) == 0);
+}
+
+static void test_forced_new_no_probe() {
+  puts("forced v2_new never probes");
+  FakePanel f(FakePanel::NEW);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_V2_NEW));
+  CHECK(e.begin());
+  CHECK(e.probeValue() == -1);
+  CHECK(f.countCmd(0x2F) == 0);
+}
+
+static void test_probe_unstable() {
+  puts("auto_v2 with disagreeing read-backs -> fault, no refresh");
+  FakePanel f(FakePanel::OLD);
+  f.floatBits = {0x01, 0xFF, 0x01};
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2));
+  CHECK(!e.begin());
+  CHECK(e.fault() == TRI_FAULT_PROBE_UNSTABLE);
+  CHECK(f.logHas("fault probe_unstable reads=0x01,0xFF,0x01"));
+  f.bytes.clear();
+  makeImage();
+  CHECK(!e.display(planes.black, planes.ry));
+  CHECK(f.bytes.empty());  // nothing sent, no other waveform tried
+}
+
+static void test_busy_timeout(FakePanel::Kind k, EpdTriProfile p) {
+  printf("BUSY stuck during refresh (%s) -> bounded fault, latched\n", EpdTri::profileName(p));
+  FakePanel f(k);
+  EpdTri e(f, PINS, cfg(p));
+  CHECK(e.begin());
+  makeImage();
+  f.refreshMs = 0xFFFFFFF;  // never finishes
+  uint32_t t0 = f.now;
+  CHECK(!e.display(planes.black, planes.ry));
+  uint32_t took = f.now - t0;
+  CHECK(e.fault() == TRI_FAULT_BUSY_TIMEOUT);
+  CHECK(took >= 45000 && took < 47000);
+  CHECK(f.logHas("fault busy_timeout stage=refresh"));
+  CHECK(f.maxServiceGapMs <= 2);  // serial served while waiting
+  size_t n = f.bytes.size();
+  uint32_t t1 = f.now;
+  CHECK(!e.display(planes.black, planes.ry));
+  CHECK(f.bytes.size() == n && f.now == t1);  // no further attempts
+}
+
+static void test_init_timeout() {
+  puts("BUSY stuck from power-on (v2_old) -> fault at init, bounded");
+  FakePanel f(FakePanel::OLD);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_V2_OLD));
+  CHECK(e.begin());
+  f.stuckBusy = true;
+  uint32_t t0 = f.now;
+  makeImage();
+  CHECK(!e.display(planes.black, planes.ry));
+  CHECK(f.now - t0 < 5000 + 500 + 100);
+  CHECK(f.logHas("fault busy_timeout stage=init"));
+  CHECK(f.countCmd(0x10) == 0);  // never got to the planes
+}
+
+static void test_service_during_refresh() {
+  puts("serial serviced throughout a refresh (reset, transfer, BUSY)");
+  for (int k = 0; k < 2; k++) {
+    FakePanel f(k ? FakePanel::OLD : FakePanel::NEW);
+    EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2));
+    CHECK(e.begin());
+    f.maxServiceGapMs = 0;
+    f.maxBytesBetweenService = 0;
+    makeImage();
+    CHECK(e.display(planes.black, planes.ry));
+    printf("  %s: services=%ld max_gap_ms=%u max_spi_bytes_between=%zu\n", k ? "v2_old" : "v2_new", f.services,
+           f.maxServiceGapMs, f.maxBytesBetweenService);
+    CHECK(f.maxServiceGapMs <= 2);
+    CHECK(f.maxBytesBetweenService <= 60);
+  }
+}
+
+static void test_planes() {
+  puts("two-plane buffer");
+  TriPlanes<16, 2> p;
+  p.fill(TRI_WHITE);
+  CHECK(p.black[0] == 0xFF && p.ry[0] == 0xFF);
+  p.set(0, 0, TRI_BLACK);
+  p.set(1, 0, TRI_COLOR);
+  CHECK(p.black[0] == 0x7F && p.ry[0] == 0xBF);
+  CHECK(p.get(0, 0) == TRI_BLACK && p.get(1, 0) == TRI_COLOR && p.get(2, 0) == TRI_WHITE);
+  p.set(0, 0, TRI_COLOR);  // black -> colour clears the black bit
+  CHECK(p.black[0] == 0xFF && p.ry[0] == 0x3F);
+  p.set(1, 0, TRI_WHITE);
+  CHECK(p.ry[0] == 0x7F);
+  p.set(16, 0, TRI_BLACK);  // out of range ignored
+  p.set(-1, 0, TRI_BLACK);
+  CHECK(p.black[1] == 0xFF);
+  CHECK(triFromGfx(0xFFFF) == TRI_WHITE && triFromGfx(0) == TRI_BLACK);
+  CHECK(triFromGfx(0xF800) == TRI_COLOR && triFromGfx(0xFFE0) == TRI_COLOR);
+  p.fill(TRI_COLOR);
+  CHECK(p.black[3] == 0xFF && p.ry[3] == 0x00);
+}
+
+static const RefreshPolicy TRI{true, 180000, 0, 0, 24UL * 3600 * 1000};
+static const RefreshPolicy BW{false, 5000, 20, 30UL * 60 * 1000, 0};
+
+static void test_policy() {
+  puts("refresh policy");
+  RefreshState s;
+  noteRefresh(s, REFRESH_FULL, 100000, false);  // boot screen done
+  CHECK(decideRefresh(TRI, s, 100000 + 179999, true, false, true, false) == REFRESH_NONE);
+  CHECK(decideRefresh(TRI, s, 100000 + 180000, true, false, true, false) == REFRESH_FULL);
+  CHECK(decideRefresh(TRI, s, 100000 + 180000, false, false, true, false) == REFRESH_NONE);
+  CHECK(decideRefresh(TRI, s, 100000 + 180000, false, true, true, false) == REFRESH_FULL);  // full_refresh
+  CHECK(decideRefresh(TRI, s, 100000 + 180000, true, true, true, true) == REFRESH_NONE);    // faulted
+  CHECK(decideRefresh(TRI, s, 100000 + 24UL * 3600 * 1000, false, false, true, false) == REFRESH_FULL);
+  // Three-colour never partial, however many refreshes
+  for (int i = 0; i < 50; i++) {
+    uint32_t t = 300000 + i * 200000;
+    RefreshKind k = decideRefresh(TRI, s, t, true, false, true, false);
+    CHECK(k == REFRESH_FULL);
+    noteRefresh(s, k, t + 15000, true);
+  }
+  // B/W keeps its old behaviour: first dashboard full, then partial, full every 20
+  RefreshState b;
+  noteRefresh(b, REFRESH_FULL, 1000, false);
+  CHECK(decideRefresh(BW, b, 5999, true, false, true, false) == REFRESH_NONE);
+  CHECK(decideRefresh(BW, b, 6000, true, false, true, false) == REFRESH_FULL);
+  noteRefresh(b, REFRESH_FULL, 6000, true);
+  int partials = 0;
+  uint32_t t = 6000;
+  for (int i = 0; i < 21; i++) {
+    t += 5000;
+    RefreshKind k = decideRefresh(BW, b, t, true, false, true, false);
+    if (k == REFRESH_PARTIAL) partials++;
+    if (i == 20) CHECK(k == REFRESH_FULL);
+    noteRefresh(b, k, t, true);
+  }
+  CHECK(partials == 20);
+}
+
+// Loop simulation: host sends stats every 5 s (value = send time), a refresh
+// takes 15 s during which serial is still served. Every refresh must show
+// the newest snapshot, gaps are >= 180 s from the end of the previous one.
+static void test_coalescing() {
+  puts("snapshot coalescing + throttling (simulated 1 h)");
+  RefreshState s;
+  uint32_t now = 0;
+  noteRefresh(s, REFRESH_FULL, now, false);
+  uint32_t latest = 0, shown = 0, nextMsg = 0, lastDone = 0;
+  int refreshes = 0, received = 0;
+  uint32_t maxLatency = 0;  // send -> handled
+  bool ok = true;
+  auto serve = [&]() {
+    while (nextMsg <= now) {
+      latest = nextMsg;
+      received++;
+      if (now - nextMsg > maxLatency) maxLatency = now - nextMsg;
+      nextMsg += 5000;
+    }
+  };
+  while (now < 3600000) {
+    serve();
+    RefreshKind k = decideRefresh(TRI, s, now, latest != shown, false, true, false);
+    if (k != REFRESH_NONE) {
+      uint32_t snap = latest;  // render a snapshot
+      if (refreshes && now - lastDone < 180000) ok = false;
+      if (snap != latest) ok = false;
+      for (int i = 0; i < 15000; i++) {  // busy: messages keep arriving
+        now++;
+        serve();
+      }
+      shown = snap;
+      lastDone = now;
+      noteRefresh(s, k, now, true);
+      refreshes++;
+    }
+    now += 5;
+  }
+  printf("  received=%d refreshes=%d max_latency_ms=%u\n", received, refreshes, maxLatency);
+  CHECK(ok);
+  CHECK(received == 720);  // one every 5 s for 1 h, none lost while busy
+  CHECK(maxLatency <= 5);  // handled within one loop pass, also mid-refresh
+  CHECK(refreshes >= 18 && refreshes <= 19);  // 3600 / (180 + 15)
+}
+
+int main() {
+  test_auto_new();
+  test_auto_old(true);
+  test_auto_old(false);
+  test_bc();
+  test_forced_new_no_probe();
+  test_probe_unstable();
+  test_busy_timeout(FakePanel::NEW, TRI_PROFILE_V2_NEW);
+  test_busy_timeout(FakePanel::OLD, TRI_PROFILE_V2_OLD);
+  test_busy_timeout(FakePanel::OLD, TRI_PROFILE_BC_V1);
+  test_init_timeout();
+  test_service_during_refresh();
+  test_planes();
+  test_policy();
+  test_coalescing();
+  printf("%d checks, %d failures\n", checks, failures);
+  return failures ? 1 : 0;
+}
