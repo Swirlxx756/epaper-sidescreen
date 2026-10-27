@@ -24,8 +24,6 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import psutil
-
 try:
     import serial
     from serial.tools import list_ports
@@ -96,14 +94,15 @@ def r2(x) -> float | None:
 # ---------------------------------------------------------------------------
 class SystemCollector:
     def __init__(self, disk: str | None, gpu: bool):
+        import psutil  # collection-only dependency; serial/demo use needs no psutil
+        self._psutil = psutil
         self.disk = disk or (os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else "/")
         self.nvidia_smi = shutil.which("nvidia-smi") if gpu else None
-        psutil.cpu_percent(None)  # prime: first call always returns 0
+        self._psutil.cpu_percent(None)  # prime: first call always returns 0
         self._net_prev = self._net_sample()
 
-    @staticmethod
-    def _net_sample():
-        c = psutil.net_io_counters()
+    def _net_sample(self):
+        c = self._psutil.net_io_counters()
         return time.monotonic(), c.bytes_sent, c.bytes_recv
 
     def _net(self) -> tuple[str, str]:
@@ -133,13 +132,13 @@ class SystemCollector:
     def collect(self) -> dict:
         up, down = self._net()
         try:
-            disk = round(psutil.disk_usage(self.disk).percent)
+            disk = round(self._psutil.disk_usage(self.disk).percent)
         except OSError:
             disk = None
         d = {
             "time": datetime.now().strftime("%m-%d %H:%M"),
-            "cpu": round(psutil.cpu_percent(None)),
-            "mem": round(psutil.virtual_memory().percent),
+            "cpu": round(self._psutil.cpu_percent(None)),
+            "mem": round(self._psutil.virtual_memory().percent),
             "disk": disk,
             "net_up": up,
             "net_down": down,
