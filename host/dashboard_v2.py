@@ -13,10 +13,11 @@ from datetime import datetime, timedelta
 from tm_source import TmSnapshot
 
 MAX_LINE = 1024
-HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 5 周 = 5 行 × 7 列，见 DEFAULT_V2）
+HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 10 周 = 7 行 × 10 列，见 DEFAULT_V2）
 PRIMARIES = ("today", "total")
 HEAT_ROWS = (5, 7)  # 热图每列几格；7 = 按星期对齐（默认），5 = 不按星期
-HEAT_LEVELS = 8  # 热图密度档数（'1'–'8'；固件用 4×4 规则点阵，每档多 2/16 红点，8 档纯红）
+HEAT_LEVELS = 12  # 热图密度档数（'1'–'9'、'A'–'C'；固件 1–8 档白→红，9–12 档红上加黑点）
+HEAT_DIGITS = "0123456789ABC"
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 MODEL_NAME_MAX = 18  # 固件显示上限；超过的部分固件也会截断，主机先截可省字节
 
@@ -287,7 +288,7 @@ def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 7, weeks: int
             d.append("0")
             t.append(B64[0])
         else:
-            d.append(str(min(HEAT_LEVELS, -(-v * HEAT_LEVELS // peak))))  # ceil(v/peak*8)，整数运算避免浮点边界
+            d.append(HEAT_DIGITS[min(HEAT_LEVELS, -(-v * HEAT_LEVELS // peak))])  # ceil(v/peak*12)，整数运算避免浮点边界
             t.append(B64[min(63, math.floor(v * 63 / peak + 0.5))])
     msg.update(d="".join(d), t="".join(t))
     if known:
@@ -315,7 +316,7 @@ def build_mouse(reading, now: datetime) -> dict:
 
 
 def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
-          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 5) -> dict:
+          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10) -> dict:
     if kind == "mouse":
         return build_mouse(reading, now)
     if kind == "heat":
@@ -326,6 +327,6 @@ def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
 
 
 def build_all(snap: TmSnapshot | None, reading, now: datetime,
-              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 5) -> dict[str, dict]:
+              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10) -> dict[str, dict]:
     """五条消息，顺序 dash / mouse / quota / models / heat。"""
     return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks) for kind in KINDS}

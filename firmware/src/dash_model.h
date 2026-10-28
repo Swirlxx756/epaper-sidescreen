@@ -16,14 +16,15 @@
 
 namespace dash {
 
-// Heat / trend: the host sends whole weeks (5 weeks = 29..35 days by default,
+// Heat / trend: the host sends whole weeks (10 weeks = 64..70 days by default,
 // the first day is a Monday); the firmware lays out by the string length it
 // gets and keeps at most the last HEAT_MAX days (16 weeks, tolerance for older
-// hosts). The calendar shows the last HEAT_CAL_ROWS weeks, 7 columns (Mon..Sun).
+// hosts). The calendar shows the last HEAT_CAL_WEEKS weeks, 7 days each.
 constexpr int HEAT_MAX = 112;
-constexpr int HEAT_CAL_COLS = 7;
-constexpr int HEAT_CAL_ROWS = 5;
-constexpr int HEAT_LEVELS = 8;     // heat density 1..8 (0 = no use)
+constexpr int HEAT_CAL_COLS = 7;    // days per week
+constexpr int HEAT_CAL_WEEKS = 10;
+constexpr int HEAT_CELL = 18;       // calendar cell edge, no gap between cells
+constexpr int HEAT_LEVELS = 12;     // heat density 1..12 (0 = no use)
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
 constexpr int MAX_PROVIDERS = 4;
@@ -99,10 +100,11 @@ inline void setModelName(char* dst, size_t cap, const char* src) {
 // ---------------------------------------------------------------------
 // Heat / trend decoding
 // ---------------------------------------------------------------------
-// Heat digit '0'..'8' -> 0..8, '-' -> UNKNOWN. Anything else -> 0xFE.
+// Heat digit '0'..'9' -> 0..9, 'A'..'C' -> 10..12, '-' -> UNKNOWN. Anything else -> 0xFE.
 constexpr uint8_t BAD_CHAR = 0xFE;
 inline uint8_t decodeHeat(char c) {
-  if (c >= '0' && c <= '0' + HEAT_LEVELS) return (uint8_t)(c - '0');
+  if (c >= '0' && c <= '9') return (uint8_t)(c - '0');
+  if (c >= 'A' && c < 'A' + HEAT_LEVELS - 9) return (uint8_t)(c - 'A' + 10);
   if (c == '-') return UNKNOWN;
   return BAD_CHAR;
 }
@@ -255,15 +257,15 @@ struct Heat {
     memset(days, UNKNOWN, sizeof(days));
     memset(trend, UNKNOWN, sizeof(trend));
   }
-  // Horizontal calendar: 7 columns = Monday..Sunday, one row per week, filled
-  // left to right and top to bottom (oldest week on top, today in the last
-  // row). Day 0 sits at its weekday (start is a Monday on the default host).
+  // Calendar slots: col = weekday (0 = Monday), row = week (oldest first, today
+  // in the last week). Day 0 sits at its weekday (start is a Monday on the
+  // default host). On screen a week is a column and a weekday is a row.
   int slot(int i) const { return weekdayMon0(start) + i; }
   int col(int i) const { return slot(i) % HEAT_CAL_COLS; }
   int row(int i) const { return slot(i) / HEAT_CAL_COLS; }
   int totalRows() const { return n == 0 ? 0 : row(n - 1) + 1; }
-  // Only the last HEAT_CAL_ROWS weeks are shown.
-  int firstRow() const { return totalRows() > HEAT_CAL_ROWS ? totalRows() - HEAT_CAL_ROWS : 0; }
+  // Only the last HEAT_CAL_WEEKS weeks are shown.
+  int firstRow() const { return totalRows() > HEAT_CAL_WEEKS ? totalRows() - HEAT_CAL_WEEKS : 0; }
   int shownRows() const { return totalRows() - firstRow(); }
   // First day (index) that is on screen; TREND uses the same days.
   int firstDay() const {
@@ -272,33 +274,16 @@ struct Heat {
   }
 };
 
-// Heatmap geometry: square cells. `pitch` = cell + gap. When the columns
-// limit the size the grid is spread over the full `width` (so TREND under it
-// lines up); when the rows limit it (few columns) the grid is left aligned.
-struct HeatGeom {
-  int pitch = 1;
-  int side = 1;  // cell edge (pitch - 2 gap)
-  bool spread = true;
-};
-inline HeatGeom heatGeom(int cols, int rows, int width, int height) {
-  HeatGeom g;
-  if (cols < 1) cols = 1;
-  if (rows < 1) rows = 1;
-  int pw = width / cols, ph = height / rows;
-  g.spread = pw <= ph;
-  g.pitch = g.spread ? pw : ph;
-  if (g.pitch < 1) g.pitch = 1;
-  int gap = g.pitch >= 16 ? 4 : 2;  // big calendar cells get a wider gap
-  g.side = g.pitch > gap + 1 ? g.pitch - gap : g.pitch;
-  // Odd edge: the dashed outline of an unknown day then alternates evenly from
-  // corner to corner (an even edge gets two neighbouring dots in the middle).
-  if (g.side > 3 && (g.side & 1) == 0) g.side--;
-  return g;
+// Heat cell colour at absolute (x, y) for level 1..HEAT_LEVELS, 4x4 regular
+// pattern indexed by screen coordinates (equal neighbours join without a seam):
+// 1..8 add 2/16 red dots on white per level (8 = solid red), 9..12 add 2/16
+// black dots on red per level (12 = half black). 0 = white, 1 = red, 2 = black.
+inline uint8_t heatInk(int level, int x, int y) {
+  static const uint8_t kBayer[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+  int t = kBayer[y & 3][x & 3];
+  if (level <= 8) return t < level * 2 ? 1 : 0;
+  return t < (level - 8) * 2 ? 2 : 1;
 }
-inline int heatCellX(const HeatGeom& g, int col, int cols, int width) {
-  return g.spread ? col * width / (cols < 1 ? 1 : cols) : col * g.pitch;
-}
-inline int heatCellY(const HeatGeom& g, int row) { return row * g.pitch; }
 
 // Trend on the same time axis as the calendar: one value per shown day
 // (days from..n-1), unknown days count as 0, smoothed with a 3-day centred

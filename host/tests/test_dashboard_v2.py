@@ -227,14 +227,14 @@ class HeatTests(unittest.TestCase):
         m = dv.build_heat(snapshot(), NOW, 7, 4)     # 周三：3*7 + 3 = 24 天，从 10-05（周一）起
         self.assertEqual((m["start"], len(m["d"])), ("2026-10-05", 24))
         self.assertEqual(m["d"][:15], "-" * 15)      # 10-05..10-19 还没有记录
-        self.assertEqual(m["d"][15:], "123400048")
+        self.assertEqual(m["d"][15:], "23460006C")
 
     def test_density_levels_unknown_and_zero_days(self):
         d = self.msg["d"]
         # 10-20 起有记录；10-24..26 所有设备都已在记录却没数据 = 真 0；10-20 之前没记录 = 未知
         self.assertEqual(d[:92], "-" * 92)
-        self.assertEqual(d[92:], "123400048")   # 10-20..10-28：ceil(v/peak*8)
-        self.assertEqual(set(d), set("-012348"))
+        self.assertEqual(d[92:], "23460006C")   # 10-20..10-28：ceil(v/peak*12)，10–12 档写作 A–C
+        self.assertEqual(set(d), set("-02346C"))
 
     def test_trend_heights_are_base64_chars_relative_to_peak(self):
         t = self.msg["t"]
@@ -243,17 +243,17 @@ class HeatTests(unittest.TestCase):
 
     def test_boundaries_exactly_on_a_level_edge(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-10-22",
-                                    daily={"2026-10-22": 125, "2026-10-23": 126, "2026-10-24": 250,
-                                           "2026-10-25": 251, "2026-10-26": 500, "2026-10-27": 1000})
+                                    daily={"2026-10-22": 100, "2026-10-23": 101, "2026-10-24": 200,
+                                           "2026-10-25": 201, "2026-10-26": 900, "2026-10-27": 1200})
         d = dv.build_heat(snap, NOW)["d"]
-        # 10-22..28：边界值 125/250 落在下一档之前（0.125、0.25 属于 1、2 档），10-28 没记录但各设备都已在记录 = 0
-        self.assertEqual(d[-7:], "1223480")
+        # 10-22..28：边界值 100/200 落在下一档之前（1/12、2/12 属于 1、2 档），10-28 没记录但各设备都已在记录 = 0
+        self.assertEqual(d[-7:], "12239C0")
 
     def test_peak_and_active_cover_the_whole_window(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-07-20",
                                     daily={"2026-07-20": 5, "2026-09-10": 1, "2026-10-28": 10})
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"][0], m["d"][-1]), ("4", "8"))
+        self.assertEqual((m["d"][0], m["d"][-1]), ("6", "C"))
         self.assertEqual((m["active"], m["peak"]), (3, "10"))   # 最早一天（07-20 周一）也在窗口里
         snap.daily["2026-07-19"] = 999                           # 前一天（周日）落在窗口外
         self.assertEqual(dv.build_heat(snap, NOW)["peak"], "10")
@@ -532,7 +532,7 @@ class PusherTests(unittest.TestCase):
         self.p.set_options(primary="weekly", heat_rows=6, heat_weeks=3)
         self.p.set_options(primary=None, heat_rows=True, heat_weeks=27)
         self.p.set_options(heat_weeks=False)
-        self.assertEqual((self.p.primary, self.p.heat_rows, self.p.heat_weeks), ("today", 7, 5))
+        self.assertEqual((self.p.primary, self.p.heat_rows, self.p.heat_weeks), ("today", 7, 10))
 
     def test_options_are_reloaded_every_ten_seconds_and_failures_keep_old_values(self):
         values = [("total", 5, 8)]
@@ -748,15 +748,15 @@ class MainV2Tests(unittest.TestCase):
     def test_v2_config_merges_over_defaults(self):
         self.assertEqual(host.v2_options({"v2": {"mouse": False}}),
                          {"enabled": True, "tm_file": None, "mouse": False, "primary": "today",
-                          "heat_rows": 7, "heat_weeks": 5})
+                          "heat_rows": 7, "heat_weeks": 10})
         self.assertEqual(host.v2_options({}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": None}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": {"primary": "TOTAL", "heat_rows": 7}})["primary"], "total")
         bad = host.v2_options({"v2": {"primary": "week", "heat_rows": 6, "heat_weeks": 3}})
-        self.assertEqual((bad["primary"], bad["heat_rows"], bad["heat_weeks"]), ("today", 7, 5))
+        self.assertEqual((bad["primary"], bad["heat_rows"], bad["heat_weeks"]), ("today", 7, 10))
         for weeks in (4, 26):
             self.assertEqual(host.v2_options({"v2": {"heat_weeks": weeks}})["heat_weeks"], weeks)
-        self.assertEqual(host.v2_options({"v2": {"heat_weeks": 27}})["heat_weeks"], 5)
+        self.assertEqual(host.v2_options({"v2": {"heat_weeks": 27}})["heat_weeks"], 10)
 
     def test_primary_and_heat_rows_from_config_and_cli(self):
         for args, cfg_v2, main_l, scope, rows in (

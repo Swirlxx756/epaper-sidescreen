@@ -80,7 +80,7 @@ DEFAULT_V2 = {
     "mouse": True,             # read the mouse battery via mouse_rapoo.py
     "primary": "today",        # "today" | "total": which period the TOKENS block / models expand (live)
     "heat_rows": 7,            # heat map cells per column: 7 (weekday-aligned) or 5 (live)
-    "heat_weeks": 5,           # heat map length in whole weeks, 4-26 (live); 5 = 5 rows x 7 columns
+    "heat_weeks": 10,          # heat map length in whole weeks, 4-26 (live); the board shows the last 10
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -478,7 +478,7 @@ class V2Pusher:
     every 60 s; a message identical to the last one sent is skipped (keepalive ping instead)."""
 
     def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None,
-                 primary="today", heat_rows=7, heat_weeks=5, options_loader=None, reload_every=10.0):
+                 primary="today", heat_rows=7, heat_weeks=10, options_loader=None, reload_every=10.0):
         self.tm = tm
         self.primary = primary
         self.heat_rows = heat_rows

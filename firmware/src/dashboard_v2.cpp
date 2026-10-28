@@ -300,35 +300,32 @@ void drawQuota(Painter& p, const Quota& q) {
 // Right column
 // ---------------------------------------------------------------------
 
-// Heat calendar: 7 columns (Monday..Sunday, no labels), one row per week, left
-// to right and top to bottom, oldest week on top, today in the last row; the
-// last 5 weeks are shown. Square cells as large as the column allows. Every cell
-// has a solid black outline; level 1..8 fills it with a regular 4x4 pattern of
-// red dots, 2 more per 16 each level (level 8 = solid red); the pattern starts
-// at each cell's top-left, so equal levels look the same; unknown = dashed
-// outline with black corners; today is marked by a small triangle under its cell.
+// Heat calendar: 7 rows (Monday..Sunday, no labels), one column per week, the
+// oldest week on the left, today in the last column; the last 10 weeks are
+// shown. 18 px square cells without outline or gap (180 x 126 in total). Each
+// day is filled by heatInk (white -> red -> red + black); unknown = sparse
+// black diagonal dots on white; today is marked by a small triangle to the
+// right of the grid, pointing at its row.
 void drawHeatGrid(Painter& p, const Heat& h) {
-  const int firstRow = h.firstRow(), rows = h.shownRows();
-  const HeatGeom geom = heatGeom(HEAT_CAL_COLS, rows, COL_W, HEAT_H);
-  const int side = geom.side;
+  const int firstRow = h.firstRow();
+  const int x0 = COL_R0 + 1, y0 = HEAT_Y + 2;
   for (int i = 0; i < h.n; i++) {
-    int row = h.row(i) - firstRow;
-    if (row < 0) continue;  // older than the shown weeks
-    int x = COL_R0 + heatCellX(geom, h.col(i), HEAT_CAL_COLS, COL_W);
-    int y = HEAT_Y + heatCellY(geom, row);
+    int week = h.row(i) - firstRow;
+    if (week < 0) continue;  // older than the shown weeks
+    int x = x0 + week * HEAT_CELL, y = y0 + h.col(i) * HEAT_CELL;
     uint8_t v = h.days[i];
-    if (v == UNKNOWN) {
-      dither::dashedRect(p.g, x, y, side, side, BLACK);
-    } else {
-      p.g.drawRect(x, y, side, side, BLACK);
-      const int ink = v * 16 / HEAT_LEVELS;  // red dots per 16
-      for (int j = 0; j < side - 2; j++)
-        for (int k = 0; k < side - 2; k++)
-          if (dither::kBayer[j & 3][k & 3] < ink) p.g.drawPixel(x + 1 + k, y + 1 + j, p.style.accent);
-    }
-    if (i == h.n - 1) {  // today: small black triangle in the gap under the cell
-      int cx = x + side / 2, ty = y + side + 1;
-      p.g.fillTriangle(cx, ty, cx - 3, ty + 3, cx + 3, ty + 3, BLACK);
+    for (int j = y; j < y + HEAT_CELL; j++)
+      for (int k = x; k < x + HEAT_CELL; k++) {
+        if (v == UNKNOWN) {
+          if ((k + j) % 6 == 0 && (k & 1) == 0) p.g.drawPixel(k, j, BLACK);
+        } else if (v > 0) {
+          uint8_t c = heatInk(v, k, j);
+          if (c) p.g.drawPixel(k, j, c == 1 ? p.style.accent : BLACK);
+        }
+      }
+    if (i == h.n - 1) {  // today: small black triangle right of the grid, pointing left
+      int tx = x0 + HEAT_CAL_WEEKS * HEAT_CELL + 1, ty = y + HEAT_CELL / 2;
+      p.g.fillTriangle(tx, ty, tx + 3, ty - 3, tx + 3, ty + 3, BLACK);
     }
   }
 }
