@@ -1,6 +1,6 @@
 # 仪表盘 v2 协议（主机 → 固件）
 
-适用屏幕：4.2 寸三色 400×300。布局：左栏 TOKENS / QUOTA（总量 / 额度），右栏 ACTIVITY 日历热图 + TREND 趋势 + MODELS 模型排行，右上角鼠标电量和在线图标，左下角数据时间。
+适用屏幕：4.2 寸三色 400×300。布局：左栏 TOKENS / QUOTA（总量 / 额度），右栏 ACTIVITY 日历热图 + TREND 趋势 + MODELS 模型排行，右上角今天日期（日历样式时是月份），左下角数据时间、鼠标电量和在线图标。
 
 ## 原则
 
@@ -31,7 +31,7 @@
 - `main`：展开显示的周期（主机配置 `primary`：`today` / `total`），`tok` 是**完整数字带千分位**，固件按宽度自动选字号；`cost` 只显示这一个。
 - `alt`：另一个周期，缩写成小字（`TOTAL 7.43B` 或 `TODAY 1.43B`）。
 - 今日 = 两台电脑 today 之和；累计 = allTime 之和。
-- `time`：数据更新时间（Token Monitor 设备最新的 `updatedAt`，主机本地时间 `MM-DD HH:MM`），画在屏幕左下角。整屏只有这一个时间。
+- `time`：数据更新时间（Token Monitor 设备最新的 `updatedAt`，主机本地时间 `MM-DD HH:MM`）：`HH:MM` 画在屏幕左下角，`MM-DD` 画在右栏标题行右端（日历样式时那里只写月份）。
 
 ### `quota`：额度（最多 4 家）
 

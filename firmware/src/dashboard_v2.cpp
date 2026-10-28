@@ -32,7 +32,8 @@ constexpr int VSEP_X = 199;
 
 // Left: TOKENS -> QUOTA, time in the bottom-left corner
 constexpr int TOK_ROW1 = 15, TOK_BAND_TOP = 20, TOK_BAND_H = 30, TOK_ROW3 = 65, SEP_L1 = 72;
-constexpr int QUOTA_TITLE = 85, QUOTA_TOP = 90, QUOTA_BOTTOM = 278, TIME_BASE = 297;
+// Bottom-left status row (below SEP_L2): time on the left, mouse battery + connection on the right.
+constexpr int QUOTA_TITLE = 85, QUOTA_TOP = 90, QUOTA_BOTTOM = 278, SEP_L2 = 281, TIME_BASE = 297;
 
 // Right: ACTIVITY (+ mouse + connection) -> TREND -> MODELS
 constexpr int ACT_ROW = 15;
@@ -149,10 +150,9 @@ void drawMouseStatus(Painter& p, const Mouse& m, int xRight, int base) {
   if (m.got && m.st == ST_OK && m.chg) p.right(F_B8, iconX - 5, base, "CHG");
 }
 
-// Connection icon at the far right: online = solid dot in a ring; offline =
+// Connection icon centred on (cx, cy): online = solid dot in a ring; offline =
 // accent cross (black on B/W) on white, 2 px strokes.
-void drawConnection(Painter& p, bool online) {
-  const int cx = 387, cy = 11;
+void drawConnection(Painter& p, bool online, int cx, int cy) {
   if (online) {
     p.g.fillCircle(cx, cy, 3, BLACK);
     p.g.drawCircle(cx, cy, 6, BLACK);
@@ -341,20 +341,31 @@ void splitTime(const char* s, char* date, char* time, size_t cap) {
   snprintf(time, cap, "%s", sp + 1);
 }
 
-// ACTIVITY / CALENDAR, today's date right after it, STALE, mouse, connection.
-void drawActivityRow(Painter& p, const Heat& h, const Top& t, const Mouse& m, bool online) {
+// ACTIVITY / CALENDAR [STALE] on the left; at the right edge, in the title's font,
+// today's date (MM-DD) or, in the calendar style, the month (OCT).
+void drawActivityRow(Painter& p, const Heat& h, const Top& t) {
+  static const char* const kMon[12] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                                       "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
   const char* label = h.calendar ? "CALENDAR" : "ACTIVITY";
   p.text(F_B8, COL_R0, ACT_ROW, label);
-  int x = COL_R0 + p.width(F_B8, label) + 6;
+  if (h.got && h.st == ST_STALE)
+    p.staleTag(COL_R0 + p.width(F_B8, label) + 5 + p.width(F_B8, "STALE") + 4, ACT_ROW);
   char date[12], time[12];
   splitTime((t.got && t.st != ST_NA) ? t.time : "", date, time, sizeof(date));
-  if (date[0]) {
-    p.text(F_R8, x, ACT_ROW, date);
-    x += p.width(F_R8, date) + 5;
-  }
-  if (h.got && h.st == ST_STALE) p.staleTag(x + p.width(F_B8, "STALE") + 4, ACT_ROW);
-  drawMouseStatus(p, m, 374, ACT_ROW);
-  drawConnection(p, online);
+  const Ymd today = h.n ? addDays(h.start, h.n - 1) : Ymd();
+  if (h.calendar && today.valid()) p.right(F_B8, COL_R1, ACT_ROW, kMon[today.m - 1]);
+  else if (date[0]) p.right(F_B8, COL_R1, ACT_ROW, date);
+}
+
+// Bottom-left corner, below SEP_L2: time (HH:MM) on the left; mouse battery and
+// the connection icon at the right edge of the left column.
+void drawStatusRow(Painter& p, const Top& t, const Mouse& m, bool online) {
+  char date[12], time[12];
+  splitTime((t.got && t.st != ST_NA) ? t.time : "", date, time, sizeof(time));
+  p.text(F_B12, COL_L0, TIME_BASE, orDash(time));
+  const int cx = COL_L1 - 6, cy = TIME_BASE - 5;
+  drawConnection(p, online, cx, cy);
+  drawMouseStatus(p, m, cx - 12, TIME_BASE - 1);
 }
 
 // Calendar view: the month of today (the last heat day) as a wall calendar,
@@ -574,17 +585,15 @@ void draw(Adafruit_GFX& g, U8G2_FOR_ADAFRUIT_GFX& u, const Dash& d, bool online,
   // Separators between blocks (50 % dither, never under text).
   dither::vLine(g, VSEP_X, 4, HEIGHT - 8, BLACK);
   dither::hLine(g, COL_L0, SEP_L1, COL_W, BLACK);
+  dither::hLine(g, COL_L0, SEP_L2, COL_W, BLACK);
   dither::hLine(g, COL_R0, SEP_R1, COL_W, BLACK);
   dither::hLine(g, COL_R0, SEP_R2, COL_W, BLACK);
 
   drawTokens(p, d.top);
   drawQuota(p, d.quota);
-  // Corner: the time (the date is next to ACTIVITY / CALENDAR).
-  char date[12], time[12];
-  splitTime((d.top.got && d.top.st != ST_NA) ? d.top.time : "", date, time, sizeof(time));
-  p.text(F_B12, COL_L0, TIME_BASE, orDash(time));
+  drawStatusRow(p, d.top, d.mouse, online);
 
-  drawActivityRow(p, d.heat, d.top, d.mouse, online);
+  drawActivityRow(p, d.heat, d.top);
   drawHeat(p, d.heat);
   drawTrend(p, d.heat);
   drawModels(p, d.models);
