@@ -2,6 +2,7 @@
 
 > **记录性质**：P-12 当时的核查记录。记录日期：2026-10-28（P-12 提交日，依据 git log `eff9391`；不代表实际核查时刻）。
 > 下文的“当时”指 P-12 核查时的代码状态：当时的 firmware 只有黑白驱动。之后 firmware 已加入三色驱动（`epd_tri.h`、`TriPlanes`、`EPD_TRI_PROFILE`），下文关于固件的描述不代表现在的状态。
+> 导航（P-36，2026-10-28 补）：下文“下一步”里的型号照片是 P-12 当时的建议，当前三色流程不要求照片或型号证据。当前进度和入口见 [三色屏上手入口](quickstart-42-tricolor.md)。
 
 核查对象：本机只读资料 `C:\Users\27189\Downloads\E-Paper_ESP32_Driver_Board_Code\E-Paper_ESP32_Driver_Board_Code`。对照对象：P-12 核查时仓库中的 `firmware/include/config.h`、`firmware/src/ui.cpp`、`firmware/src/main.cpp`。
 

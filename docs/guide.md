@@ -5,7 +5,7 @@
 **先看你的屏幕：**
 
 - **黑白屏**（4.2 / 2.9 / 7.5 寸）：照本指南第 1 到 7 节做。
-- **4.2 寸三色屏**（黑白红或黑白黄）：三色软件和诊断已交付，但**实屏仍未通过**（截至 2026-10-28 的实测：整屏红色、没有图文，原因还在查），生产画面未验收。不要烧黑白固件。型号不明时先看 [4.2 寸三色屏当前最短指南](quickstart-42-tricolor.md)，**不需要先提供照片或型号证据**；三色固件的细节见 [`firmware/README.md`](../firmware/README.md) 第 9 节，实测记录见 [`hardware-bringup-42tri.md`](hardware-bringup-42tri.md) 和 [`tricolor-red-screen-diagnosis.md`](tricolor-red-screen-diagnosis.md)。
+- **4.2 寸三色屏**（黑白红或黑白黄）：**不要按本指南烧黑白固件**，改看 [三色屏上手入口](quickstart-42-tricolor.md)。那里有当前进度、未验收事项、烧录、选串口、运行和停止方法，不需要照片或型号证据。
 - 其他尺寸或颜色：本项目没有对应驱动，先不要烧录。
 
 本文命令里的 `C:\Lanes\P` 是仓库目录，换成你自己的路径。
@@ -101,10 +101,10 @@
 
 | 屏幕型号 | 尺寸 | 状态 |
 |---|---|---|
-| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 有独立 env `waveshare_esp32_42tri`；软件和诊断已交付，但截至 2026-10-28 实屏整屏红无图文、生产画面未验收，见 [三色最短指南](quickstart-42-tricolor.md) |
+| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 用独立 env `waveshare_esp32_42tri`，见 [三色屏上手入口](quickstart-42-tricolor.md) |
 | 2.9 寸 (B)、7.5 寸 (B) 等 | — | **不支持**，不要烧录 |
 
-型号不在表里，先不要烧录：先确认驱动芯片和分辨率；4.2 寸三色按 [三色最短指南](quickstart-42-tricolor.md) 继续，不需要先提供照片或型号证据。
+型号不在表里，先不要烧录：先确认驱动芯片和分辨率。4.2 寸三色按 [三色屏上手入口](quickstart-42-tricolor.md) 继续。
 
 ### 1.3 微雪驱动板的两个拨码开关（路线 A）
 
@@ -322,7 +322,7 @@ env 是 `platformio.ini` 里的一套构建配置，对应一种板子。在 VS 
 |---|---|
 | `waveshare_esp32`（默认） | 路线 A：微雪驱动板 + 黑白屏 |
 | `esp32s3` | 路线 B：ESP32-S3 |
-| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏（截至 2026-10-28 实屏仍整屏红，生产画面未验收） |
+| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏，见 [三色屏上手入口](quickstart-42-tricolor.md) |
 
 选错 env，引脚就不对，屏幕不亮或串口没反应。
 
@@ -504,7 +504,7 @@ python epaper_host.py --port COM5
 | `-v` | 输出调试日志 |
 | `--log host.log` | 日志同时写入文件 |
 
-**三色屏**用 `host\run_host_tricolor.bat`，用法见 `host/README.md`。三色屏两次刷新至少隔 180 秒，不会每 10 秒更新。
+**三色屏**的运行和等待见 [三色屏上手入口](quickstart-42-tricolor.md) §3–§4。三色屏两次刷新至少隔 180 秒，不会每 10 秒更新。
 
 **看结果**：日志里应出现下面两行，Ctrl + C 停止程序。
 
@@ -580,7 +580,7 @@ schtasks /Delete /TN "EpaperHost" /F
 - 两次刷新至少间隔 5 秒。
 - 开机画面是 “Waiting for host...”，收到第一条数据后切换到仪表盘并全刷一次。
 
-三色屏只做全刷，两次刷新至少隔 180 秒，规则见 `firmware/README.md` 第 9.4 节。
+三色屏只做全刷，两次刷新至少隔 180 秒，规则见 [`firmware/README.md`](../firmware/README.md) 第 9.4 节。
 
 ### 7.3 手动全刷
 
@@ -653,7 +653,7 @@ schtasks /Delete /TN "EpaperHost" /F
 
 ### 8.5 求助时提供什么
 
-1. 屏幕背面或排线的清晰照片（能看到型号）。
+1. 黑白屏：屏幕背面或排线的清晰照片（能看到型号）。三色屏不需要照片，按 [三色屏上手入口](quickstart-42-tricolor.md) §5.2 用文字记录。
 2. 板子照片；路线 B 要能看到 8 根线两端。
 3. `python epaper_host.py --list-ports` 的输出。
 4. `python epaper_host.py --dry-run --once` 的输出（token 可打码）。
@@ -703,7 +703,7 @@ schtasks /Delete /TN "EpaperHost" /F
 
 ### 9.4 已知限制
 
-- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立 env `waveshare_esp32_42tri`，但截至 2026-10-28 实屏仍整屏红无图文、生产画面未验收，见 [三色最短指南](quickstart-42-tricolor.md)；2.9 / 7.5 寸三色不支持。
+- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立 env `waveshare_esp32_42tri`，见 [三色屏上手入口](quickstart-42-tricolor.md)；2.9 / 7.5 寸三色不支持。
 - 屏幕标签是英文，固件没有中文字库。
 - 不是高刷屏：黑白最快 5 秒刷新一次，三色至少隔 180 秒。
 - token 依赖 tokscale 或 ccusage；GPU 依赖 `nvidia-smi`。

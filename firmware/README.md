@@ -32,7 +32,7 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.1.0，参数按 P-24 实屏校准固定；**正式仪表盘实屏待验证** | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.1.0，参数按 P-24 实屏校准固定。状态见第 9 节 | 同上，详见第 9 节 |
 | `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
@@ -165,11 +165,11 @@ VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、�
 
 适用：微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（黑/白 + 红或黄）。驱动是 `src/epd_tri.cpp`，按微雪官方驱动 `EPD_4in2b_V2` / `EPD_4in2bc` 的命令时序重新实现，逐项依据见 [`VENDOR_SOURCES.md`](VENDOR_SOURCES.md)。串口协议、JSON v1 字段、`OK`/`ERR` 和布局都和黑白版一样。
 
-> **状态（2026-10-28，P-29）**：正式 env 改为 P-24 实屏校准用过的参数（固定 `v2_old`、`EPD_TRI_V2_OLD_RY_INVERT=0`），开机显示正常画面和仪表盘，不显示校准图。编译和电脑端模拟测试通过。**正式仪表盘还没有实屏验证**，由后续硬件任务按 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md) 联调。
+> **状态（2026-10-28）**：正式 env 用 P-24 实屏校准过的参数（固定 `v2_old`、`EPD_TRI_V2_OLD_RY_INVERT=0`、`EPD_TRI_TEST_PATTERN=0`），软件已审核（P-29）。P-32 已在本项目这块屏上取得正式仪表盘、`OFFLINE` 和恢复 `ONLINE` 的用户文字反馈。用户决定 P-32 仅通过报告与异常交接，整体功能未验收。进度和缺口见 [三色屏上手入口](../docs/quickstart-42-tricolor.md)，受控联调流程见 [联调交接](../docs/tricolor-production-handoff.md)。
 >
-> 历史：P-20（2026-10-28）用旧默认 `auto_v2`/`ry_invert=1` 实测整屏红色、没有图文；P-24 同日用校准构建（`v2_old`/`ry_invert=0`）实测，用户选 A“黑红黄，显示正常”。这支持假设 H1（旧路径 RY 极性），但只在一块屏、一张校准图上验证过，不算已证实的唯一根因。详见 [`docs/tricolor-red-screen-diagnosis.md`](../docs/tricolor-red-screen-diagnosis.md) 和 [`docs/tricolor-red-screen-retest.md`](../docs/tricolor-red-screen-retest.md)。
+> 历史：P-20 用旧默认 `auto_v2`/`ry_invert=1` 实测整屏红色；P-24 用校准构建（`v2_old`/`ry_invert=0`）实测正常。这支持假设 H1（旧路径 RY 极性），但不算已证实的唯一根因。见 [诊断文档](../docs/tricolor-red-screen-diagnosis.md)、[复测记录](../docs/tricolor-red-screen-retest.md)。
 >
-> `OK` 和 `DIAG ... refresh done` 只说明串口收到、驱动报告刷新完成，不说明屏幕画面正确。型号不明时先看 [`docs/quickstart-42-tricolor.md`](../docs/quickstart-42-tricolor.md)。
+> `OK` 和 `DIAG ... refresh done` 只说明串口收到、驱动报告刷新完成，不说明屏幕画面正确。
 
 ### 9.0 正式 env 的参数和优先级
 
@@ -300,7 +300,7 @@ g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o t
 
 ### 9.8 限制
 
-- 正式 env 的参数只在一块屏、一张校准图上实测过（P-24）。正式仪表盘的图文和颜色、数据更新、断线与恢复、休眠后多次再初始化，都要后续硬件任务实测确认，步骤见 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md)。
+- 正式 env 的参数只在本项目一块屏上实测过：P-24 校准图，P-32 正式仪表盘、离线和恢复（用户文字反馈，整体未验收）。数据更新的现场快照、部分刷新间隔仍缺证据，见 [三色屏上手入口](../docs/quickstart-42-tricolor.md) 的“当前状态”。别的屏需要重新实测，步骤见 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md)。
 - 软件 SPI 每次刷新要传约 30 KB，传输时间预计不到 1 秒（未实测），远小于约 15 秒的刷新时间。
 - 帧缓冲是两块 15000 字节的静态内存。
 - 只实现了 ESP32 驱动板的 env。S3 理论上可以通过 `-DEPD_PANEL=4` 使用，但没有提供 env，也没有测试过。
