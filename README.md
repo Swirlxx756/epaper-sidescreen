@@ -67,7 +67,7 @@ py -3.14 host\epaper_host.py --port COM3
 
 把 `host/config.example.json` 复制成 `host/config.json` 再改。`config.json` 不进 git。
 
-常用键有 `port`、`interval`，以及 `v2` 下的 `primary`（今日 / 累计）和 `heat_weeks`。完整说明见 `host/README.md`。
+常用键有 `port`、`interval`，以及 `v2` 下的 `primary`（今日 / 累计）、`heat_weeks` 和 `calendar`（活动块显示为日历）。完整说明见 `host/README.md`。
 
 ## 测试
 

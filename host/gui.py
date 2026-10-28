@@ -607,6 +607,7 @@ class HostWorker(threading.Thread):
                 self._tm_factory(opts["tm_file"]),
                 mouse_factory=self._mouse_factory if opts["mouse"] else None,
                 primary=opts["primary"], heat_rows=opts["heat_rows"], heat_weeks=opts["heat_weeks"],
+                calendar=opts["calendar"],
                 on_sent=self._on_sent)
             link = self._link_factory(self.port, int(cfg["baud"]), float(cfg["handshake_timeout"]),
                                       float(cfg["response_timeout"]))
@@ -1074,7 +1075,11 @@ class App:
         self.weeks_var.trace_add("write", lambda *_: self._schedule_weeks())
         self.mouse_var = tk.BooleanVar(value=bool(self.opts["mouse"]))
         ttk.Checkbutton(sets, text="读取鼠标电量（下次连接生效）", variable=self.mouse_var,
-                        command=self.on_mouse).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+                        command=self.on_mouse).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.calendar_var = tk.BooleanVar(value=bool(self.opts["calendar"]))
+        ttk.Checkbutton(sets, text="活动显示为日历", variable=self.calendar_var,
+                        command=self.on_calendar).grid(row=1, column=3, columnspan=2, sticky="w", padx=(20, 0),
+                                                       pady=(6, 0))
 
         data = ttk.LabelFrame(outer, text="数据（最近推送）", padding=(10, 6, 10, 8))
         data.pack(fill="x", pady=(GAP, 0))
@@ -1385,6 +1390,7 @@ class App:
         self.worker = self._worker_factory(
             self.cfg, port, self.events,
             options={**self.opts, "primary": self.primary_var.get(), "mouse": self.mouse_var.get(),
+                     "calendar": bool(self.calendar_var.get()),
                      "heat_weeks": self._weeks() or self.opts["heat_weeks"]})
         self.worker.start()
         self.conn_btn.configure(text="断开")
@@ -1428,6 +1434,13 @@ class App:
         if self.worker is not None:
             self.worker.request_options(primary=primary)
         self._save(primary=primary)
+
+    def on_calendar(self) -> None:
+        calendar = bool(self.calendar_var.get())
+        self.opts["calendar"] = calendar
+        if self.worker is not None:
+            self.worker.request_options(calendar=calendar)
+        self._save(calendar=calendar)
 
     def _schedule_weeks(self) -> None:
         if self._spin_job is not None:

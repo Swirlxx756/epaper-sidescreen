@@ -259,13 +259,16 @@ def heat_window(today, weeks: int):
     return start, (today - start).days + 1
 
 
-def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 7, weeks: int = 15) -> dict:
+def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 7, weeks: int = 15, calendar: bool = False) -> dict:
+    """calendar=True：加 view:"cal"，板子把 ACTIVITY 块画成当月日历（标题 CALENDAR）。"""
     now = _aware(now)
     end = now.date()
     start, days = heat_window(end, weeks)
     st = tm_state(snap, now)
     msg: dict = {"v": 2, "type": "heat", "st": st, "start": start.isoformat(), "end": end.isoformat(),
                  "rows": rows if rows in HEAT_ROWS else 7}
+    if calendar:
+        msg["view"] = "cal"
     if snap is None or st == "na":
         return msg
     vals: list[int | None] = []
@@ -316,17 +319,18 @@ def build_mouse(reading, now: datetime) -> dict:
 
 
 def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
-          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10) -> dict:
+          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10, calendar: bool = False) -> dict:
     if kind == "mouse":
         return build_mouse(reading, now)
     if kind == "heat":
-        return build_heat(snap, now, heat_rows, heat_weeks)
+        return build_heat(snap, now, heat_rows, heat_weeks, calendar)
     if kind == "quota":
         return build_quota(snap, now)
     return (build_dash if kind == "dash" else build_models)(snap, now, primary)
 
 
 def build_all(snap: TmSnapshot | None, reading, now: datetime,
-              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10) -> dict[str, dict]:
+              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10,
+              calendar: bool = False) -> dict[str, dict]:
     """五条消息，顺序 dash / mouse / quota / models / heat。"""
-    return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks) for kind in KINDS}
+    return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks, calendar) for kind in KINDS}

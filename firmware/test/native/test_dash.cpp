@@ -407,6 +407,14 @@ static void test_v2() {
     }
     CHECK(unique);
   }
+  // view: "cal" = calendar style, anything else or missing = heat grid; kept on st:"na".
+  CHECK(!v.d.heat.calendar);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"view\":\"cal\",\"d\":\"" + rep('3', 35) + "\"}");
+  CHECK(r.ok && v.d.heat.calendar);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"st\":\"na\",\"view\":\"cal\"}");
+  CHECK(r.ok && v.d.heat.calendar);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"view\":\"grid\",\"d\":\"" + rep('3', 35) + "\"}");
+  CHECK(r.ok && !v.d.heat.calendar);
   // Old name active30 is still understood.
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 35) + "\",\"active30\":7}");
   CHECK(r.ok && v.d.heat.active == 7);
@@ -606,6 +614,11 @@ static void test_signature() {
            "\",\"tok\":\"" + mtok + "\",\"cost\":\"" + cost + "\"},\"alt\":{\"l\":\"TOTAL\",\"tok\":\"" + altTok + "\"}}";
   };
   CHECK(!changed(dashWith("10-28 20:20", "ok", "1,430,736,150", "$363.69", "7.43B")));  // same content
+  {  // switching to the calendar style is a visible change too
+    std::string cal = heat;
+    cal.insert(cal.find("\"type\":\"heat\",") + 14, "\"view\":\"cal\",");
+    CHECK(changed(cal));
+  }
   CHECK(changed(dashWith("10-28 20:21", "ok", "1,430,736,150", "$363.69", "7.43B")));
   CHECK(changed(dashWith("10-28 20:20", "stale", "1,430,736,150", "$363.69", "7.43B")));
   CHECK(changed(dashWith("10-28 20:20", "ok", "1,430,736,151", "$363.69", "7.43B")));

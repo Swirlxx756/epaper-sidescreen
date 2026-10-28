@@ -282,6 +282,12 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(dash["main"]["l"], "TOTAL")
         heat = next(m for m in sent if m.get("type") == "heat")
         self.assertEqual(heat["start"], dv.heat_window(NOW.date(), 8)[0].isoformat())
+        self.assertNotIn("view", heat)
+        n = len(ser.writes)
+        self.w.request_options(calendar=True)
+        self.assertTrue(wait_for(lambda: "heat" in self.kinds_sent(ser, n)))
+        heat = next(m for m in ser.writes[n:] if m.get("type") == "heat")
+        self.assertEqual(heat["view"], "cal")
 
     def test_mouse_disabled_never_touches_mouse_source(self):
         ser = V2Serial(ready=READY_V2)

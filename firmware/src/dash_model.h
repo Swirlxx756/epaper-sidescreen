@@ -253,6 +253,7 @@ struct Heat {
   Ymd start;              // date of day 0
   char peak[12] = "";
   int16_t active = -1;
+  bool calendar = false;  // `view`:"cal": the ACTIVITY block is drawn as this month's calendar
   uint8_t days[HEAT_MAX];   // 0..HEAT_LEVELS or UNKNOWN
   uint8_t trend[HEAT_MAX];  // 0..63 or UNKNOWN
   Heat() {
@@ -400,7 +401,7 @@ inline uint64_t Dash::signature() const {
   f.blk(heat.got, heat.st);
   f.byte(heat.hasDays); f.byte(heat.hasTrend); f.byte(heat.n);
   f.num(heat.start.y); f.byte(heat.start.m); f.byte(heat.start.d);
-  f.str(heat.peak); f.num(heat.active);
+  f.str(heat.peak); f.num(heat.active); f.byte(heat.calendar);
   f.bytes(heat.days, HEAT_MAX);
   f.bytes(heat.trend, HEAT_MAX);
 

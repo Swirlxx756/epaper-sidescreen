@@ -343,7 +343,7 @@ void splitTime(const char* s, char* date, char* time, size_t cap) {
 
 // ACTIVITY / CALENDAR, today's date right after it, STALE, mouse, connection.
 void drawActivityRow(Painter& p, const Heat& h, const Top& t, const Mouse& m, bool online) {
-  const char* label = p.style.calendar ? "CALENDAR" : "ACTIVITY";
+  const char* label = h.calendar ? "CALENDAR" : "ACTIVITY";
   p.text(F_B8, COL_R0, ACT_ROW, label);
   int x = COL_R0 + p.width(F_B8, label) + 6;
   char date[12], time[12];
@@ -404,7 +404,7 @@ void drawHeat(Painter& p, const Heat& h) {
     p.placeholder(COL_R0, HEAT_Y, COL_W, HEAT_H - 4, h.got && h.st == ST_NA ? "--" : "NO DATA", true);
     return;
   }
-  if (p.style.calendar) drawCalendar(p, h);
+  if (h.calendar) drawCalendar(p, h);
   else drawHeatGrid(p, h);
 }
 

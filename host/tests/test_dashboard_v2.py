@@ -527,12 +527,17 @@ class PusherTests(unittest.TestCase):
         self.assertEqual(dict(self.p.due(6, NOW))["heat"]["rows"], 5)
         self.p.set_options(heat_weeks=4)
         self.assertEqual(len(dict(self.p.due(7, NOW))["heat"]["d"]), 25)
+        self.p.set_options(calendar=True)
+        self.assertEqual(dict(self.p.due(8, NOW))["heat"]["view"], "cal")    # 日历：heat 立刻重发
+        self.p.set_options(calendar=False)
+        self.assertNotIn("view", dict(self.p.due(9, NOW))["heat"])
 
     def test_set_options_ignores_invalid_values(self):
         self.p.set_options(primary="weekly", heat_rows=6, heat_weeks=3)
         self.p.set_options(primary=None, heat_rows=True, heat_weeks=27)
-        self.p.set_options(heat_weeks=False)
+        self.p.set_options(heat_weeks=False, calendar="yes")
         self.assertEqual((self.p.primary, self.p.heat_rows, self.p.heat_weeks), ("today", 7, 10))
+        self.assertFalse(self.p.calendar)
 
     def test_options_are_reloaded_every_ten_seconds_and_failures_keep_old_values(self):
         values = [("total", 5, 8)]
@@ -549,6 +554,9 @@ class PusherTests(unittest.TestCase):
         values[0] = (None, 7, 20)                        # None = 不改（--primary 锁定了）
         p.due(20, NOW)
         self.assertEqual((p.primary, p.heat_rows, p.heat_weeks), ("total", 7, 20))
+        values[0] = (None, 7, 20, True)                  # 第 4 项：日历
+        p.due(30, NOW)
+        self.assertTrue(p.calendar)
 
     def test_quota_models_heat_are_not_even_built_between_evaluations(self):
         self.kinds(0)
@@ -748,7 +756,7 @@ class MainV2Tests(unittest.TestCase):
     def test_v2_config_merges_over_defaults(self):
         self.assertEqual(host.v2_options({"v2": {"mouse": False}}),
                          {"enabled": True, "tm_file": None, "mouse": False, "primary": "today",
-                          "heat_rows": 7, "heat_weeks": 10})
+                          "heat_rows": 7, "heat_weeks": 10, "calendar": False})
         self.assertEqual(host.v2_options({}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": None}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": {"primary": "TOTAL", "heat_rows": 7}})["primary"], "total")
@@ -757,6 +765,8 @@ class MainV2Tests(unittest.TestCase):
         for weeks in (4, 26):
             self.assertEqual(host.v2_options({"v2": {"heat_weeks": weeks}})["heat_weeks"], weeks)
         self.assertEqual(host.v2_options({"v2": {"heat_weeks": 27}})["heat_weeks"], 10)
+        self.assertTrue(host.v2_options({"v2": {"calendar": True}})["calendar"])
+        self.assertFalse(host.v2_options({"v2": {"calendar": "true"}})["calendar"])   # 只认 JSON true
 
     def test_primary_and_heat_rows_from_config_and_cli(self):
         for args, cfg_v2, main_l, scope, rows in (

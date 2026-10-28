@@ -206,6 +206,9 @@ static bool parseHeat(JsonObjectConst o, Heat& h, HandleResult& r) {
   h = Heat();
   h.got = true;
   if (!parseSt(o, h.st, r)) return false;
+  // `view`: "cal" = calendar, anything else / missing = heat grid; also kept on st:"na" (title follows it).
+  JsonVariantConst vw = o["view"];
+  h.calendar = vw.is<const char*>() && strcmp(vw.as<const char*>(), "cal") == 0;
   if (h.st == ST_NA) return true;
 
   JsonVariantConst dv = o["d"], tv = o["t"];

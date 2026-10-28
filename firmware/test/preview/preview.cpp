@@ -45,6 +45,9 @@ static std::string heatFullMsg(int days = 35, const char* start = "2026-09-28") 
          "\",\"peak\":\"1.30B\",\"active\":" + std::to_string(days) + "}";
 }
 
+// The same heat message with `view`:"cal" (calendar style).
+static std::string calView(std::string m) { return m.insert(m.find("\"type\":\"heat\",") + 14, "\"view\":\"cal\","); }
+
 static std::string dashMsg(const char* st = "ok", const char* tok = "1,430,736,150") {
   return std::string("{\"v\":2,\"type\":\"dash\",\"st\":\"") + st + "\",\"time\":\"10-28 20:20\",\"main\":{\"l\":\"TODAY\",\"tok\":\"" +
          tok + "\",\"cost\":\"$363.69\"},\"alt\":{\"l\":\"TOTAL\",\"tok\":\"7.43B\"}}";
@@ -76,7 +79,6 @@ struct Scenario {
   std::vector<std::string> lines;
   bool online;
   bool tri;  // false: B/W panel (accent = black)
-  bool calendar = false;
 };
 
 static void feed(ViewState& v, const std::string& line) {
@@ -87,9 +89,9 @@ static void feed(ViewState& v, const std::string& line) {
   }
 }
 
-static bool render(const ViewState& v, bool tri, const std::string& path, int scale, bool calendar = false) {
+static bool render(const ViewState& v, bool tri, const std::string& path, int scale) {
   PlaneCanvas canvas;
-  drawView(canvas, v, tri, calendar);
+  drawView(canvas, v, tri);
   FILE* f = fopen(path.c_str(), "wb");
   bool ok = f && writePpm(canvas, f, scale);
   if (f) ok = fclose(f) == 0 && ok;
@@ -177,12 +179,14 @@ int main(int argc, char** argv) {
   {
     std::vector<std::string> l = {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(67, "2026-08-23"), mouseMsg(okMouse)};
     sc.push_back({"heat67", l, true, true});
-    sc.push_back({"calendar", l, true, true, true});
-    sc.push_back({"calendar_bw", l, true, false, true});
+    std::vector<std::string> cal = l;
+    cal[3] = calView(cal[3]);
+    sc.push_back({"calendar", cal, true, true});
+    sc.push_back({"calendar_bw", cal, true, false});
     // August 2026 starts on a Saturday: 6 rows.
-    std::vector<std::string> aug = {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(69, "2026-06-21"), mouseMsg(okMouse)};
+    std::vector<std::string> aug = {dashMsg(), quotaMsg(), modelsMsg(), calView(heatFullMsg(69, "2026-06-21")), mouseMsg(okMouse)};
     aug[0].replace(aug[0].find("10-28"), 5, "08-28");
-    sc.push_back({"calendar_6rows", aug, true, true, true});
+    sc.push_back({"calendar_6rows", aug, true, true});
   }
   sc.push_back({"full_5w", {dashMsg(), quotaMsg(), modelsMsg("ok", "TOTAL"), heatFullMsg(35), mouseMsg(okMouse)}, true, true});
   sc.push_back({"short_window", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(12), mouseMsg(okMouse)}, true, true});
@@ -260,7 +264,7 @@ int main(int argc, char** argv) {
     ViewState v;
     for (const std::string& l : s.lines) feed(v, l);
     v.online = s.online;
-    if (!render(v, s.tri, outDir + "/" + s.name + ".ppm", scale, s.calendar)) fail++;
+    if (!render(v, s.tri, outDir + "/" + s.name + ".ppm", scale)) fail++;
   }
 
   // Everything missing: v2 screen with no block received at all.

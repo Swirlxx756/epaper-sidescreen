@@ -18,7 +18,6 @@ constexpr int HEIGHT = 300;
 struct Style {
   uint16_t accent;  // colour for alerts (GxEPD_RED / GxEPD_YELLOW; black on B/W panels)
   bool tri;         // true: accent is a real third colour
-  bool calendar;    // ACTIVITY block as a month calendar (CALENDAR), else the heat grid; left out of {..}: false
 };
 
 // The caller has cleared the screen to white and called u8g2.begin(g),
