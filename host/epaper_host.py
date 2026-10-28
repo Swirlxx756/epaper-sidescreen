@@ -67,6 +67,8 @@ DEFAULT_V2 = {
     "enabled": True,           # false = never probe/use v2, always v1 stats
     "tm_file": None,           # null = %APPDATA%\Token Monitor\hub-devices.json
     "mouse": True,             # read the mouse battery via mouse_rapoo.py
+    "primary": "today",        # "today" | "total": which period the TOKENS block / models expand (live)
+    "heat_rows": 5,            # heat map cells per column: 5 or 7 (live)
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -422,7 +424,19 @@ V2_ACK_WAIT = 2.0     # after each line, wait this long for OK/ERR before the ne
 
 def v2_options(cfg: dict) -> dict:
     given = cfg.get("v2") or {}
-    return {**DEFAULT_V2, **{k: v for k, v in given.items() if not k.startswith("_")}}
+    opts = {**DEFAULT_V2, **{k: v for k, v in given.items() if not k.startswith("_")}}
+    opts["primary"] = _valid_primary(opts["primary"]) or DEFAULT_V2["primary"]
+    opts["heat_rows"] = _valid_rows(opts["heat_rows"]) or DEFAULT_V2["heat_rows"]
+    return opts
+
+
+def _valid_primary(x) -> str | None:
+    x = str(x).strip().lower()
+    return x if x in dashboard_v2.PRIMARIES else None
+
+
+def _valid_rows(x) -> int | None:
+    return x if isinstance(x, int) and not isinstance(x, bool) and x in dashboard_v2.HEAT_ROWS else None
 
 
 def load_mouse_source():
@@ -445,8 +459,14 @@ class V2Pusher:
     """Decides which v2 messages are due. Cadence: dash+mouse every tick, quota/models/heat
     every 60 s; a message identical to the last one sent is skipped (keepalive ping instead)."""
 
-    def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None):
+    def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None,
+                 primary="today", heat_rows=5, options_loader=None, reload_every=10.0):
         self.tm = tm
+        self.primary = primary
+        self.heat_rows = heat_rows
+        self._loader = options_loader     # () -> (primary|None, heat_rows|None); raises on read failure
+        self._reload_every = reload_every
+        self._next_reload = float("-inf")
         self.mouse = mouse           # object with snapshot(), or None
         self._mouse_factory = mouse_factory  # called once, on first use (so v1 runs never touch HID)
         self.reset()
@@ -462,6 +482,28 @@ class V2Pusher:
         self._next_eval: dict[str, float] = {}
         self._last_send = float("-inf")
 
+    def set_options(self, primary=None, heat_rows=None) -> None:
+        """Change primary / heat_rows live; invalid values are ignored. Affected blocks are re-sent."""
+        primary, heat_rows = _valid_primary(primary) if primary is not None else None, _valid_rows(heat_rows)
+        if primary and primary != self.primary:
+            self.primary = primary
+            for kind in ("dash", "models"):
+                self._next_eval.pop(kind, None)
+        if heat_rows and heat_rows != self.heat_rows:
+            self.heat_rows = heat_rows
+            self._next_eval.pop("heat", None)
+
+    def _reload_options(self, mono: float) -> None:
+        if self._loader is None or mono < self._next_reload:
+            return
+        self._next_reload = mono + self._reload_every
+        try:
+            primary, rows = self._loader()
+        except Exception as e:  # noqa: BLE001 - config being edited / unreadable: keep the old values
+            log.warning("config reload failed, keeping primary=%s heat_rows=%s: %s", self.primary, self.heat_rows, e)
+            return
+        self.set_options(primary, rows)
+
     def mouse_reading(self):
         if self.mouse is None and self._mouse_factory is not None:
             factory, self._mouse_factory = self._mouse_factory, None
@@ -475,6 +517,7 @@ class V2Pusher:
             return None
 
     def due(self, mono: float, now: datetime) -> list[tuple[str, dict]]:
+        self._reload_options(mono)
         snap = self.tm.snapshot(now)
         reading = None
         out = []
@@ -484,7 +527,7 @@ class V2Pusher:
             if kind == "mouse":
                 reading = self.mouse_reading()
             try:
-                msg = dashboard_v2.build(kind, snap, reading, now)
+                msg = dashboard_v2.build(kind, snap, reading, now, self.primary, self.heat_rows)
             except ValueError as e:
                 log.error("v2 %s message skipped: %s", kind, e)
                 self._next_eval[kind] = mono + max(V2_EVAL_INTERVAL[kind], 10.0)
@@ -521,7 +564,7 @@ def push_v2(link: "Link", pusher: V2Pusher, mono: float, now: datetime) -> int:
     return sent
 
 
-def cmd_dry_run_v2(cfg: dict) -> int:
+def cmd_dry_run_v2(cfg: dict, primary: str | None = None) -> int:
     """Print the five v2 messages built from the real Token Monitor file (no serial, and the
     mouse receiver is not opened: the mouse message is built from "no reading", st:"na")."""
     v2 = v2_options(cfg)
@@ -530,7 +573,8 @@ def cmd_dry_run_v2(cfg: dict) -> int:
     snap = source.snapshot(now)
     if snap is None:
         log.error("cannot read Token Monitor file %s: %s", source.path, source.last_error)
-    for kind, msg in dashboard_v2.build_all(snap, None, now).items():
+    primary = _valid_primary(primary) if primary else v2["primary"]
+    for kind, msg in dashboard_v2.build_all(snap, None, now, primary, v2["heat_rows"]).items():
         data = encode(msg)
         out = getattr(sys.stdout, "buffer", None)  # raw UTF-8 regardless of the console code page
         if out is not None:
@@ -841,6 +885,8 @@ def main(argv=None) -> int:
     ap.add_argument("--config", type=Path, help="config JSON (default: config.json next to this script)")
     ap.add_argument("--dry-run", action="store_true", help="don't open serial, print JSON to stdout")
     ap.add_argument("--once", action="store_true", help="send a single update and exit")
+    ap.add_argument("--primary", choices=dashboard_v2.PRIMARIES,
+                    help="v2: which period the TOKENS block and models expand (overrides config v2.primary)")
     ap.add_argument("--dry-run-v2", action="store_true",
                     help="don't open serial; print the five dashboard-v2 messages built from the Token Monitor file")
     ap.add_argument("--v2", action="store_true",
@@ -879,7 +925,7 @@ def main(argv=None) -> int:
     interval = max(1.0, float(args.interval or cfg["interval"]))
 
     if args.dry_run_v2:
-        return cmd_dry_run_v2(cfg)
+        return cmd_dry_run_v2(cfg, args.primary)
     if not args.dry_run and serial is None:
         log.error("pyserial is not installed: pip install -r requirements.txt")
         return 1
@@ -912,8 +958,15 @@ def main(argv=None) -> int:
     # --once and the dry runs keep the original eager behaviour.
     lazy_v1 = use_v2 and not args.once and not args.v2
     v1: V1Stack | None = None
+    def reload_v2_options():
+        """Re-read the config file; only primary / heat_rows follow it live (--primary wins)."""
+        fresh = v2_options(load_config(args.config))
+        return (None if args.primary else fresh["primary"]), fresh["heat_rows"]
+
     pusher = V2Pusher(tm_source.TmSource(v2["tm_file"]),
-                      mouse_factory=load_mouse_source if v2["mouse"] else None) if use_v2 else None
+                      mouse_factory=load_mouse_source if v2["mouse"] else None,
+                      primary=args.primary or v2["primary"], heat_rows=v2["heat_rows"],
+                      options_loader=reload_v2_options) if use_v2 else None
     link = None
     next_retry = 0.0
     session = None  # link.opened_at of the connection the pusher state belongs to

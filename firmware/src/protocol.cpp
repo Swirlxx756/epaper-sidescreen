@@ -129,11 +129,12 @@ static bool parseDash(JsonObjectConst o, Top& t, HandleResult& r) {
   if (!parseSt(o, t.st, r)) return false;
   if (t.st == ST_NA) return true;  // stored empty: nothing stale is shown
   getStr(o["time"], t.time, sizeof(t.time));
-  getStr(o["total"]["tok"], t.totalTok, sizeof(t.totalTok));
-  getStr(o["total"]["cost"], t.totalCost, sizeof(t.totalCost));
-  getStr(o["today"]["tok"], t.todayTok, sizeof(t.todayTok));
-  getStr(o["today"]["cost"], t.todayCost, sizeof(t.todayCost));
-  getStr(o["tm"], t.tm, sizeof(t.tm));
+  // Messages without main / alt (older hosts) leave these empty -> shown as "--".
+  getStr(o["main"]["l"], t.main.label, sizeof(t.main.label));
+  getStr(o["main"]["tok"], t.main.tok, sizeof(t.main.tok));
+  getStr(o["main"]["cost"], t.main.cost, sizeof(t.main.cost));
+  getStr(o["alt"]["l"], t.alt.label, sizeof(t.alt.label));
+  getStr(o["alt"]["tok"], t.alt.tok, sizeof(t.alt.tok));
   return true;
 }
 
@@ -155,6 +156,15 @@ static bool parseQuota(JsonObjectConst o, Quota& q, HandleResult& r) {
     getStr(po["plan"], p.plan, sizeof(p.plan));
     if (p.st == ST_NA) continue;
     getStr(po["bal"], p.bal, sizeof(p.bal));
+    JsonVariantConst tv = po["txt"];
+    if (!tv.isNull() && !tv.is<JsonArrayConst>()) return fail(r, "bad_field", "txt");
+    for (JsonVariantConst se : tv.as<JsonArrayConst>()) {
+      if (p.nSegs >= MAX_SEGS) break;
+      if (!se.is<JsonObjectConst>()) return fail(r, "bad_field", "txt");
+      QSeg& sg = p.segs[p.nSegs++];
+      getStr(se["s"], sg.s, sizeof(sg.s));
+      sg.warn = se["w"].is<double>() ? se["w"].as<double>() != 0 : (se["w"].is<bool>() && se["w"].as<bool>());
+    }
     JsonVariantConst iv = po["i"];
     if (!iv.isNull() && !iv.is<JsonArrayConst>()) return fail(r, "bad_field", "i");
     for (JsonVariantConst ie : iv.as<JsonArrayConst>()) {
@@ -175,6 +185,7 @@ static bool parseModels(JsonObjectConst o, Models& m, HandleResult& r) {
   m.got = true;
   if (!parseSt(o, m.st, r)) return false;
   if (m.st == ST_NA) return true;
+  getStr(o["scope"], m.scope, sizeof(m.scope));
   JsonVariantConst mv = o["m"];
   if (mv.isNull()) return fail(r, "missing_field", "m");
   if (!mv.is<JsonArrayConst>()) return fail(r, "bad_field", "m");
@@ -233,9 +244,18 @@ static bool parseHeat(JsonObjectConst o, Heat& h, HandleResult& r) {
     h.hasTrend = true;
   }
   h.start = addDays(parseYmd(o["start"].is<const char*>() ? o["start"].as<const char*>() : ""), (int)skip);
+  // rows: cells per column, 1..7 (missing = 5). 7 = weekday aligned.
+  JsonVariantConst rv = o["rows"];
+  if (!rv.isNull()) {
+    if (!rv.is<double>()) return fail(r, "bad_field", "rows");
+    int rows = (int)lround(rv.as<double>());
+    if (rows < 1 || rows > 7) return fail(r, "bad_field", "rows");
+    h.rows = (uint8_t)rows;
+  }
   getStr(o["peak"], h.peak, sizeof(h.peak));
-  JsonVariantConst av = o["active30"];
-  h.active30 = av.is<double>() ? (int16_t)constrain((int)lround(av.as<double>()), 0, 999) : -1;
+  JsonVariantConst av = o["active"];
+  if (av.isNull()) av = o["active30"];  // old name
+  h.active = av.is<double>() ? (int16_t)constrain((int)lround(av.as<double>()), 0, 999) : -1;
   return true;
 }
 

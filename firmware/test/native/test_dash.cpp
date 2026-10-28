@@ -41,35 +41,37 @@ static HandleResult feed(ViewState& v, const std::string& line) { return handleL
 
 static std::string rep(char c, int n) { return std::string(n, c); }
 
-// 30 days: first 8 unknown, last 22 known (0..5 cycling).
+// 60 days: first 38 unknown, last 22 known (0..5 cycling).
 static std::string sampleHeatD() {
-  std::string s = rep('-', 8);
+  std::string s = rep('-', 38);
   for (int i = 0; i < 22; i++) s += (char)('0' + i % 6);
   return s;
 }
 static std::string sampleHeatT() {
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string s = rep('-', 8);
+  std::string s = rep('-', 38);
   for (int i = 0; i < 22; i++) s += alpha[(i * 3) % 64];
   return s;
 }
-static std::string heatMsg(const std::string& d, const std::string& t, const char* extra = "") {
-  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-09-29\",\"end\":\"2026-10-28\",\"d\":\"" + d +
-         "\",\"t\":\"" + t + "\",\"peak\":\"1.19B\",\"active30\":21" + extra + "}";
+// start 2026-08-30 + 59 days = 2026-10-28
+static std::string heatMsg(const std::string& d, const std::string& t, const char* extra = ",\"rows\":5") {
+  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-08-30\",\"end\":\"2026-10-28\",\"d\":\"" + d +
+         "\",\"t\":\"" + t + "\",\"peak\":\"1.19B\",\"active\":22" + extra + "}";
 }
 
 static const char* DASH =
-    "{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"ok\","
-    "\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
-    "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}";
+    "{\"v\":2,\"type\":\"dash\",\"st\":\"ok\",\"time\":\"10-28 20:20\","
+    "\"main\":{\"l\":\"TODAY\",\"tok\":\"1,430,736,150\",\"cost\":\"$363.69\"},"
+    "\"alt\":{\"l\":\"TOTAL\",\"tok\":\"7.43B\"}}";
 static const char* QUOTA =
     "{\"v\":2,\"type\":\"quota\",\"st\":\"ok\",\"p\":["
     "{\"n\":\"Claude\",\"plan\":\"Max 5x\",\"st\":\"ok\",\"i\":[{\"l\":\"5h\",\"left\":63,\"rst\":\"1h57m\"},{\"l\":\"Wk\",\"left\":64,\"rst\":\"5d8h\"}]},"
     "{\"n\":\"Codex\",\"plan\":\"Plus\",\"i\":[{\"l\":\"5h\",\"left\":53,\"rst\":\"2h46m\"},{\"l\":\"Wk\",\"left\":93,\"rst\":\"6d21h\"}]},"
-    "{\"n\":\"Antigrav\",\"plan\":\"Pro\",\"i\":[{\"l\":\"Gem\",\"left\":100,\"rst\":\"4h59m\"},{\"l\":\"G/C\",\"left\":72,\"rst\":\"4h44m\"}]},"
+    "{\"n\":\"Antigrav\",\"plan\":\"Pro\",\"i\":[{\"l\":\"5h\",\"left\":100,\"rst\":\"4h59m\"},{\"l\":\"Wk\",\"left\":97,\"rst\":\"1d20h\"}],"
+    "\"txt\":[{\"s\":\"C/G 72%/64%\"},{\"s\":\"4 Argon 0%\",\"w\":1}]},"
     "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5" "38.66\"}]}";
 static const char* MODELS =
-    "{\"v\":2,\"type\":\"models\",\"st\":\"ok\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",60],[\"gpt-6.1-sol\",\"753M\",11]]}";
+    "{\"v\":2,\"type\":\"models\",\"st\":\"ok\",\"scope\":\"TODAY\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",60],[\"gpt-6.1-sol\",\"753M\",11]]}";
 static const char* MOUSE = "{\"v\":2,\"type\":\"mouse\",\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"}";
 
 struct Gfx {  // counts / records ink pixels
@@ -305,12 +307,13 @@ static void test_v2() {
   HandleResult r = feed(v, DASH);
   CHECK(r.ok && v.hasData && v.v2);
   CHECK(v.d.top.got && v.d.top.st == ST_OK);
-  CHECK_STR(v.d.top.time, "10-28 19:40");
-  CHECK_STR(v.d.top.totalTok, "7.13B");
-  CHECK_STR(v.d.top.totalCost, "$2,292.70");
-  CHECK_STR(v.d.top.todayTok, "1.19B");
-  CHECK_STR(v.d.top.todayCost, "$311.23");
-  CHECK_STR(v.d.top.tm, "TM 19:39");
+  CHECK_STR(v.d.top.time, "10-28 20:20");
+  CHECK_STR(v.d.top.main.label, "TODAY");
+  CHECK_STR(v.d.top.main.tok, "1,430,736,150");
+  CHECK_STR(v.d.top.main.cost, "$363.69");
+  CHECK_STR(v.d.top.alt.label, "TOTAL");
+  CHECK_STR(v.d.top.alt.tok, "7.43B");
+  CHECK(v.d.top.alt.cost[0] == 0);
   CHECK(!v.d.quota.got && !v.d.models.got && !v.d.heat.got && !v.d.mouse.got);  // never received
 
   // quota
@@ -320,8 +323,14 @@ static void test_v2() {
   CHECK_STR(v.d.quota.p[0].plan, "Max 5x");
   CHECK(v.d.quota.p[0].nItems == 2 && v.d.quota.p[0].items[1].left == 64);
   CHECK_STR(v.d.quota.p[0].items[0].reset, "1h57m");
-  CHECK_STR(v.d.quota.p[2].items[0].label, "Gem");
-  CHECK(v.d.quota.p[2].items[0].left == 100);
+  CHECK_STR(v.d.quota.p[2].items[0].label, "5h");
+  CHECK(v.d.quota.p[2].items[0].left == 100 && v.d.quota.p[2].items[1].left == 97);
+  CHECK(v.d.quota.p[2].nSegs == 2);
+  CHECK_STR(v.d.quota.p[2].segs[0].s, "C/G 72%/64%");
+  CHECK(!v.d.quota.p[2].segs[0].warn);
+  CHECK_STR(v.d.quota.p[2].segs[1].s, "4 Argon 0%");
+  CHECK(v.d.quota.p[2].segs[1].warn);
+  CHECK(v.d.quota.p[0].nSegs == 0);
   CHECK(v.d.quota.p[3].nItems == 0);
   CHECK_STR(v.d.quota.p[3].bal, "\xC2\xA5" "38.66");
   CHECK(v.d.quota.p[1].st == ST_OK);  // st omitted = ok
@@ -343,6 +352,7 @@ static void test_v2() {
   CHECK_STR(v.d.models.m[0].name, "claude-opus-5-5");
   CHECK_STR(v.d.models.m[0].tok, "4.30B");
   CHECK(v.d.models.m[0].pct == 60);
+  CHECK_STR(v.d.models.scope, "TODAY");
   CHECK_STR(v.d.models.m[1].name, "gpt-6.1-sol");
   r = feed(v, "{\"v\":2,\"type\":\"models\",\"m\":[[\"a-very-long-model-name-indeed\",\"1M\",1],[\"b\",\"1M\",null],[\"c\",\"1\",1],[\"d\",\"1\",1],[\"e\",\"1\",1],[\"f\",\"1\",1]]}");
   CHECK(r.ok && v.d.models.n == 5);  // 6th dropped
@@ -353,46 +363,85 @@ static void test_v2() {
   // heat
   r = feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
   CHECK(r.ok && v.d.heat.got && v.d.heat.hasDays && v.d.heat.hasTrend);
-  CHECK(v.d.heat.n == 30);
-  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[7] == UNKNOWN);
-  CHECK(v.d.heat.days[8] == 0 && v.d.heat.days[9] == 1 && v.d.heat.days[13] == 5 && v.d.heat.days[14] == 0);
-  CHECK(v.d.heat.trend[7] == UNKNOWN && v.d.heat.trend[8] == 0 && v.d.heat.trend[9] == 3);
-  CHECK(v.d.heat.trend[29] == (21 * 3) % 64);
-  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 9 && v.d.heat.start.d == 29);
-  // Weekday alignment: 2026-09-29 is a Tuesday, the last day (10-28) a Wednesday.
-  CHECK(weekdayMon0(v.d.heat.start) == 1);
-  CHECK(v.d.heat.slot(0) % 7 == 1 && v.d.heat.slot(29) % 7 == 2);
-  CHECK(v.d.heat.slot(29) / 7 == 4 && v.d.heat.rows() == 5);
+  CHECK(v.d.heat.n == 60 && v.d.heat.rows == 5);
+  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[37] == UNKNOWN);
+  CHECK(v.d.heat.days[38] == 0 && v.d.heat.days[39] == 1 && v.d.heat.days[43] == 5 && v.d.heat.days[44] == 0);
+  CHECK(v.d.heat.trend[37] == UNKNOWN && v.d.heat.trend[38] == 0 && v.d.heat.trend[39] == 3);
+  CHECK(v.d.heat.trend[59] == (21 * 3) % 64);
+  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 8 && v.d.heat.start.d == 30);
   CHECK_STR(v.d.heat.peak, "1.19B");
-  CHECK(v.d.heat.active30 == 21);
+  CHECK(v.d.heat.active == 22);
+  // GitHub-style fill with 5 rows: a column is filled top to bottom, then the next column.
+  CHECK(v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
+  CHECK(v.d.heat.col(4) == 0 && v.d.heat.row(4) == 4);
+  CHECK(v.d.heat.col(5) == 1 && v.d.heat.row(5) == 0);
+  CHECK(v.d.heat.col(59) == 11 && v.d.heat.row(59) == 4);  // today: bottom of the last column
+  CHECK(v.d.heat.cols() == 12);                            // 60 days / 5 rows = 12 columns
+  // Every day has its own cell.
+  {
+    bool used[12][7] = {};
+    bool unique = true;
+    for (int i = 0; i < 60; i++) {
+      int c = v.d.heat.col(i), rr = v.d.heat.row(i);
+      if (c >= 12 || rr >= 5 || used[c][rr]) unique = false;
+      else used[c][rr] = true;
+    }
+    CHECK(unique);
+  }
+  // Old name active30 is still understood.
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 60) + "\",\"active30\":7}");
+  CHECK(r.ok && v.d.heat.active == 7);
   // Contract example line stays under the 1024 byte limit.
   CHECK(heatMsg(sampleHeatD(), sampleHeatT()).size() < 1024);
-  // only d, only t
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 30) + "\"}");
-  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.n == 30 && v.d.heat.days[20] == 3);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 30) + "\"}");
+  // only d, only t; rows missing = 5, start missing = no weekday alignment
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 60) + "\"}");
+  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.n == 60 && v.d.heat.days[20] == 3);
+  CHECK(v.d.heat.rows == 5 && v.d.heat.active == -1);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 60) + "\"}");
   CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[20] == 1);
-  CHECK(!v.d.heat.start.valid());  // no start -> no weekday header, no error
+  CHECK(!v.d.heat.start.valid());
 
-  // The layout follows the string length, not a fixed 30.
+  // rows = 7: weekday aligned (Monday = row 0). 2026-08-30 is a Sunday -> first column holds
+  // only day 0 at row 6; day 1 (a Monday) starts column 1; 60 days -> 10 columns.
+  r = feed(v, heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":7"));
+  CHECK(r.ok && v.d.heat.rows == 7);
+  CHECK(weekdayMon0(v.d.heat.start) == 6);
+  CHECK(v.d.heat.col(0) == 0 && v.d.heat.row(0) == 6);
+  CHECK(v.d.heat.col(1) == 1 && v.d.heat.row(1) == 0);
+  CHECK(v.d.heat.col(7) == 1 && v.d.heat.row(7) == 6);
+  CHECK(v.d.heat.col(8) == 2 && v.d.heat.row(8) == 0);
+  CHECK(v.d.heat.cols() == 10);
+  // Today is 2026-10-28, a Wednesday -> row 2 of the last column.
+  CHECK(v.d.heat.col(59) == 9 && v.d.heat.row(59) == 2);
+  // A range that starts on a Monday fills from row 0 of column 0.
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234567\"}");
+  CHECK(r.ok == false);  // '6' and '7' are not density levels
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234512\"}");
+  CHECK(r.ok && v.d.heat.n == 8 && v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
+  CHECK(v.d.heat.col(6) == 0 && v.d.heat.row(6) == 6 && v.d.heat.col(7) == 1 && v.d.heat.row(7) == 0);
+  CHECK(v.d.heat.cols() == 2);
+  // rows other than 7 do not use the weekday
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"rows\":3,\"d\":\"0123450\"}");
+  CHECK(r.ok && v.d.heat.row(0) == 0 && v.d.heat.col(3) == 1 && v.d.heat.cols() == 3);
+
+  // The layout follows the string length, not a fixed 60.
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"0123\",\"t\":\"A-BC\"}");
   CHECK(r.ok && v.d.heat.n == 4 && v.d.heat.days[3] == 3 && v.d.heat.trend[1] == UNKNOWN && v.d.heat.trend[3] == 2);
   CHECK(v.d.heat.days[4] == UNKNOWN);  // beyond n: unknown
-  CHECK(weekdayMon0(v.d.heat.start) == 0 && v.d.heat.rows() == 1);  // 2026-10-26 is a Monday
+  CHECK(v.d.heat.cols() == 1);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-28\",\"d\":\"5\"}");
-  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5);
-  // Worst case for rows: starts on a Sunday, 35 days -> exactly 6 rows (the screen has 6).
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"d\":\"" + rep('2', 35) + "\"}");
-  CHECK(r.ok && v.d.heat.n == 35 && weekdayMon0(v.d.heat.start) == 6 && v.d.heat.rows() == 6);
-  // An old host sending 182 days: only the last 35 are kept and start moves forward by 147 days.
-  std::string d182 = rep('-', 147) + "01234501234501234501234501234501234";  // 147 + 35 = 182
+  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.cols() == 1);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-01\",\"d\":\"" + rep('2', 30) + "\"}");
+  CHECK(r.ok && v.d.heat.n == 30 && v.d.heat.cols() == 6);  // the old 30-day format still draws
+  // An old host sending 182 days: only the last 60 are kept and start moves forward by 122 days.
+  std::string d182 = rep('-', 122) + rep('1', 30) + "012345012345012345012345012345";  // 122 + 60 = 182
   CHECK(d182.size() == 182);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\",\"d\":\"" + d182 + "\",\"t\":\"" + d182 + "\"}");
-  CHECK(r.ok && v.d.heat.n == 35);
-  CHECK(v.d.heat.days[0] == 0 && v.d.heat.days[5] == 5 && v.d.heat.days[34] == 4);
-  Ymd moved = addDays(parseYmd("2026-04-30"), 147);
-  CHECK(v.d.heat.start.m == moved.m && v.d.heat.start.d == moved.d);  // 2026-09-24
-  CHECK(v.d.heat.trend[0] == decodeTrend('0'));
+  CHECK(r.ok && v.d.heat.n == 60);
+  CHECK(v.d.heat.days[0] == 1 && v.d.heat.days[29] == 1 && v.d.heat.days[30] == 0 && v.d.heat.days[59] == 5);
+  Ymd moved = addDays(parseYmd("2026-04-30"), 122);
+  CHECK(v.d.heat.start.m == moved.m && v.d.heat.start.d == moved.d);
+  CHECK(v.d.heat.trend[30] == decodeTrend('0'));
 
   // mouse
   r = feed(v, MOUSE);
@@ -415,18 +464,22 @@ static void test_v2() {
   r = feed(v, "{\"v\":2,\"type\":\"dash\",\"st\":\"na\",\"time\":\"x\"}");
   CHECK(r.ok && v.d.top.st == ST_NA && v.d.top.time[0] == 0);
   feed(v, DASH);
-  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"st\":\"stale\",\"time\":\"10-28 19:50\",\"total\":{\"tok\":\"7.13B\"}}");
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"st\":\"stale\",\"time\":\"10-28 19:50\",\"main\":{\"l\":\"TODAY\",\"tok\":\"1,000\"}}");
   CHECK(r.ok && v.d.top.st == ST_STALE);
   CHECK_STR(v.d.top.time, "10-28 19:50");
-  CHECK(v.d.top.totalCost[0] == 0 && v.d.top.todayTok[0] == 0);  // omitted -> empty -> shown as "--"
+  CHECK_STR(v.d.top.main.tok, "1,000");
+  CHECK(v.d.top.main.cost[0] == 0 && v.d.top.alt.tok[0] == 0);  // omitted -> empty -> shown as "--"
   // null / missing values are stored empty
-  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"total\":{\"tok\":null,\"cost\":5}}");
-  CHECK(r.ok && v.d.top.totalTok[0] == 0 && v.d.top.totalCost[0] == 0);
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"main\":{\"tok\":null,\"cost\":5}}");
+  CHECK(r.ok && v.d.top.main.tok[0] == 0 && v.d.top.main.cost[0] == 0);
+  // An old-format dash (total / today / tm, no main / alt) is accepted and shows "--".
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$1\"},\"today\":{\"tok\":\"1\"},\"tm\":\"TM 19:39\"}");
+  CHECK(r.ok && v.d.top.got && v.d.top.main.tok[0] == 0 && v.d.top.alt.tok[0] == 0 && v.d.top.main.label[0] == 0);
 
   // Long strings are cut to the field size.
-  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"time\":\"" + rep('t', 200) + "\",\"tm\":\"" + rep('m', 200) + "\"}");
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"time\":\"" + rep('t', 200) + "\",\"main\":{\"tok\":\"" + rep('9', 200) + "\"}}");
   CHECK(r.ok && strlen(v.d.top.time) == sizeof(v.d.top.time) - 1);
-  CHECK(strlen(v.d.top.tm) == sizeof(v.d.top.tm) - 1);
+  CHECK(strlen(v.d.top.main.tok) == sizeof(v.d.top.main.tok) - 1);
   r = feed(v, "{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"" + rep('n', 80) + "\",\"plan\":\"" + rep('p', 80) + "\",\"bal\":\"" +
                   rep('9', 80) + "\"}]}");
   CHECK(r.ok && strlen(v.d.quota.p[0].name) == sizeof(v.d.quota.p[0].name) - 1);
@@ -476,6 +529,11 @@ static void test_v2_errors() {
   EXPECT_ERR("{\"v\":2,\"type\":\"models\"}", "missing_field m");
   EXPECT_ERR("{\"v\":2,\"type\":\"models\",\"m\":[\"x\"]}", "bad_field m");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\"}", "missing_field d");
+  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"0\",\"rows\":0}", "bad_field rows");
+  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"0\",\"rows\":8}", "bad_field rows");
+  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"0\",\"rows\":\"5\"}", "bad_field rows");
+  EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"a\",\"txt\":3}]}", "bad_field txt");
+  EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"a\",\"txt\":[\"x\"]}]}", "bad_field txt");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"\"}", "bad_field d");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"t\":\"\"}", "bad_field t");
   EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 30) + "\",\"t\":\"" + rep('A', 29) + "\"}"), "bad_field t");  // lengths differ
@@ -528,17 +586,24 @@ static void test_signature() {
     feed(c, line);
     return std::string(c.signature().c_str()) != base;
   };
-  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:41\",\"st\":\"ok\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
-                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}"));
-  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"stale\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
-                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}"));
-  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"ok\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
-                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.24\"},\"tm\":\"TM 19:39\"}"));
-  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"ok\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
-                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:41\"}"));
+  auto dashWith = [&](const char* time, const char* st, const char* mtok, const char* cost, const char* altTok, const char* ml = "TODAY") {
+    return std::string("{\"v\":2,\"type\":\"dash\",\"st\":\"") + st + "\",\"time\":\"" + time + "\",\"main\":{\"l\":\"" + ml +
+           "\",\"tok\":\"" + mtok + "\",\"cost\":\"" + cost + "\"},\"alt\":{\"l\":\"TOTAL\",\"tok\":\"" + altTok + "\"}}";
+  };
+  CHECK(!changed(dashWith("10-28 20:20", "ok", "1,430,736,150", "$363.69", "7.43B")));  // same content
+  CHECK(changed(dashWith("10-28 20:21", "ok", "1,430,736,150", "$363.69", "7.43B")));
+  CHECK(changed(dashWith("10-28 20:20", "stale", "1,430,736,150", "$363.69", "7.43B")));
+  CHECK(changed(dashWith("10-28 20:20", "ok", "1,430,736,151", "$363.69", "7.43B")));
+  CHECK(changed(dashWith("10-28 20:20", "ok", "1,430,736,150", "$363.70", "7.43B")));
+  CHECK(changed(dashWith("10-28 20:20", "ok", "1,430,736,150", "$363.69", "7.44B")));
+  CHECK(changed(dashWith("10-28 20:20", "ok", "1,430,736,150", "$363.69", "7.43B", "TOTAL")));
   CHECK(changed("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"Claude\",\"plan\":\"Max 5x\",\"i\":[{\"l\":\"5h\",\"left\":62,\"rst\":\"1h57m\"}]}]}"));
   CHECK(changed("{\"v\":2,\"type\":\"quota\",\"st\":\"stale\",\"p\":[]}"));
-  CHECK(changed("{\"v\":2,\"type\":\"models\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",61]]}"));
+  CHECK(changed("{\"v\":2,\"type\":\"models\",\"scope\":\"TODAY\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",61]]}"));
+  CHECK(changed("{\"v\":2,\"type\":\"models\",\"scope\":\"TOTAL\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",60],[\"gpt-6.1-sol\",\"753M\",11]]}"));
+  // quota text segments: text and the warn flag
+  CHECK(changed(std::string(QUOTA).replace(std::string(QUOTA).find("4 Argon 0%"), 10, "4 Argon 1%")));
+  CHECK(changed(std::string(QUOTA).replace(std::string(QUOTA).find(",\"w\":1"), 6, "")));
   CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"ok\",\"pct\":67,\"chg\":false,\"at\":\"19:39\"}"));
   CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"ok\",\"pct\":68,\"chg\":true,\"at\":\"19:39\"}"));
   CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"off\"}"));
@@ -555,6 +620,7 @@ static void test_signature() {
     std::string pk = heatMsg(sampleHeatD(), sampleHeatT());
     pk.replace(pk.find("1.19B"), 5, "1.20B");  // peak label
     CHECK(changed(pk));
+    CHECK(changed(heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":7")));  // layout rows
   }
   // online flag and screen mode matter too
   ViewState c = b;
@@ -572,13 +638,13 @@ static void test_signature() {
   // field boundaries matter: ("ab","c") != ("a","bc")
   Dash x, y;
   setStr(x.top.time, sizeof(x.top.time), "ab");
-  setStr(x.top.totalTok, sizeof(x.top.totalTok), "c");
+  setStr(x.top.main.tok, sizeof(x.top.main.tok), "c");
   setStr(y.top.time, sizeof(y.top.time), "a");
-  setStr(y.top.totalTok, sizeof(y.top.totalTok), "bc");
+  setStr(y.top.main.tok, sizeof(y.top.main.tok), "bc");
   CHECK(x.signature() != y.signature());
   // The model stays small (it is copied on the stack by the scheduler).
   printf("  sizeof(Dash)=%zu sizeof(Heat)=%zu\n", sizeof(Dash), sizeof(Heat));
-  CHECK(sizeof(Dash) < 1000);
+  CHECK(sizeof(Dash) < 1500);
 }
 
 int main() {

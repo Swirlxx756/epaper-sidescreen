@@ -65,11 +65,21 @@ class FormatTests(unittest.TestCase):
 
 
 class DashTests(unittest.TestCase):
-    def test_exact_message(self):
+    def test_exact_message_today_primary(self):
         self.assertEqual(dv.build_dash(snapshot(), NOW), {
-            "v": 2, "type": "dash", "time": "10-28 19:40", "st": "ok",
-            "total": {"tok": "6.50B", "cost": "$2,100.00"},
-            "today": {"tok": "1.13B", "cost": "$311.50"}, "tm": "TM 19:39"})
+            "v": 2, "type": "dash", "st": "ok", "time": "10-28 19:39",   # time = 设备 updatedAt 的本地时间
+            "main": {"l": "TODAY", "tok": "1,130,000,000", "cost": "$311.50"},
+            "alt": {"l": "TOTAL", "tok": "6.50B"}})
+
+    def test_total_primary_swaps_main_and_alt(self):
+        msg = dv.build_dash(snapshot(), NOW, "total")
+        self.assertEqual(msg["main"], {"l": "TOTAL", "tok": "6,500,000,000", "cost": "$2,100.00"})
+        self.assertEqual(msg["alt"], {"l": "TODAY", "tok": "1.13B"})
+        self.assertNotIn("cost", msg["alt"])
+
+    def test_time_is_newest_device_update_not_the_clock(self):
+        msg = dv.build_dash(snapshot(), NOW + timedelta(minutes=7))
+        self.assertEqual(msg["time"], "10-28 19:39")
 
     def test_freshness_thresholds(self):
         snap = snapshot()
@@ -80,29 +90,54 @@ class DashTests(unittest.TestCase):
             with self.subTest(delta=delta):
                 msg = dv.build_dash(snap, obs + delta)
                 self.assertEqual(msg["st"], st)
-                self.assertEqual("total" in msg, st != "na")  # na 不画旧值
+                self.assertEqual("main" in msg and "alt" in msg, st != "na")  # na 不画旧值
+                self.assertIn("time", msg)
 
     def test_no_data_is_na(self):
-        msg = dv.build_dash(None, NOW)
-        self.assertEqual(msg, {"v": 2, "type": "dash", "time": "10-28 19:40", "st": "na"})
+        self.assertEqual(dv.build_dash(None, NOW), {"v": 2, "type": "dash", "st": "na"})
 
     def test_naive_now_is_taken_as_local(self):
-        msg = dv.build_dash(snapshot(), NOW.replace(tzinfo=None))
-        self.assertEqual(msg["time"], "10-28 19:40")
+        snap = snapshot()
+        msg = dv.build_dash(snap, NOW.replace(tzinfo=None))
+        self.assertEqual(msg["time"], snap.observed_at.astimezone().strftime("%m-%d %H:%M"))
 
 
 class QuotaTests(unittest.TestCase):
     def test_exact_message(self):
         self.assertEqual(dv.build_quota(snapshot(), NOW), {"v": 2, "type": "quota", "st": "ok", "p": [
             {"n": "Claude", "plan": "Max 5x", "i": [
-                {"l": "5h", "left": 60, "rst": "1h57m"}, {"l": "Wk", "left": 63, "rst": "5d8h"},
-                {"l": "Fab", "left": 94, "rst": "5d8h"}]},
+                {"l": "5h", "left": 60, "rst": "1h57m"}, {"l": "Wk", "left": 63, "rst": "5d8h"}]},
             {"n": "Codex", "plan": "Plus", "i": [
                 {"l": "5h", "left": 53, "rst": "2h46m"}, {"l": "Wk", "left": 93, "rst": "6d21h"}]},
-            {"n": "Antigrav", "plan": "Pro", "i": [
-                {"l": "Gem", "left": 97, "rst": "1d21h"}, {"l": "G/C", "left": 64, "rst": "1d21h"},
-                {"l": "Arg", "left": 0, "rst": "1d20h"}]},
+            {"n": "Antigrav", "plan": "Pro",
+             "i": [{"l": "5h", "left": 100, "rst": "4h59m"}, {"l": "Wk", "left": 97, "rst": "1d21h"}],
+             "txt": [{"s": "C/G 72%/64%"}, {"s": "4 Argon 0%", "w": 1}]},
             {"n": "DeepSeek", "plan": "PAYG", "bal": "¥38.66"}]})
+
+    def antigravity(self, windows, now=NOW):
+        def mutate(data):
+            ag = next(x for x in data["devices"]["dev-a"]["limits"]["providers"] if x["provider"] == "antigravity")
+            ag["windows"] = windows
+        return dv.build_quota(snapshot(mutate=mutate), now)["p"][2]
+
+    def test_text_segments_missing_values_and_warning_flag(self):
+        entry = self.antigravity([
+            {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 91.4},   # 剩 8.6 -> 9 -> 告警
+            {"kind": "session", "label": "Gemini 5-hour", "usedPercent": 10}])
+        self.assertEqual(entry["txt"], [{"s": "C/G --/9%", "w": 1}])
+        self.assertEqual(entry["i"], [{"l": "5h", "left": 90}])      # 没有 resetsAt：不写 rst
+        edge = self.antigravity([{"kind": "session", "label": "Claude/GPT 5-hour", "usedPercent": 90},
+                                 {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 50}])
+        self.assertEqual(edge["txt"], [{"s": "C/G 10%/50%", "w": 1}])   # 剩 10 也算告警
+        self.assertNotIn("i", edge)
+        ok = self.antigravity([{"kind": "weekly", "label": "Gemini 4 Argon weekly", "usedPercent": 89}])
+        self.assertEqual(ok["txt"], [{"s": "4 Argon 11%"}])             # 剩 11：不告警
+
+    def test_text_segment_with_passed_reset_shows_dashes(self):
+        entry = self.antigravity([   # Argon 周窗口的重置时刻（09:05）已过，Claude/GPT 的还没到
+            {"kind": "weekly", "label": "Gemini 4 Argon weekly", "usedPercent": 100, "resetsAt": "2026-10-28T09:05:00.000Z"},
+            {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 50, "resetsAt": "2026-10-28T12:00:00.000Z"}])
+        self.assertEqual(entry["txt"], [{"s": "C/G --/50%"}, {"s": "4 Argon --"}])
 
     def test_reset_time_passed_means_unknown_not_full(self):
         snap = snapshot()
@@ -111,6 +146,7 @@ class QuotaTests(unittest.TestCase):
         claude = msg["p"][0]
         self.assertEqual(claude["i"][0], {"l": "5h", "left": None})
         self.assertEqual(claude["i"][1]["left"], 63)
+        self.assertEqual(len(claude["i"]), 2)
         self.assertEqual(msg["st"], "stale")           # 设备数据已 2 小时不到：过期
         self.assertEqual(claude["st"], "stale")        # 该家读数 09:09:50，距今 1h58m
         self.assertEqual(msg["p"][3]["st"], "stale")   # DeepSeek 读数 09:09:00，距今 1h59m
@@ -141,36 +177,47 @@ class QuotaTests(unittest.TestCase):
 
 
 class ModelsTests(unittest.TestCase):
-    def test_exact_message(self):
-        self.assertEqual(dv.build_models(snapshot(), NOW), {"v": 2, "type": "models", "st": "ok", "m": [
+    def test_today_scope_uses_today_models_and_today_total(self):
+        self.assertEqual(dv.build_models(snapshot(), NOW), {"v": 2, "type": "models", "st": "ok", "scope": "TODAY", "m": [
+            ["claude-opus-5-5", "730M", 65], ["claude-sonnet-5-5", "300M", 27], ["deepseek-flash", "100M", 9]]})
+
+    def test_total_scope_uses_all_time(self):
+        self.assertEqual(dv.build_models(snapshot(), NOW, "total"), {"v": 2, "type": "models", "st": "ok", "scope": "TOTAL", "m": [
             ["claude-opus-5-5", "4.20B", 65], ["gpt-6.1-sol", "1.00B", 15], ["claude-sonnet-5-5", "500M", 8],
             ["deepseek-flash", "300M", 5], ["gpt-5.6-sol", "300M", 5]]})
 
     def test_na_has_no_rows(self):
-        self.assertEqual(dv.build_models(None, NOW), {"v": 2, "type": "models", "st": "na"})
+        self.assertEqual(dv.build_models(None, NOW), {"v": 2, "type": "models", "st": "na", "scope": "TODAY"})
+        self.assertEqual(dv.build_models(None, NOW, "total")["scope"], "TOTAL")
 
 
 class HeatTests(unittest.TestCase):
     def setUp(self):
         self.msg = dv.build_heat(snapshot(), NOW)
 
-    def test_range_and_lengths(self):
+    def test_range_rows_and_lengths(self):
         m = self.msg
-        self.assertEqual((m["start"], m["end"]), ("2026-09-29", "2026-10-28"))
-        self.assertEqual((len(m["d"]), len(m["t"])), (30, 30))
-        self.assertEqual((m["peak"], m["active30"]), ("1.13B", 6))
+        self.assertEqual((m["start"], m["end"], m["rows"]), ("2026-08-30", "2026-10-28", 5))
+        self.assertEqual((len(m["d"]), len(m["t"])), (60, 60))
+        self.assertEqual((m["peak"], m["active"]), ("1.13B", 6))
+        self.assertNotIn("active30", m)
+
+    def test_rows_option_allows_5_or_7_only(self):
+        self.assertEqual(dv.build_heat(snapshot(), NOW, 7)["rows"], 7)
+        self.assertEqual(dv.build_heat(snapshot(), NOW, 6)["rows"], 5)
+        self.assertEqual(dv.build_heat(None, NOW, 7)["rows"], 7)
 
     def test_density_levels_unknown_and_zero_days(self):
         d = self.msg["d"]
         # 10-20 起有记录；10-24..26 所有设备都已在记录却没数据 = 真 0；10-20 之前没记录 = 未知
-        self.assertEqual(d[:21], "-" * 21)
-        self.assertEqual(d[21:], "112300035")   # 10-20..10-28：ceil(v/peak*5)
+        self.assertEqual(d[:51], "-" * 51)
+        self.assertEqual(d[51:], "112300035")   # 10-20..10-28：ceil(v/peak*5)
         self.assertEqual(set(d), set("-01235"))
 
     def test_trend_heights_are_base64_chars_relative_to_peak(self):
         t = self.msg["t"]
-        self.assertEqual(t[:21], "-" * 21)
-        self.assertEqual(t[21:], "GLRcAAAc/")    # 100M->6, 200M->11, 300M->17, 500M->28, 0->0, 1.13B->63
+        self.assertEqual(t[:51], "-" * 51)
+        self.assertEqual(t[51:], "GLRcAAAc/")    # 100M->6, 200M->11, 300M->17, 500M->28, 0->0, 1.13B->63
 
     def test_boundaries_exactly_on_a_level_edge(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-10-22",
@@ -180,28 +227,27 @@ class HeatTests(unittest.TestCase):
         # 10-22..28：边界值 200/400 落在下一档之前（0.2、0.4 属于 1、2 档），10-28 没记录但各设备都已在记录 = 0
         self.assertEqual(d[-7:], "1122350")
 
-    def test_window_is_30_days_ending_today(self):
-        snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-09-29",
-                                    daily={"2026-09-29": 5, "2026-10-28": 10})
+    def test_window_is_60_days_ending_today_and_active_counts_the_whole_window(self):
+        snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-08-30",
+                                    daily={"2026-08-30": 5, "2026-09-10": 1, "2026-10-28": 10})
         m = dv.build_heat(snap, NOW)
         self.assertEqual((m["d"][0], m["d"][-1]), ("3", "5"))
-        self.assertEqual(m["d"][1:-1], "0" * 28)
-        # 前一天的数据落在窗口外
-        snap.daily["2026-09-28"] = 999
+        self.assertEqual((m["active"], m["peak"]), (3, "10"))   # 最早一天（8-30）也在窗口里
+        snap.daily["2026-08-29"] = 999                           # 前一天落在窗口外
         self.assertEqual(dv.build_heat(snap, NOW)["peak"], "10")
 
     def test_all_unknown_and_na(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc))
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"], m["t"], m["active30"]), ("-" * 30, "-" * 30, 0))
+        self.assertEqual((m["d"], m["t"], m["active"]), ("-" * 60, "-" * 60, 0))
         self.assertNotIn("peak", m)
-        self.assertEqual(dv.build_heat(None, NOW), {"v": 2, "type": "heat", "st": "na",
-                                                   "start": "2026-09-29", "end": "2026-10-28"})
+        self.assertEqual(dv.build_heat(None, NOW), {"v": 2, "type": "heat", "st": "na", "rows": 5,
+                                                   "start": "2026-08-30", "end": "2026-10-28"})
 
     def test_all_zero_known_days(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-01-01")
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"], m["t"], m["peak"]), ("0" * 30, "A" * 30, "0"))
+        self.assertEqual((m["d"], m["t"], m["peak"], m["active"]), ("0" * 60, "A" * 60, "0", 0))
 
 
 class MouseTests(unittest.TestCase):
@@ -258,7 +304,7 @@ class FitTests(unittest.TestCase):
             models = data["devices"]["dev-a"]["periods"]["allTime"]["models"]
             for i, n in enumerate(list(models)):
                 models[("m%d" % i) + "x" * 400] = models.pop(n)
-        msg = dv.build_models(snapshot(mutate=mutate), NOW)
+        msg = dv.build_models(snapshot(mutate=mutate), NOW, "total")
         self.assertLessEqual(len(wire(msg)), 1024)
         self.assertEqual(len(msg["m"]), 5)
         self.assertTrue(all(len(m[0]) <= 18 for m in msg["m"]))
@@ -437,12 +483,47 @@ class PusherTests(unittest.TestCase):
         for t in (10, 20, 30, 61, 120, 700):
             self.assertEqual(self.kinds(t), [], t)
 
-    def test_dash_follows_the_minute_and_blocks_follow_content(self):
+    def test_blocks_follow_content(self):
         self.kinds(0)
-        self.assertEqual(self.kinds(10, NOW + timedelta(minutes=1)), ["dash"])   # 时间变了
+        # dash 的 time 是数据更新时间，不是时钟：时钟走了不会重发
+        self.assertEqual(self.kinds(10, NOW + timedelta(minutes=1)), [])
         # 60 秒后重新评估 quota：倒计时变了所以重发；models / heat 没变不发
         self.assertEqual(self.kinds(61, NOW + timedelta(minutes=1)), ["quota"])
-        self.assertEqual(self.kinds(125, NOW + timedelta(minutes=2)), ["dash", "quota"])
+        # 数据文件更新了（新的 updatedAt）-> dash 重发
+        newer = snapshot()
+        newer.observed_at += timedelta(minutes=1)
+        self.p.tm.snap = newer
+        self.assertEqual(self.kinds(70, NOW + timedelta(minutes=1)), ["dash"])
+
+    def test_set_options_resends_affected_blocks_immediately(self):
+        self.kinds(0)
+        self.p.set_options(primary="total")
+        due = dict(self.p.due(5, NOW))
+        self.assertEqual(sorted(due), ["dash", "models"])
+        self.assertEqual((due["dash"]["main"]["l"], due["models"]["scope"]), ("TOTAL", "TOTAL"))
+        self.p.set_options(heat_rows=7)
+        self.assertEqual(dict(self.p.due(6, NOW))["heat"]["rows"], 7)
+
+    def test_set_options_ignores_invalid_values(self):
+        self.p.set_options(primary="weekly", heat_rows=6)
+        self.p.set_options(primary=None, heat_rows=True)
+        self.assertEqual((self.p.primary, self.p.heat_rows), ("today", 5))
+
+    def test_options_are_reloaded_every_ten_seconds_and_failures_keep_old_values(self):
+        values = [("total", 7)]
+        loader = Mock(side_effect=lambda: values[0] if values[0] != "boom" else (_ for _ in ()).throw(ValueError("half-written")))
+        p = host.V2Pusher(FakeTm(snapshot()), FakeMouse(reading()), options_loader=loader)
+        p.due(0, NOW)
+        self.assertEqual((p.primary, p.heat_rows), ("total", 7))
+        p.due(5, NOW)
+        self.assertEqual(loader.call_count, 1)          # 10 秒内不重读
+        values[0] = "boom"
+        with self.assertLogs(host.log, "WARNING"):
+            p.due(10, NOW)
+        self.assertEqual((p.primary, p.heat_rows), ("total", 7))     # 读失败：沿用
+        values[0] = (None, 5)                            # None = 不改（--primary 锁定了）
+        p.due(20, NOW)
+        self.assertEqual((p.primary, p.heat_rows), ("total", 5))
 
     def test_quota_models_heat_are_not_even_built_between_evaluations(self):
         self.kinds(0)
@@ -631,9 +712,32 @@ class MainV2Tests(unittest.TestCase):
 
     def test_v2_config_merges_over_defaults(self):
         self.assertEqual(host.v2_options({"v2": {"mouse": False}}),
-                         {"enabled": True, "tm_file": None, "mouse": False})
+                         {"enabled": True, "tm_file": None, "mouse": False, "primary": "today", "heat_rows": 5})
         self.assertEqual(host.v2_options({}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": None}), host.DEFAULT_V2)
+        self.assertEqual(host.v2_options({"v2": {"primary": "TOTAL", "heat_rows": 7}})["primary"], "total")
+        bad = host.v2_options({"v2": {"primary": "week", "heat_rows": 6}})
+        self.assertEqual((bad["primary"], bad["heat_rows"]), ("today", 5))
+
+    def test_primary_and_heat_rows_from_config_and_cli(self):
+        for args, cfg_v2, main_l, scope, rows in (
+                ([], {}, "TODAY", "TODAY", 5),
+                ([], {"primary": "total", "heat_rows": 7}, "TOTAL", "TOTAL", 7),
+                (["--primary", "total"], {"primary": "today"}, "TOTAL", "TOTAL", 5)):   # 命令行优先于配置
+            with self.subTest(args=args, cfg=cfg_v2):
+                ser = V2Serial(ready=READY_V2)
+                self.run_main(["--port", "COM_TEST", *args], ser, self.cfg(**cfg_v2), ticks=2)
+                by_type = {m["type"]: m for m in ser.writes}
+                self.assertEqual((by_type["dash"]["main"]["l"], by_type["models"]["scope"], by_type["heat"]["rows"]),
+                                 (main_l, scope, rows))
+
+    def test_dry_run_v2_primary_flag(self):
+        for args, l in ((["--primary", "total"], "TOTAL"), (["--primary", "today"], "TODAY"), ([], "TODAY")):
+            out = io.StringIO()
+            with patch.object(host, "load_config", return_value=self.cfg()), contextlib.redirect_stdout(out), \
+                    self.assertLogs(host.log, "INFO"):
+                self.assertEqual(host.main(["--dry-run-v2", *args]), 0)
+            self.assertEqual(json.loads(out.getvalue().splitlines()[0])["main"]["l"], l)
 
 
 class ConfigExampleTests(unittest.TestCase):

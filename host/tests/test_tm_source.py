@@ -55,6 +55,15 @@ class SnapshotTests(unittest.TestCase):
             ("gpt-5.6-sol", 300_000_000, 5),
         ])
 
+    def test_today_models_sum_live_devices_with_today_total_as_denominator(self):
+        self.assertEqual([(m.name, m.tokens, m.pct) for m in self.snap.today_models], [
+            ("claude-opus-5-5", 730_000_000, 65), ("claude-sonnet-5-5", 300_000_000, 27),
+            ("deepseek-flash", 100_000_000, 9)])
+        self.raw["devices"]["dev-b"]["periodWindows"]["today"]["endsAt"] = "2026-10-28T08:00:00.000Z"
+        snap = build_snapshot(self.raw, NOW)   # dev-b 的今天已过：不计入今日模型
+        self.assertEqual([(m.name, m.pct) for m in snap.today_models],
+                         [("claude-opus-5-5", 60), ("claude-sonnet-5-5", 30), ("deepseek-flash", 10)])
+
     def test_quota_has_only_the_four_providers_in_fixed_order(self):
         self.assertEqual([p.name for p in self.snap.quota], ["Claude", "Codex", "Antigrav", "DeepSeek"])
 
@@ -62,32 +71,46 @@ class SnapshotTests(unittest.TestCase):
         claude = provider(self.snap, "claude")  # dev-b 的 ok 读数（09:09:50）比 dev-a（09:09:00）新；unavailable 被忽略
         self.assertTrue(claude.ok)
         self.assertEqual(claude.plan, "Max 5x")
-        self.assertEqual(items(claude), [("5h", 60), ("Wk", 63), ("Fab", 94)])
+        self.assertEqual(items(claude), [("5h", 60), ("Wk", 63)])   # 带标签的 Fable 窗口不要
         codex = provider(self.snap, "codex")      # dev-a 更新（09:09:40 vs 09:05:00）
         self.assertEqual(items(codex), [("5h", 53), ("Wk", 93)])
         self.assertEqual(codex.items[0].resets_at, datetime(2026, 10, 28, 11, 56, tzinfo=timezone.utc))
 
-    def test_antigravity_groups_keep_the_scarcer_window_and_shorten_names(self):
+    def test_antigravity_gemini_is_two_bars_and_other_groups_are_text(self):
         p = provider(self.snap, "antigravity")
-        # Gemini 5h 100% / 周 96.8% -> 留周 97；Claude/GPT 5h 71.7% / 周 63.6% -> 留周 64；单独的 Argon 组 0
-        self.assertEqual(items(p), [("Gem", 97), ("G/C", 64), ("Arg", 0)])
-        self.assertTrue(all(len(i.l) <= 4 for i in p.items))
+        # Gemini 5h 100% / 周 96.8% 各一条（不再合并）；Claude/GPT 5h 71.7% / 周 63.6%；Argon 周 0%
+        self.assertEqual(items(p), [("5h", 100), ("Wk", 97)])
+        self.assertEqual(p.items[0].resets_at, datetime(2026, 10, 28, 14, 9, tzinfo=timezone.utc))
+        self.assertEqual([(t.name, t.lefts) for t in p.txt], [("C/G", (72, 64)), ("4 Argon", (0,))])
+        self.assertEqual(p.txt[0].resets[1], datetime(2026, 10, 30, 6, 14, 46, tzinfo=timezone.utc))
 
-    def test_antigravity_tie_prefers_the_five_hour_window(self):
+    def test_antigravity_tolerates_missing_groups_and_windows(self):
         dev = self.raw["devices"]["dev-a"]
         ag = next(x for x in dev["limits"]["providers"] if x["provider"] == "antigravity")
         ag["windows"] = [
-            {"kind": "weekly", "label": "Gemini weekly", "usedPercent": 10, "resetsAt": "2026-10-30T06:00:00.000Z"},
+            {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 95, "resetsAt": "2026-10-30T06:00:00.000Z"},
             {"kind": "session", "label": "Gemini 5-hour", "usedPercent": 10, "resetsAt": "2026-10-28T12:00:00.000Z"},
+            {"kind": "weekly", "label": "Brand New Group weekly", "usedPercent": 1},
         ]
-        item = provider(build_snapshot(self.raw, NOW), "antigravity").items[0]
-        self.assertEqual((item.l, item.left, item.resets_at.hour), ("Gem", 90, 12))
+        p = provider(build_snapshot(self.raw, NOW), "antigravity")
+        self.assertEqual(items(p), [("5h", 90)])                    # 没有 Gemini 周窗口：只有一条
+        self.assertEqual([(t.name, t.lefts) for t in p.txt], [("C/G", (None, 5))])   # 缺 5h：写 --
+        ag["windows"] = []
+        p = provider(build_snapshot(self.raw, NOW), "antigravity")
+        self.assertEqual((p.items, p.txt, p.bal), ((), (), None))
 
-    def test_at_most_three_items_per_provider(self):
+    def test_argon_name_comes_from_the_label(self):
         dev = self.raw["devices"]["dev-a"]
         ag = next(x for x in dev["limits"]["providers"] if x["provider"] == "antigravity")
-        ag["windows"] += [{"kind": "weekly", "label": "Other Thing weekly", "usedPercent": 1}]
-        self.assertEqual(len(provider(build_snapshot(self.raw, NOW), "antigravity").items), 3)
+        ag["windows"] = [{"kind": "weekly", "label": "Gemini 5 Argon weekly", "usedPercent": 40}]
+        self.assertEqual(provider(build_snapshot(self.raw, NOW), "antigravity").txt[0].name, "5 Argon")
+
+    def test_at_most_two_bars_per_provider(self):
+        dev = self.raw["devices"]["dev-a"]
+        cl = next(x for x in dev["limits"]["providers"] if x["provider"] == "claude")
+        cl["updatedAt"] = "2026-10-28T09:10:00.000Z"
+        cl["windows"] += [{"kind": "weekly", "usedPercent": 1}, {"kind": "session", "usedPercent": 2}]
+        self.assertEqual(len(provider(build_snapshot(self.raw, NOW), "claude").items), 2)
 
     def test_deepseek_balance_and_plan_abbreviation(self):
         p = provider(self.snap, "deepseek")
@@ -138,12 +161,10 @@ class SnapshotTests(unittest.TestCase):
     def test_left_rounds_half_up_and_clamps(self):
         dev = self.raw["devices"]["dev-a"]
         cl = dev["limits"]["providers"][0]
-        cl["windows"] = [
-            {"kind": "session", "usedPercent": 41.5}, {"kind": "weekly", "usedPercent": 130},
-            {"kind": "weekly", "label": "Fable", "usedPercent": -3}]
+        cl["windows"] = [{"kind": "session", "usedPercent": 41.5}, {"kind": "weekly", "usedPercent": 130}]
         dev["limits"]["providers"][0]["updatedAt"] = "2026-10-28T09:10:00.000Z"  # 比 dev-b 新
         self.assertEqual(items(provider(build_snapshot(self.raw, NOW), "claude")),
-                         [("5h", 59), ("Wk", 0), ("Fab", 100)])
+                         [("5h", 59), ("Wk", 0)])
 
 
 class TmSourceTests(unittest.TestCase):

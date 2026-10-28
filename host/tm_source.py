@@ -23,11 +23,9 @@ log = logging.getLogger("epaper_host.tm")
 # 额度只显示这四家，顺序固定；值 = 屏幕上的名字
 PROVIDERS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigrav", "deepseek": "DeepSeek"}
 MAX_MODELS = 5
-MAX_ITEMS = 3  # 每家最多 3 个额度项
+MAX_ITEMS = 2  # 每家最多 2 个额度条：5h、Wk
 
 # Antigravity 的窗口标签是 "<模型组> 5-hour" / "<模型组> weekly"
-_GROUP_ABBR = {"gemini": "Gem", "claude/gpt": "G/C"}
-_GROUP_ORDER = ["Gem", "G/C"]  # 已知组排前面，其余按出现顺序
 _WINDOW_SUFFIX = re.compile(r"\s*(?:\d+-hour|weekly|daily|monthly)\s*$", re.IGNORECASE)
 _CURRENCY = {"CNY": "¥", "USD": "$"}
 _PLAN_ABBR = {"pay-as-you-go": "PAYG"}
@@ -42,9 +40,17 @@ def default_tm_file() -> Path:
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class QuotaItem:
-    l: str                          # 屏幕标签：5h / Wk / Gem / G/C / Fab ...（≤4 字符）
+    l: str                          # 屏幕标签：5h / Wk
     left: int | None                # 剩余百分比 0-100，None = 未知
     resets_at: datetime | None      # 重置时刻（aware）；倒计时由 dashboard_v2 按当前时间算
+
+
+@dataclass(frozen=True)
+class QuotaText:
+    """不画条、只写一行字的额度项（Antigravity 的 Claude/GPT 组、Argon）。"""
+    name: str                       # "C/G" / "4 Argon"
+    lefts: tuple[int | None, ...]   # 剩余百分比，一个或 5h/周两个
+    resets: tuple[datetime | None, ...] = ()   # 与 lefts 对应的重置时刻（过期的读数显示 --）
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,7 @@ class QuotaProvider:
     name: str                       # 显示名
     plan: str                       # accountLabel（DeepSeek 的 Pay-as-you-go 缩成 PAYG）
     items: tuple[QuotaItem, ...] = ()
+    txt: tuple[QuotaText, ...] = ()
     bal: str | None = None          # 余额类："¥38.66"
     updated_at: datetime | None = None
     stale: bool = False             # Token Monitor 自己标的 stale
@@ -63,7 +70,7 @@ class QuotaProvider:
 class ModelShare:
     name: str
     tokens: int
-    pct: int                        # 占 total_tokens 的整数百分比
+    pct: int                        # 占对应范围（累计 / 今日）总量的整数百分比
 
 
 @dataclass
@@ -72,7 +79,8 @@ class TmSnapshot:
     total_cost: float = 0.0
     today_tokens: int = 0
     today_cost: float = 0.0
-    models: tuple[ModelShare, ...] = ()
+    models: tuple[ModelShare, ...] = ()        # 累计（allTime）前 5
+    today_models: tuple[ModelShare, ...] = ()  # 今日前 5（今天已过期的设备不计入）
     quota: tuple[QuotaProvider, ...] = ()
     daily: dict[str, int] = field(default_factory=dict)         # 日期 -> token（各设备相加）
     daily_cost: dict[str, float] = field(default_factory=dict)
@@ -114,16 +122,6 @@ def _round_half_up(x: float) -> int:
     return math.floor(x + 0.5)
 
 
-def _abbr(name: str) -> str:
-    """模型组 / 窗口名缩成 ≤4 字符：取最后一个词的前 3 个字符（Fable -> Fab）。"""
-    name = name.strip()
-    known = _GROUP_ABBR.get(name.lower())
-    if known:
-        return known
-    words = name.split()
-    return (words[-1] if words else name)[:3]
-
-
 def _money(amount, currency) -> str | None:
     if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount):
         return None
@@ -142,41 +140,59 @@ def _left(window: dict) -> int | None:
     return max(0, min(100, _round_half_up(100 - used)))
 
 
-def _plain_items(windows: list) -> list[QuotaItem]:
-    """Claude / Codex：session -> 5h，weekly -> Wk，带标签的窗口（如 Fable）用缩写。"""
+def _bars(windows: list) -> list[QuotaItem]:
+    """条形项：session -> 5h，weekly -> Wk（无标签的窗口；带标签的如 Fable 不要）。"""
     items = []
     for w in windows:
-        kind, label = w.get("kind"), str(w.get("label") or "").strip()
-        left = _left(w)
-        if left is None or kind not in ("session", "weekly"):
+        kind = w.get("kind")
+        if str(w.get("label") or "").strip() or kind not in ("session", "weekly"):
             continue
-        l = ("5h" if kind == "session" else "Wk") if not label else _abbr(label)
-        items.append(QuotaItem(l, left, parse_iso(w.get("resetsAt"))))
-    return items
+        left = _left(w)
+        if left is not None:
+            items.append(QuotaItem("5h" if kind == "session" else "Wk", left, parse_iso(w.get("resetsAt"))))
+    return items[:MAX_ITEMS]
 
 
-def _group_items(windows: list) -> list[QuotaItem]:
-    """Antigravity：按模型组分，同一组 5h 和周窗口只留剩余更少的（相同则留 5h）。"""
-    best: dict[str, tuple[tuple[int, int], QuotaItem]] = {}
+def _antigravity(windows: list) -> tuple[list[QuotaItem], list[QuotaText]]:
+    """Antigravity 按标签关键词分组：Gemini -> 5h / Wk 两条；Claude/GPT -> `C/G 5h%/周%`；
+    Argon -> `4 Argon 周%`。缺哪个就少哪个。"""
+    gemini: dict[str, QuotaItem] = {}
+    cg: dict[str, tuple[int | None, datetime | None]] = {}
+    argon: tuple[str, int | None, datetime | None] | None = None
     for w in windows:
-        left = _left(w)
-        if left is None:
+        kind, label = w.get("kind"), str(w.get("label") or "").strip()
+        low = label.lower()
+        left, rst = _left(w), parse_iso(w.get("resetsAt"))
+        which = "5h" if kind == "session" else "Wk" if kind == "weekly" else None
+        if which is None:
             continue
-        label = str(w.get("label") or "").strip()
-        group = _abbr(_WINDOW_SUFFIX.sub("", label)) if label else "?"
-        rank = (left, 0 if w.get("kind") == "session" else 1)
-        if group not in best or rank < best[group][0]:
-            best[group] = (rank, QuotaItem(group, left, parse_iso(w.get("resetsAt"))))
-    first_seen = list(best)
-    order = [g for g in _GROUP_ORDER if g in best] + [g for g in first_seen if g not in _GROUP_ORDER]
-    return [best[g][1] for g in order]
+        if "argon" in low:
+            name = _WINDOW_SUFFIX.sub("", label)
+            name = re.sub(r"^gemini\s+", "", name, flags=re.IGNORECASE).strip() or "Argon"
+            argon = (name, left, rst)
+        elif "claude" in low or "gpt" in low:
+            cg[which] = (left, rst)
+        elif "gemini" in low and left is not None:
+            gemini[which] = QuotaItem(which, left, rst)
+    items = [gemini[k] for k in ("5h", "Wk") if k in gemini]
+    txt = []
+    if cg:
+        pair = [cg.get("5h", (None, None)), cg.get("Wk", (None, None))]
+        txt.append(QuotaText("C/G", tuple(x[0] for x in pair), tuple(x[1] for x in pair)))
+    if argon:
+        txt.append(QuotaText(argon[0], (argon[1],), (argon[2],)))
+    return items, txt
 
 
 def _convert_provider(key: str, p: dict) -> QuotaProvider:
     windows = [w for w in _list(p.get("windows")) if isinstance(w, dict)]
-    items = _group_items(windows) if key == "antigravity" else _plain_items(windows)
+    txt: list[QuotaText] = []
+    if key == "antigravity":
+        items, txt = _antigravity(windows)
+    else:
+        items = _bars(windows)
     bal = None
-    if not items:
+    if not items and not txt:
         b = _dict(p.get("balance"))
         bal = _money(b.get("amount"), b.get("currency"))
         if bal is None:  # 退而求其次：billing 窗口的 remaining
@@ -187,11 +203,7 @@ def _convert_provider(key: str, p: dict) -> QuotaProvider:
                         break
     plan = str(p.get("accountLabel") or p.get("planLabel") or "").strip()
     plan = _PLAN_ABBR.get(plan.lower(), plan)
-    if len(items) > MAX_ITEMS and key == "antigravity":
-        # 模型组多于 2 个：留剩余最少的两组（最该提醒的），保持原来的组顺序
-        keep = sorted(range(len(items)), key=lambda i: (items[i].left, i))[:MAX_ITEMS]
-        items = [items[i] for i in sorted(keep)]
-    return QuotaProvider(key=key, name=PROVIDERS[key], plan=plan, items=tuple(items[:MAX_ITEMS]),
+    return QuotaProvider(key=key, name=PROVIDERS[key], plan=plan, items=tuple(items), txt=tuple(txt),
                          bal=bal, updated_at=parse_iso(p.get("updatedAt")),
                          stale=bool(p.get("stale")), ok=True)
 
@@ -225,6 +237,14 @@ def _pick_quota(devices: list[dict]) -> tuple[QuotaProvider, ...]:
 # ---------------------------------------------------------------------------
 # 快照
 # ---------------------------------------------------------------------------
+def _rank(sums: dict[str, float], total: int) -> tuple[ModelShare, ...]:
+    """按 token 降序取前 5，占比的分母是该范围的总量。"""
+    ranked = sorted(((n, int(t)) for n, t in sums.items() if t > 0), key=lambda kv: (-kv[1], kv[0]))
+    denom = total or sum(t for _, t in ranked)
+    return tuple(ModelShare(n, t, _round_half_up(t * 100 / denom) if denom else 0)
+                 for n, t in ranked[:MAX_MODELS])
+
+
 def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
     """hub-devices.json 的内容 -> TmSnapshot。`now` 只用来判断设备的「今天」是否已过期。"""
     now = now or datetime.now(timezone.utc)
@@ -233,6 +253,7 @@ def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
     snap = TmSnapshot()
     devices = {did: d for did, d in _dict(_dict(raw).get("devices")).items() if isinstance(d, dict)}
     model_sum: dict[str, float] = {}
+    today_sum: dict[str, float] = {}
     first_dates: list[str] = []
 
     for did, dev in devices.items():
@@ -245,6 +266,8 @@ def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
         if ends is None or ends > now:
             snap.today_tokens += int(_num(today.get("totalTokens")))
             snap.today_cost += _num(today.get("costUsd"))
+            for name, tokens in _dict(today.get("models")).items():
+                today_sum[str(name)] = today_sum.get(str(name), 0.0) + _num(tokens)
         for name, tokens in _dict(all_time.get("models")).items():
             model_sum[str(name)] = model_sum.get(str(name), 0.0) + _num(tokens)
 
@@ -265,10 +288,8 @@ def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
                 snap.observed_at = upd
 
     snap.daily_known_from = max(first_dates) if first_dates else None
-    ranked = sorted(((n, int(t)) for n, t in model_sum.items() if t > 0), key=lambda kv: (-kv[1], kv[0]))
-    denom = snap.total_tokens or sum(t for _, t in ranked)
-    snap.models = tuple(ModelShare(n, t, _round_half_up(t * 100 / denom) if denom else 0)
-                        for n, t in ranked[:MAX_MODELS])
+    snap.models = _rank(model_sum, snap.total_tokens)
+    snap.today_models = _rank(today_sum, snap.today_tokens)
     snap.quota = _pick_quota(list(devices.values()))
     return snap
 

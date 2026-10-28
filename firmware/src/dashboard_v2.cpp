@@ -13,30 +13,31 @@ namespace {
 constexpr uint16_t BLACK = 0x0000;
 constexpr uint16_t WHITE = 0xFFFF;
 
-// ---- Fonts: Helvetica for text and normal numbers, Logisoso for the total only
+// ---- Fonts: Helvetica for text and normal numbers, Logisoso for the big number
 const uint8_t* const F_R8 = u8g2_font_helvR08_tf;
 const uint8_t* const F_B8 = u8g2_font_helvB08_tf;
 const uint8_t* const F_R10 = u8g2_font_helvR10_tf;
 const uint8_t* const F_B10 = u8g2_font_helvB10_tf;
-const uint8_t* const F_BIG28 = u8g2_font_logisoso28_tr;
+// Big number candidates, largest first; the first one that fits the column is used.
+const uint8_t* const F_BIG[4] = {u8g2_font_logisoso28_tr, u8g2_font_logisoso24_tr, u8g2_font_logisoso20_tr,
+                                 u8g2_font_helvB14_tf};
 
-// ---- Layout (pixels, y = text baseline unless noted)
-constexpr int HDR_H = 20;
+// ---- Layout (pixels, y = text baseline unless noted). No top bar.
 constexpr int COL_L0 = 6, COL_L1 = 193;    // left column  (188 wide)
 constexpr int COL_R0 = 206, COL_R1 = 393;  // right column (188 wide)
+constexpr int COL_W = 188;
 constexpr int VSEP_X = 199;
 
-// Left: USAGE (total + today) -> QUOTA
-constexpr int USAGE_TITLE = 34, USAGE_BIG = 65, USAGE_TODAY = 82, SEP_L1 = 88;
-constexpr int QUOTA_TITLE = 101, QUOTA_TOP = 105, QUOTA_BOTTOM = 298;
+// Left: TOKENS -> QUOTA, time in the bottom-left corner
+constexpr int TOK_ROW1 = 15, TOK_BAND_TOP = 20, TOK_BAND_H = 30, TOK_ROW3 = 65, SEP_L1 = 72;
+constexpr int QUOTA_TITLE = 85, QUOTA_TOP = 90, QUOTA_BOTTOM = 282, TIME_BASE = 296;
 
-// Right: ACTIVITY (30-day calendar) -> TREND -> MODELS
-constexpr int ACT_TITLE = 34, WEEKDAY_BASE = 47;
-constexpr int CAL_Y = 51, CAL_COL_PITCH = 27, CAL_ROW_PITCH = 14, CELL_W = 24, CELL_H = 11, CAL_ROWS = 6;
-constexpr int SEP_R1 = 138;
-constexpr int TREND_TITLE = 150, CHART_X = COL_R0, CHART_W = 188, CHART_Y0 = 155, CHART_Y1 = 194, DATES_BASE = 206;
-constexpr int SEP_R2 = 211;
-constexpr int MODELS_TITLE = 223, MODELS_FIRST = 238, MODELS_PITCH = 14;
+// Right: ACTIVITY (+ mouse + connection) -> TREND -> MODELS
+constexpr int ACT_ROW = 15;
+constexpr int HEAT_Y = 24, HEAT_H = 84, SEP_R1 = 113;
+constexpr int TREND_TITLE = 125, CHART_X = COL_R0, CHART_W = COL_W, CHART_Y0 = 130, CHART_Y1 = 185, DATES_BASE = 197;
+constexpr int SEP_R2 = 203;
+constexpr int MODELS_TITLE = 215, MODELS_FIRST = 230, MODELS_PITCH = 14;
 
 const char* orDash(const char* s) { return (s && *s) ? s : "--"; }
 
@@ -104,12 +105,11 @@ St worse(St a, St b) {
 }
 
 // ---------------------------------------------------------------------
-// Top bar (20 px): time | data time | mouse battery | connection icon
+// Top row of the right column: mouse battery + connection icon
 // ---------------------------------------------------------------------
 
-// Small battery on the black bar: 20x10 outline + 2 px nub, fill follows pct
-// (pct < 0: hollow). `ink` is the line / fill colour.
-void drawBarBattery(Painter& p, int x, int y, int pct, uint16_t ink) {
+// Battery 20x10 outline + 2 px nub; fill follows pct (pct < 0: hollow).
+void drawBattery(Painter& p, int x, int y, int pct, uint16_t ink) {
   p.g.drawRect(x, y, 20, 10, ink);
   p.g.fillRect(x + 20, y + 3, 2, 4, ink);
   if (pct <= 0) return;
@@ -118,81 +118,80 @@ void drawBarBattery(Painter& p, int x, int y, int pct, uint16_t ink) {
   p.g.fillRect(x + 2, y + 2, fw, 6, ink);
 }
 
+// Mouse: battery icon + percent, ending at xRight. Low battery = accent icon;
+// stale = percent in an inverted box; charging = CHG left of the icon;
+// off / na = hollow battery and "--".
 void drawMouseStatus(Painter& p, const Mouse& m, int xRight, int base) {
   bool off = m.got && m.st == ST_OFF;
   bool na = m.got && m.st == ST_NA;
   int pct = (m.got && !off && !na) ? m.pct : -1;
   bool alert = m.got && m.st == ST_OK && pct >= 0 && pct <= 15;
+  bool stale = m.got && m.st == ST_STALE;
 
   char txt[8];
   if (pct >= 0) snprintf(txt, sizeof(txt), "%d%%", pct);
   else snprintf(txt, sizeof(txt), "--");
   int tw = p.width(F_B8, txt);
-  int iconX = xRight - tw - 4 - 22;  // battery incl. nub is 22 px wide
-  int left = iconX;
-
-  // Low battery: a badge behind icon and number (accent on a three-colour
-  // panel, white on B/W), content in the opposite colour.
-  uint16_t ink = WHITE;
-  if (alert) {
-    left = iconX - 4;
-    p.g.fillRect(left, 2, xRight - left + 4, HDR_H - 4, p.style.tri ? p.style.accent : WHITE);
-    if (!p.style.tri) ink = BLACK;
+  int a = p.asc(F_B8);
+  if (stale) {
+    p.g.fillRect(xRight - tw - 2, base - a - 1, tw + 5, a + 3, BLACK);
+    p.right(F_B8, xRight, base, txt, WHITE);
+  } else {
+    p.right(F_B8, xRight, base, txt);
   }
-  drawBarBattery(p, iconX, 5, pct, ink);
-  p.right(F_B8, xRight, 14, txt, ink);
-
-  // Extra state to the left: STALE tag, or CHG while charging.
-  int xr = left - 6;
-  if (m.got && m.st == ST_STALE) {
-    const char* s = "STALE";
-    int bw = p.width(F_B8, s) + 5;
-    p.g.fillRect(xr - bw + 1, 4, bw, 12, WHITE);
-    p.text(F_B8, xr - bw + 3, 14, s, BLACK);
-  } else if (m.got && m.st == ST_OK && m.chg) {
-    p.right(F_B8, xr, 14, "CHG", WHITE);
-  }
+  int iconX = xRight - tw - 6 - 22;
+  drawBattery(p, iconX, base - 9, pct, alert ? p.style.accent : BLACK);
+  if (m.got && m.st == ST_OK && m.chg) p.right(F_B8, iconX - 5, base, "CHG");
 }
 
-// Connection icon at the far right: online = solid dot in a ring (white);
-// offline = accent block (white on B/W) with a cross.
+// Connection icon at the far right: online = solid dot in a ring; offline =
+// accent block (black on B/W) with a white cross.
 void drawConnection(Painter& p, bool online) {
-  const int cx = 386, cy = HDR_H / 2;
+  const int cx = 387, cy = 11;
   if (online) {
-    p.g.fillCircle(cx, cy, 3, WHITE);
-    p.g.drawCircle(cx, cy, 6, WHITE);
+    p.g.fillCircle(cx, cy, 3, BLACK);
+    p.g.drawCircle(cx, cy, 6, BLACK);
   } else {
-    p.g.fillRect(cx - 11, 1, 24, HDR_H - 2, p.style.tri ? p.style.accent : WHITE);
-    uint16_t ink = p.style.tri ? WHITE : BLACK;
+    p.g.fillRect(cx - 8, cy - 8, 16, 16, p.style.tri ? p.style.accent : BLACK);
     for (int d = 0; d < 2; d++) {  // two 1 px diagonals side by side = 2 px strokes
-      p.g.drawLine(cx - 4 + d, cy - 4, cx + 4 + d, cy + 4, ink);
-      p.g.drawLine(cx - 4 + d, cy + 4, cx + 4 + d, cy - 4, ink);
+      p.g.drawLine(cx - 3 + d, cy - 4, cx + 3 + d, cy + 4, WHITE);
+      p.g.drawLine(cx - 3 + d, cy + 4, cx + 3 + d, cy - 4, WHITE);
     }
   }
-}
-
-void drawHeader(Painter& p, const Top& t, bool online, const Mouse& m) {
-  p.g.fillRect(0, 0, WIDTH, HDR_H, BLACK);
-  bool have = t.got && t.st != ST_NA;
-  p.text(F_B10, 6, 15, have ? orDash(t.time) : "--", WHITE);
-  if (have && t.tm[0]) p.center(F_R8, 160, 14, t.tm, WHITE);
-  drawMouseStatus(p, m, 366, 14);
-  drawConnection(p, online);
 }
 
 // ---------------------------------------------------------------------
 // Left column
 // ---------------------------------------------------------------------
-void drawUsage(Painter& p, const Top& t) {
-  bool stale = t.got && t.st == ST_STALE;
-  p.title(COL_L0, COL_L1, USAGE_TITLE, "USAGE", nullptr, stale);
+void drawTokens(Painter& p, const Top& t) {
   bool have = t.got && t.st != ST_NA;
-  p.text(F_BIG28, COL_L0, USAGE_BIG, have ? orDash(t.totalTok) : "--");
-  p.right(F_B10, COL_L1, USAGE_BIG, have ? orDash(t.totalCost) : "--");
-  // Today: label, tokens, cost on one row.
-  p.text(F_B8, COL_L0, USAGE_TODAY, "TODAY");
-  p.text(F_B10, COL_L0 + 42, USAGE_TODAY, have ? orDash(t.todayTok) : "--");
-  p.right(F_B10, COL_L1, USAGE_TODAY, have ? orDash(t.todayCost) : "--");
+  // Row 1: TOKENS [STALE]                 cost
+  p.text(F_B8, COL_L0, TOK_ROW1, "TOKENS");
+  if (t.got && t.st == ST_STALE) p.staleTag(COL_L0 + p.width(F_B8, "TOKENS") + 5 + p.width(F_B8, "STALE") + 4, TOK_ROW1);
+  p.right(F_B10, COL_L1, TOK_ROW1, have ? orDash(t.main.cost) : "--");
+
+  // Row 2: the full number, in the largest font that fits the column.
+  const char* tok = have ? orDash(t.main.tok) : "--";
+  const uint8_t* font = F_BIG[3];
+  for (const uint8_t* f : F_BIG)
+    if (p.width(f, tok) <= COL_W) {
+      font = f;
+      break;
+    }
+  int base = TOK_BAND_TOP + (TOK_BAND_H + p.asc(font)) / 2;
+  p.text(font, COL_L0, base, tok);
+
+  // Row 3: [MAIN] badge on the left, "ALT 7.43B" on the right.
+  if (have && t.main.label[0]) {
+    int a = p.asc(F_B8);
+    int bw = p.width(F_B8, t.main.label) + 6;
+    p.g.fillRect(COL_L0, TOK_ROW3 - a - 2, bw, a + 4, BLACK);
+    p.text(F_B8, COL_L0 + 3, TOK_ROW3, t.main.label, WHITE);
+  }
+  char alt[32];
+  if (have && (t.alt.label[0] || t.alt.tok[0])) snprintf(alt, sizeof(alt), "%s %s", t.alt.label, t.alt.tok);
+  else snprintf(alt, sizeof(alt), "--");
+  p.right(F_B8, COL_L1, TOK_ROW3, alt);
 }
 
 // One quota bar: frame, remaining part solid (or accent when alerting), used
@@ -210,7 +209,7 @@ void drawBar(Painter& p, int x, int y, int w, int h, int left, bool alert) {
 
 // Quota rows have fixed heights that fit the fonts; whatever does not fit in
 // the block is dropped, never squeezed (a provider is shown only if its
-// header row and at least its first item row fit).
+// header row and at least its first item / text row fit).
 void drawQuota(Painter& p, const Quota& q) {
   p.title(COL_L0, COL_L1, QUOTA_TITLE, "QUOTA", nullptr, q.got && q.st == ST_STALE);
   int areaH = QUOTA_BOTTOM - QUOTA_TOP;
@@ -218,7 +217,7 @@ void drawQuota(Painter& p, const Quota& q) {
     p.placeholder(COL_L0, QUOTA_TOP, COL_L1 - COL_L0 + 1, areaH, q.got ? "--" : "NO DATA", false);
     return;
   }
-  const int HH = 14, IH = 12;  // header row (helvB10), item row (helvR08)
+  const int HH = 14, IH = 12;  // header row (helvB10), item / text row (helvR08)
   const int BAR_H = 6;
   const int barX = COL_L0 + 28, barW = 66;
   const int pctR = barX + barW + 30, rstR = COL_L1;
@@ -228,8 +227,9 @@ void drawQuota(Painter& p, const Quota& q) {
     const QProvider& pr = q.p[i];
     bool na = pr.st == ST_NA;
     int items = na ? 0 : pr.nItems;
-    // Header row needs room; a provider with items needs its first item row too.
-    if (y + HH + (items > 0 ? IH : 0) > QUOTA_BOTTOM) break;
+    int segs = na ? 0 : pr.nSegs;
+    // Header row needs room; a provider with body rows needs its first one too.
+    if (y + HH + (items + segs > 0 ? IH : 0) > QUOTA_BOTTOM) break;
     St eff = worse(q.st, pr.st);
 
     // Header row: NAME plan [STALE]            balance
@@ -242,7 +242,7 @@ void drawQuota(Painter& p, const Quota& q) {
     }
     if (pr.st == ST_STALE && q.st == ST_OK) p.staleTag(x + p.width(F_B8, "STALE") + 4, hb);
     if (pr.bal[0] && !na) p.right(F_B10, COL_L1, hb, pr.bal);
-    else if (na || (items == 0)) p.right(F_B10, COL_L1, hb, "--");
+    else if (na || (items + segs == 0)) p.right(F_B10, COL_L1, hb, "--");
     y += HH;
 
     for (int r = 0; r < items; r++) {
@@ -259,6 +259,26 @@ void drawQuota(Painter& p, const Quota& q) {
       if (it.reset[0]) p.right(F_R8, rstR, b, it.reset);
       y += IH;
     }
+
+    // Text line: segments separated by space; a warn segment is inverted.
+    if (segs > 0 && y + IH <= QUOTA_BOTTOM) {
+      int b = y + IH - 2, a = p.asc(F_R8);
+      int sx = COL_L0;
+      for (int k = 0; k < segs; k++) {
+        const QSeg& sg = pr.segs[k];
+        int w = p.width(F_R8, sg.s);
+        int pad = sg.warn ? 3 : 0;
+        if (sx + w + 2 * pad > COL_L1 + 1) break;  // no room: drop the rest
+        if (sg.warn) {
+          p.g.fillRect(sx, b - a - 1, w + 2 * pad, a + 3, BLACK);
+          p.text(F_R8, sx + pad, b, sg.s, WHITE);
+        } else {
+          p.text(F_R8, sx, b, sg.s);
+        }
+        sx += w + 2 * pad + 8;
+      }
+      y += IH;
+    }
     y += 4;  // gap between providers
   }
 }
@@ -267,41 +287,67 @@ void drawQuota(Painter& p, const Quota& q) {
 // Right column
 // ---------------------------------------------------------------------
 
-// Calendar: 7 columns Monday..Sunday, one row per week, day 0 placed by its
-// weekday. Cell = dither level of the day (0 blank, 1..5 dither), unknown =
-// 1 px outline. Today (the last day) gets an extra outline around its cell.
-void drawCalendar(Painter& p, const Heat& h) {
-  static const char* const WD[7] = {"M", "T", "W", "T", "F", "S", "S"};
-  if (h.start.valid())
-    for (int c = 0; c < 7; c++) p.center(F_R8, COL_R0 + c * CAL_COL_PITCH + CELL_W / 2, WEEKDAY_BASE, WD[c]);
+// 1 px outline drawn as every other dot (50 % dither): "unknown day".
+void dashedRect(Painter& p, int x, int y, int w, int h) {
+  dither::hLine(p.g, x, y, w, BLACK);
+  dither::hLine(p.g, x, y + h - 1, w, BLACK);
+  dither::vLine(p.g, x, y, h, BLACK);
+  dither::vLine(p.g, x + w - 1, y, h, BLACK);
+}
+
+// Heatmap, GitHub style: columns filled top to bottom, oldest at the top left,
+// today in the last column. Every cell is outlined; level 1..5 is dithered
+// inside the outline; unknown = dashed outline; today gets a second outline.
+// The grid spans the full column width, so TREND below lines up with it.
+void drawHeatGrid(Painter& p, const Heat& h) {
+  const int cols = h.cols(), rows = h.rows;
+  const int gapX = 2;
+  int pitchX = COL_W / cols;
+  int pitchY = HEAT_H / rows;
+  if (pitchY > pitchX + 1) pitchY = pitchX + 1;  // about square when the width is the limit
   for (int i = 0; i < h.n; i++) {
-    int slot = h.slot(i);
-    int col = slot % 7, row = slot / 7;
-    if (row >= CAL_ROWS) break;
-    int x = COL_R0 + col * CAL_COL_PITCH, y = CAL_Y + row * CAL_ROW_PITCH;
+    int c = h.col(i), r = h.row(i);
+    int x0 = COL_R0 + c * COL_W / cols, x1 = COL_R0 + (c + 1) * COL_W / cols;
+    int x = x0, w = x1 - x0 - gapX, y = HEAT_Y + r * pitchY, ht = pitchY - 2;
+    if (w < 1) w = 1;
+    if (ht < 1) ht = 1;
     uint8_t v = h.days[i];
-    if (v == UNKNOWN) p.g.drawRect(x, y, CELL_W, CELL_H, BLACK);
-    else dither::fillRect(p.g, x, y, CELL_W, CELL_H, v, BLACK);
-    if (i == h.n - 1) p.g.drawRect(x - 2, y - 2, CELL_W + 4, CELL_H + 4, BLACK);
+    if (v == UNKNOWN) {
+      dashedRect(p, x, y, w, ht);
+    } else {
+      p.g.drawRect(x, y, w, ht, BLACK);
+      if (v > 0 && w > 2 && ht > 2) dither::fillRect(p.g, x + 1, y + 1, w - 2, ht - 2, v, BLACK);
+    }
+    if (i == h.n - 1) {  // today: bold (2 px) outline
+      p.g.drawRect(x, y, w, ht, BLACK);
+      if (w > 2 && ht > 2) p.g.drawRect(x + 1, y + 1, w - 2, ht - 2, BLACK);
+    }
   }
 }
 
-void drawHeat(Painter& p, const Heat& h) {
-  bool stale = h.got && h.st == ST_STALE;
+void drawActivityRow(Painter& p, const Heat& h, const Mouse& m, bool online) {
   bool live = h.got && h.st != ST_NA;
-  char note[24];
-  const char* noteP = nullptr;
+  p.text(F_B8, COL_R0, ACT_ROW, "ACTIVITY");
+  int x = COL_R0 + p.width(F_B8, "ACTIVITY") + 6;
   if (live) {
-    if (h.active30 >= 0) snprintf(note, sizeof(note), "%d/%d", h.active30, h.n ? h.n : 30);
+    char note[16];
+    if (h.active >= 0) snprintf(note, sizeof(note), "%d/%d", h.active, h.n ? h.n : 60);
     else snprintf(note, sizeof(note), "--");
-    noteP = note;
+    p.text(F_R8, x, ACT_ROW, note);
+    x += p.width(F_R8, note) + 5;
   }
-  p.title(COL_R0, COL_R1, ACT_TITLE, "ACTIVITY", noteP, stale);
+  if (h.got && h.st == ST_STALE) p.staleTag(x + p.width(F_B8, "STALE") + 4, ACT_ROW);
+  drawMouseStatus(p, m, 374, ACT_ROW);
+  drawConnection(p, online);
+}
+
+void drawHeat(Painter& p, const Heat& h) {
+  bool live = h.got && h.st != ST_NA;
   if (!live || !h.hasDays || h.n == 0) {
-    p.placeholder(COL_R0, CAL_Y, COL_R1 - COL_R0 + 1, CAL_ROWS * CAL_ROW_PITCH - 3, h.got && h.st == ST_NA ? "--" : "NO DATA", true);
+    p.placeholder(COL_R0, HEAT_Y, COL_W, HEAT_H - 6, h.got && h.st == ST_NA ? "--" : "NO DATA", true);
     return;
   }
-  drawCalendar(p, h);
+  drawHeatGrid(p, h);
 }
 
 // Trend line: 2 px line, 12.5 % dither below it, breaks at unknown days.
@@ -370,7 +416,10 @@ void drawTrend(Painter& p, const Heat& h) {
 }
 
 void drawModels(Painter& p, const Models& m) {
-  p.title(COL_R0, COL_R1, MODELS_TITLE, "MODELS", nullptr, m.got && m.st == ST_STALE);
+  char title[24];
+  if (m.got && m.scope[0]) snprintf(title, sizeof(title), "MODELS (%s)", m.scope);
+  else snprintf(title, sizeof(title), "MODELS");
+  p.title(COL_R0, COL_R1, MODELS_TITLE, title, nullptr, m.got && m.st == ST_STALE);
   if (!m.got || m.st == ST_NA) {
     p.placeholder(COL_R0, MODELS_TITLE + 6, COL_R1 - COL_R0 + 1, 70, m.got ? "--" : "NO DATA", false);
     return;
@@ -391,16 +440,19 @@ void drawModels(Painter& p, const Models& m) {
 
 void draw(Adafruit_GFX& g, U8G2_FOR_ADAFRUIT_GFX& u, const Dash& d, bool online, const Style& style) {
   Painter p{g, u, style};
-  drawHeader(p, d.top, online, d.mouse);
 
   // Separators between blocks (50 % dither, never under text).
-  dither::vLine(g, VSEP_X, HDR_H + 3, HEIGHT - HDR_H - 6, BLACK);
-  dither::hLine(g, COL_L0, SEP_L1, COL_L1 - COL_L0 + 1, BLACK);
-  dither::hLine(g, COL_R0, SEP_R1, COL_R1 - COL_R0 + 1, BLACK);
-  dither::hLine(g, COL_R0, SEP_R2, COL_R1 - COL_R0 + 1, BLACK);
+  dither::vLine(g, VSEP_X, 4, HEIGHT - 8, BLACK);
+  dither::hLine(g, COL_L0, SEP_L1, COL_W, BLACK);
+  dither::hLine(g, COL_R0, SEP_R1, COL_W, BLACK);
+  dither::hLine(g, COL_R0, SEP_R2, COL_W, BLACK);
 
-  drawUsage(p, d.top);
+  drawTokens(p, d.top);
   drawQuota(p, d.quota);
+  // Corner: the one date + time on the screen.
+  p.text(F_R8, COL_L0, TIME_BASE, (d.top.got && d.top.st != ST_NA) ? orDash(d.top.time) : "--");
+
+  drawActivityRow(p, d.heat, d.mouse, online);
   drawHeat(p, d.heat);
   drawTrend(p, d.heat);
   drawModels(p, d.models);

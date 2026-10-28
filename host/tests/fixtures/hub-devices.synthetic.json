@@ -23,7 +23,9 @@
      "totalTokens": 1000000000,
      "costUsd": 300.0,
      "models": {
-      "claude-opus-5-5": 1000000000
+      "claude-opus-5-5": 600000000,
+      "claude-sonnet-5-5": 300000000,
+      "deepseek-flash": 100000000
      }
     },
     "month": {

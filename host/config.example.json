@@ -18,6 +18,8 @@
   "v2": {
     "enabled": true,
     "tm_file": null,
-    "mouse": true
+    "mouse": true,
+    "primary": "today",
+    "heat_rows": 5
   }
 }

@@ -52,58 +52,56 @@ static bool writePpm(const PlaneCanvas& c, const std::string& path, int scale) {
 // ---------------------------------------------------------------------
 // Example data
 // ---------------------------------------------------------------------
-static std::string heatD() {  // 30 days: 8 unknown, then 22 days with activity
-  return "--------0012345431205423551234";
-}
+// 60 days (start 2026-08-30, end 2026-10-28): first 38 unknown, then 22 days with activity.
+static std::string heatD() { return std::string(38, '-') + "0012345431205423551234"; }
 static std::string heatT() {
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   // heights 0..63 for the 22 known days, with one unknown day inside to show the line break
   int h[22] = {2, 5, 14, 30, 41, 55, 36, 22, 9, 4, 18, 33, 50, 63, 47, 28, 12, 20, 44, 58, 39, 52};
-  std::string s(8, '-');
+  std::string s(38, '-');
   for (int i = 0; i < 22; i++) s += (i == 8) ? '-' : alpha[h[i]];
   return s;
 }
-static std::string heatMsg(const char* st = "ok") {
+static std::string heatMsg(const char* st = "ok", int rows = 5) {
   return std::string("{\"v\":2,\"type\":\"heat\",\"st\":\"") + st +
-         "\",\"start\":\"2026-09-29\",\"end\":\"2026-10-28\",\"d\":\"" + heatD() + "\",\"t\":\"" + heatT() +
-         "\",\"peak\":\"1.19B\",\"active30\":21}";
+         "\",\"start\":\"2026-08-30\",\"end\":\"2026-10-28\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + heatD() +
+         "\",\"t\":\"" + heatT() + "\",\"peak\":\"1.19B\",\"active\":22}";
 }
-// 35 days starting on a Sunday: the calendar needs all 6 rows.
-static std::string heat35Msg() {
+// 60 days, all known, every level used.
+static std::string heatFullMsg(int rows) {
   std::string d, t;
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  for (int i = 0; i < 35; i++) {
-    d += (char)('1' + i % 5);
-    t += alpha[(i * 7 + 5) % 64];
+  for (int i = 0; i < 60; i++) {
+    d += (char)('0' + (i * 7 + i / 5) % 6);
+    t += alpha[(i * 11 + 3) % 64];
   }
-  return "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-20\",\"d\":\"" + d + "\",\"t\":\"" + t +
-         "\",\"peak\":\"1.30B\",\"active30\":35}";
+  return "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-08-30\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + d + "\",\"t\":\"" +
+         t + "\",\"peak\":\"1.30B\",\"active\":60}";
 }
 
-static std::string dashMsg(const char* st = "ok") {
-  return std::string("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"") + st +
-         "\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},"
-         "\"tm\":\"TM 19:39\"}";
+static std::string dashMsg(const char* st = "ok", const char* tok = "1,430,736,150") {
+  return std::string("{\"v\":2,\"type\":\"dash\",\"st\":\"") + st + "\",\"time\":\"10-28 20:20\",\"main\":{\"l\":\"TODAY\",\"tok\":\"" +
+         tok + "\",\"cost\":\"$363.69\"},\"alt\":{\"l\":\"TOTAL\",\"tok\":\"7.43B\"}}";
 }
-static std::string quotaMsg(int claudeWk = 64, int codex5h = 53, const char* st = "ok") {
-  char b[1024];
+static std::string quotaMsg(int claudeWk = 60, int codex5h = 53, const char* st = "ok", int argon = 0) {
+  char b[1200];
   snprintf(b, sizeof(b),
            "{\"v\":2,\"type\":\"quota\",\"st\":\"%s\",\"p\":["
-           "{\"n\":\"Claude\",\"plan\":\"Max 5x\",\"st\":\"ok\",\"i\":[{\"l\":\"5h\",\"left\":63,\"rst\":\"1h57m\"},"
-           "{\"l\":\"Wk\",\"left\":%d,\"rst\":\"5d8h\"}]},"
-           "{\"n\":\"Codex\",\"plan\":\"Plus\",\"i\":[{\"l\":\"5h\",\"left\":%d,\"rst\":\"2h46m\"},"
-           "{\"l\":\"Wk\",\"left\":93,\"rst\":\"6d21h\"}]},"
-           "{\"n\":\"Antigrav\",\"plan\":\"Pro\",\"i\":[{\"l\":\"Gem\",\"left\":100,\"rst\":\"4h59m\"},"
-           "{\"l\":\"G/C\",\"left\":72,\"rst\":\"4h44m\"}]},"
+           "{\"n\":\"Claude\",\"plan\":\"Max 5x\",\"st\":\"ok\",\"i\":[{\"l\":\"5h\",\"left\":83,\"rst\":\"4h29m\"},"
+           "{\"l\":\"Wk\",\"left\":%d,\"rst\":\"5d7h\"}]},"
+           "{\"n\":\"Codex\",\"plan\":\"Plus\",\"i\":[{\"l\":\"5h\",\"left\":%d,\"rst\":\"1h55m\"},"
+           "{\"l\":\"Wk\",\"left\":93,\"rst\":\"6d20h\"}]},"
+           "{\"n\":\"Antigrav\",\"plan\":\"Pro\",\"i\":[{\"l\":\"5h\",\"left\":100,\"rst\":\"4h59m\"},"
+           "{\"l\":\"Wk\",\"left\":97,\"rst\":\"1d20h\"}],\"txt\":[{\"s\":\"C/G 72%%/64%%\"},{\"s\":\"4 Argon %d%%\",\"w\":%d}]},"
            "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5"
            "38.66\"}]}",
-           st, claudeWk, codex5h);
+           st, claudeWk, codex5h, argon, argon <= 10 ? 1 : 0);
   return b;
 }
-static std::string modelsMsg(const char* st = "ok") {
-  return std::string("{\"v\":2,\"type\":\"models\",\"st\":\"") + st +
-         "\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",60],[\"claude-sonnet-5-5\",\"969M\",14],[\"gpt-6.1-sol\",\"753M\",11],"
-         "[\"deepseek-flash\",\"312M\",4],[\"anthropic/claude-haiku-5-5-20260301\",\"171M\",2]]}";
+static std::string modelsMsg(const char* st = "ok", const char* scope = "TODAY") {
+  return std::string("{\"v\":2,\"type\":\"models\",\"st\":\"") + st + "\",\"scope\":\"" + scope +
+         "\",\"m\":[[\"claude-opus-5-5\",\"750M\",52],[\"claude-sonnet-5-5\",\"403M\",28],[\"gpt-6.1-sol\",\"153M\",10],"
+         "[\"deepseek-flash\",\"62M\",4],[\"anthropic/claude-haiku-5-5-20260301\",\"31M\",2]]}";
 }
 static std::string mouseMsg(const char* body) { return std::string("{\"v\":2,\"type\":\"mouse\",") + body + "}"; }
 
@@ -139,39 +137,49 @@ static bool render(const ViewState& v, bool tri, const std::string& path, int sc
 }
 
 int main(int argc, char** argv) {
+  // preview.exe [outDir] [scale] [lines-file ...]
+  // Every lines-file (one protocol message per line, e.g. `epaper_host.py --dry-run-v2` output; lines that
+  // are not JSON objects are skipped) is rendered as <outDir>/<file name without extension>.ppm.
   std::string outDir = argc > 1 ? argv[1] : "test/preview/out";
   int scale = argc > 2 ? atoi(argv[2]) : 1;
   if (scale < 1) scale = 1;
 
   std::vector<Scenario> sc;
-  sc.push_back({"normal",
-                {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(),
-                 mouseMsg("\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"")},
-                true, true});
+  const char* okMouse = "\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"";
+  sc.push_back({"normal", {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
   sc.push_back({"normal_bw", sc.back().lines, true, false});
+  sc.push_back({"rows7", {dashMsg(), quotaMsg(), modelsMsg("ok", "TOTAL"), heatMsg("ok", 7), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"full60", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(5), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"full60_r7", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(7), mouseMsg(okMouse)}, true, true});
   sc.push_back({"alert",
-                {dashMsg(), quotaMsg(8, 3), modelsMsg(), heatMsg(),
-                 mouseMsg("\"st\":\"ok\",\"pct\":12,\"chg\":false,\"at\":\"19:39\"")},
-                false,  // OFFLINE badge too
+                {dashMsg(), quotaMsg(8, 3, "ok", 0), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":12,\"chg\":false,\"at\":\"19:39\"")},
+                false,  // offline icon too
                 true});
   sc.push_back({"stale_off",
-                {dashMsg("stale"), quotaMsg(64, 53, "stale"), modelsMsg("stale"), heatMsg("stale"),
+                {dashMsg("stale"), quotaMsg(60, 53, "stale", 5), modelsMsg("stale"), heatMsg("stale"),
                  mouseMsg("\"st\":\"off\",\"pct\":null")},
                 true, true});
   sc.push_back({"stale_mouse",
-                {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(),
-                 mouseMsg("\"st\":\"stale\",\"pct\":41,\"at\":\"13:40\"")},
+                {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"stale\",\"pct\":41,\"at\":\"13:40\"")},
                 true, true});
   sc.push_back({"charging",
-                {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(),
-                 mouseMsg("\"st\":\"ok\",\"pct\":100,\"chg\":true,\"at\":\"19:39\"")},
+                {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":100,\"chg\":true,\"at\":\"19:39\"")},
                 true, true});
   sc.push_back({"na_all",
                 {dashMsg("na"), "{\"v\":2,\"type\":\"quota\",\"st\":\"na\"}", "{\"v\":2,\"type\":\"models\",\"st\":\"na\"}",
                  "{\"v\":2,\"type\":\"heat\",\"st\":\"na\"}", mouseMsg("\"st\":\"na\"")},
                 true, true});
   sc.push_back({"partial", {dashMsg()}, false, true});  // only dash received, the rest NO DATA
-  // Worst case for the quota block: 4 providers x 3 items.
+  // Font fallback for the big number: 10 / 13 / 15 digits.
+  sc.push_back({"bignum_short", {dashMsg("ok", "86,420"), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"bignum_long", {dashMsg("ok", "12,430,736,150,999"), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
+  // Old-format dash (no main / alt): must not crash, shows "--".
+  sc.push_back({"old_dash",
+                {"{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
+                 "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}",
+                 quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)},
+                true, true});
+  // Worst case for the quota block: 4 providers, 3 items each, long text lines.
   sc.push_back({"stress",
                 {dashMsg(),
                  "{\"v\":2,\"type\":\"quota\",\"p\":["
@@ -179,19 +187,17 @@ int main(int argc, char** argv) {
                  "{\"l\":\"Wk\",\"left\":0,\"rst\":\"6d23h\"},{\"l\":\"Opus\",\"left\":10,\"rst\":\"6d23h\"}]},"
                  "{\"n\":\"Codex\",\"plan\":\"Pro\",\"st\":\"stale\",\"i\":[{\"l\":\"5h\",\"left\":9,\"rst\":\"2h46m\"},"
                  "{\"l\":\"Wk\",\"left\":null},{\"l\":\"Spk\",\"left\":55,\"rst\":\"1d1h\"}]},"
-                 "{\"n\":\"Antigrav\",\"plan\":\"Ultra\",\"i\":[{\"l\":\"Gem\",\"left\":100,\"rst\":\"4h59m\"},"
-                 "{\"l\":\"G/C\",\"left\":72,\"rst\":\"4h44m\"},{\"l\":\"Fl\",\"left\":1,\"rst\":\"1m\"}]},"
+                 "{\"n\":\"Antigrav\",\"plan\":\"Ultra\",\"i\":[{\"l\":\"5h\",\"left\":100,\"rst\":\"4h59m\"},"
+                 "{\"l\":\"Wk\",\"left\":72,\"rst\":\"4h44m\"}],\"txt\":[{\"s\":\"C/G 72%/64%\"},{\"s\":\"4 Argon 0%\",\"w\":1},{\"s\":\"x\"}]},"
                  "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5"
                  "1,038.66\"}]}",
-                 modelsMsg(), heat35Msg(), mouseMsg("\"st\":\"ok\",\"pct\":100,\"at\":\"19:39\"")},
+                 modelsMsg(), heatFullMsg(7), mouseMsg("\"st\":\"ok\",\"pct\":100,\"at\":\"19:39\"")},
                 true, true});
 
-  // Optional 3rd argument: a file of real protocol lines (e.g. `epaper_host.py --dry-run-v2` output);
-  // lines that are not JSON objects are skipped. Rendered as live.ppm.
-  if (argc > 3) {
-    FILE* in = fopen(argv[3], "rb");
+  for (int i = 3; i < argc; i++) {
+    FILE* in = fopen(argv[i], "rb");
     if (!in) {
-      fprintf(stderr, "cannot read %s\n", argv[3]);
+      fprintf(stderr, "cannot read %s\n", argv[i]);
       return 1;
     }
     std::vector<std::string> lines;
@@ -202,7 +208,15 @@ int main(int argc, char** argv) {
       if (!l.empty() && l[0] == '{') lines.push_back(l);
     }
     fclose(in);
-    sc.push_back({"live", lines, true, true});
+    std::string name = argv[i];  // keep the string alive: Scenario stores a pointer
+    size_t slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos) name = name.substr(0, dot);
+    static std::vector<std::string> names;
+    names.reserve(argc);
+    names.push_back(name);
+    sc.push_back({names.back().c_str(), lines, true, true});
   }
 
   int fail = 0;

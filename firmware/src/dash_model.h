@@ -16,14 +16,15 @@
 
 namespace dash {
 
-// Heat / trend: the host sends the last 30 days; the firmware lays out by the
-// string length it gets and keeps at most the last HEAT_MAX days (35 days fit
-// a 6-row, Monday-first calendar whatever weekday the range starts on).
-constexpr int HEAT_MAX = 35;
+// Heat / trend: the host sends the last 60 days; the firmware lays out by the
+// string length it gets and keeps at most the last HEAT_MAX days.
+constexpr int HEAT_MAX = 60;
+constexpr int HEAT_DEFAULT_ROWS = 5;
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
 constexpr int MAX_PROVIDERS = 4;
-constexpr int MAX_ITEMS = 3;
+constexpr int MAX_ITEMS = 3;  // the host sends at most 2; 3 is tolerated
+constexpr int MAX_SEGS = 3;   // quota text segments per provider
 constexpr int MAX_MODELS = 5;
 constexpr int MODEL_NAME_CHARS = 18;  // longer names are cut to 17 chars + '~'
 
@@ -179,19 +180,28 @@ inline Ymd parseYmd(const char* s) {
 // ---------------------------------------------------------------------
 // Blocks
 // ---------------------------------------------------------------------
-struct Top {  // "dash": top bar + total + today
+struct Period {  // main (big number) or alt (small line)
+  char label[8] = "";  // TODAY / TOTAL
+  char tok[20] = "";   // main: full number with thousands separators; alt: abbreviated
+  char cost[16] = "";  // main only
+};
+
+struct Top {  // "dash": TOKENS block + corner time
   bool got = false;
   St st = ST_OK;
-  char time[16] = "";
-  char totalTok[12] = "", totalCost[16] = "";
-  char todayTok[12] = "", todayCost[16] = "";
-  char tm[12] = "";
+  char time[16] = "";  // bottom-left corner
+  Period main, alt;
 };
 
 struct QItem {
   char label[6] = "";  // <= 4 characters
   int8_t left = -1;    // 0..100, -1 = unknown
   char reset[10] = "";
+};
+
+struct QSeg {  // one text segment of the `txt` line
+  char s[16] = "";
+  bool warn = false;  // drawn inverted
 };
 
 struct QProvider {
@@ -201,6 +211,8 @@ struct QProvider {
   St st = ST_OK;      // as sent; the UI combines it with the block st
   uint8_t nItems = 0;
   QItem items[MAX_ITEMS];
+  uint8_t nSegs = 0;
+  QSeg segs[MAX_SEGS];
 };
 
 struct Quota {
@@ -219,6 +231,7 @@ struct ModelRow {
 struct Models {
   bool got = false;
   St st = ST_OK;
+  char scope[8] = "";  // TODAY / TOTAL, shown in the title
   uint8_t n = 0;
   ModelRow m[MAX_MODELS];
 };
@@ -229,18 +242,23 @@ struct Heat {
   bool hasDays = false;   // `d` received
   bool hasTrend = false;  // `t` received
   uint8_t n = 0;          // number of days (1..HEAT_MAX); the last one is today
+  uint8_t rows = HEAT_DEFAULT_ROWS;  // cells per column (1..7)
   Ymd start;              // date of day 0
   char peak[12] = "";
-  int16_t active30 = -1;
+  int16_t active = -1;
   uint8_t days[HEAT_MAX];   // 0..5 or UNKNOWN
   uint8_t trend[HEAT_MAX];  // 0..63 or UNKNOWN
   Heat() {
     memset(days, UNKNOWN, sizeof(days));
     memset(trend, UNKNOWN, sizeof(trend));
   }
-  // Calendar slot of day i (Monday-first, 7 columns): row = slot / 7, col = slot % 7.
-  int slot(int i) const { return weekdayMon0(start) + i; }
-  int rows() const { return n == 0 ? 0 : (slot(n - 1) / 7) + 1; }
+  // GitHub-style fill: a column is filled top to bottom, then the next column.
+  // With 7 rows the grid is weekday-aligned (Monday = row 0), so day 0 starts
+  // at its weekday; otherwise day 0 is the top-left cell.
+  int slot(int i) const { return (rows == 7 ? weekdayMon0(start) : 0) + i; }
+  int col(int i) const { return slot(i) / rows; }
+  int row(int i) const { return slot(i) % rows; }
+  int cols() const { return n == 0 ? 0 : col(n - 1) + 1; }
 };
 
 struct Mouse {
@@ -291,8 +309,10 @@ struct Fnv {
 inline uint64_t Dash::signature() const {
   Fnv f;
   f.blk(top.got, top.st);
-  f.str(top.time); f.str(top.totalTok); f.str(top.totalCost);
-  f.str(top.todayTok); f.str(top.todayCost); f.str(top.tm);
+  f.str(top.time);
+  for (const Period* pd : {&top.main, &top.alt}) {
+    f.str(pd->label); f.str(pd->tok); f.str(pd->cost);
+  }
 
   f.blk(quota.got, quota.st);
   f.byte(quota.n);
@@ -306,18 +326,24 @@ inline uint64_t Dash::signature() const {
       f.num(p.items[j].left);
       f.str(p.items[j].reset);
     }
+    f.byte(p.nSegs);
+    for (int j = 0; j < p.nSegs; j++) {
+      f.str(p.segs[j].s);
+      f.byte(p.segs[j].warn);
+    }
   }
 
   f.blk(models.got, models.st);
+  f.str(models.scope);
   f.byte(models.n);
   for (int i = 0; i < models.n; i++) {
     f.str(models.m[i].name); f.str(models.m[i].tok); f.num(models.m[i].pct);
   }
 
   f.blk(heat.got, heat.st);
-  f.byte(heat.hasDays); f.byte(heat.hasTrend); f.byte(heat.n);
+  f.byte(heat.hasDays); f.byte(heat.hasTrend); f.byte(heat.n); f.byte(heat.rows);
   f.num(heat.start.y); f.byte(heat.start.m); f.byte(heat.start.d);
-  f.str(heat.peak); f.num(heat.active30);
+  f.str(heat.peak); f.num(heat.active);
   f.bytes(heat.days, HEAT_MAX);
   f.bytes(heat.trend, HEAT_MAX);
 

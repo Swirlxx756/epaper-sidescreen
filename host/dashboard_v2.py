@@ -13,7 +13,9 @@ from datetime import datetime, timedelta
 from tm_source import TmSnapshot
 
 MAX_LINE = 1024
-HEAT_DAYS = 30
+HEAT_DAYS = 60
+PRIMARIES = ("today", "total")
+HEAT_ROWS = (5, 7)  # 热图每列几格；5 = 12 列正好 60 天，7 = 按星期对齐
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 MODEL_NAME_MAX = 18  # 固件显示上限；超过的部分固件也会截断，主机先截可省字节
 
@@ -122,6 +124,12 @@ def _shrink_quota(msg: dict) -> bool:
             for it in p.get("i", []):
                 it.pop("rst", None)
         return True
+    for p in reversed(ps):
+        if p.get("txt"):
+            p["txt"].pop()
+            if not p["txt"]:
+                del p["txt"]
+            return True
     for p in reversed(ps):  # 先从最后一家删额度项，空了再删整家
         if p.get("i"):
             p["i"].pop()
@@ -147,15 +155,20 @@ def fit(msg: dict, limit: int = MAX_LINE) -> dict:
 # ---------------------------------------------------------------------------
 # 五种消息
 # ---------------------------------------------------------------------------
-def build_dash(snap: TmSnapshot | None, now: datetime) -> dict:
+def build_dash(snap: TmSnapshot | None, now: datetime, primary: str = "today") -> dict:
+    """main = 展开的周期（带千分位全数字 + 费用），alt = 另一个周期（缩写小字）。
+    time = Token Monitor 设备最新的 updatedAt（本地时间），不是当前时间。"""
     now = _aware(now)
     st = tm_state(snap, now)
-    msg: dict = {"v": 2, "type": "dash", "time": now.strftime("%m-%d %H:%M"), "st": st}
-    if snap is not None and st != "na":
-        msg["total"] = {"tok": fmt_tokens(snap.total_tokens), "cost": fmt_cost(snap.total_cost)}
-        msg["today"] = {"tok": fmt_tokens(snap.today_tokens), "cost": fmt_cost(snap.today_cost)}
+    msg: dict = {"v": 2, "type": "dash", "st": st}
     if snap is not None and snap.observed_at is not None:
-        msg["tm"] = "TM " + _hhmm(snap.observed_at, now)
+        msg["time"] = snap.observed_at.astimezone(now.tzinfo).strftime("%m-%d %H:%M")
+    if snap is not None and st != "na":
+        today = ("TODAY", snap.today_tokens, snap.today_cost)
+        total = ("TOTAL", snap.total_tokens, snap.total_cost)
+        first, other = (total, today) if primary == "total" else (today, total)
+        msg["main"] = {"l": first[0], "tok": f"{int(first[1]):,}", "cost": fmt_cost(first[2])}
+        msg["alt"] = {"l": other[0], "tok": fmt_tokens(other[1])}
     return fit(msg)
 
 
@@ -164,6 +177,20 @@ def _provider_state(p, now: datetime) -> str:
         return "na"
     st = _bucket((now - p.updated_at).total_seconds(), TM_OK_S, TM_STALE_S)
     return "stale" if st == "ok" and p.stale else st
+
+
+def _text_segment(t, now: datetime) -> dict:
+    """`C/G 72%/64%`：缺的或重置时刻已过的读数写 `--`；任一读数 ≤10 就告警 w:1。"""
+    shown = []
+    for i, left in enumerate(t.lefts):
+        rst = t.resets[i] if i < len(t.resets) else None
+        if left is not None and rst is not None and (rst - now).total_seconds() <= 0:
+            left = None
+        shown.append(left)
+    seg: dict = {"s": f"{t.name} " + "/".join("--" if v is None else f"{v}%" for v in shown)}
+    if any(v is not None and v <= 10 for v in shown):
+        seg["w"] = 1
+    return seg
 
 
 def build_quota(snap: TmSnapshot | None, now: datetime) -> dict:
@@ -197,27 +224,34 @@ def build_quota(snap: TmSnapshot | None, now: datetime) -> dict:
                     if rst is not None:
                         item["rst"] = rst
                     items.append(item)
-                entry["i"] = items
+                if items:
+                    entry["i"] = items
+                txt = [_text_segment(t, now) for t in p.txt]
+                if txt:
+                    entry["txt"] = txt
         out.append(entry)
     msg["p"] = out
     return fit(msg)
 
 
-def build_models(snap: TmSnapshot | None, now: datetime) -> dict:
+def build_models(snap: TmSnapshot | None, now: datetime, primary: str = "today") -> dict:
     now = _aware(now)
     st = tm_state(snap, now)
-    msg: dict = {"v": 2, "type": "models", "st": st}
+    total = primary == "total"
+    msg: dict = {"v": 2, "type": "models", "st": st, "scope": "TOTAL" if total else "TODAY"}
     if snap is not None and st != "na":
-        msg["m"] = [[m.name, fmt_tokens(m.tokens), m.pct] for m in snap.models]
+        rows = snap.models if total else snap.today_models
+        msg["m"] = [[m.name, fmt_tokens(m.tokens), m.pct] for m in rows]
     return fit(msg)
 
 
-def build_heat(snap: TmSnapshot | None, now: datetime) -> dict:
+def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 5) -> dict:
     now = _aware(now)
     end = now.date()
     start = end - timedelta(days=HEAT_DAYS - 1)
     st = tm_state(snap, now)
-    msg: dict = {"v": 2, "type": "heat", "st": st, "start": start.isoformat(), "end": end.isoformat()}
+    msg: dict = {"v": 2, "type": "heat", "st": st, "start": start.isoformat(), "end": end.isoformat(),
+                 "rows": rows if rows in HEAT_ROWS else HEAT_ROWS[0]}
     if snap is None or st == "na":
         return msg
     vals: list[int | None] = []
@@ -245,7 +279,7 @@ def build_heat(snap: TmSnapshot | None, now: datetime) -> dict:
     msg.update(d="".join(d), t="".join(t))
     if known:
         msg["peak"] = fmt_tokens(peak)
-    msg["active30"] = sum(1 for v in vals[-30:] if v)
+    msg["active"] = sum(1 for v in vals if v)
     return fit(msg)
 
 
@@ -267,13 +301,18 @@ def build_mouse(reading, now: datetime) -> dict:
     return fit(msg)
 
 
-BUILDERS = {"dash": build_dash, "quota": build_quota, "models": build_models, "heat": build_heat}
+def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
+          primary: str = "today", heat_rows: int = 5) -> dict:
+    if kind == "mouse":
+        return build_mouse(reading, now)
+    if kind == "heat":
+        return build_heat(snap, now, heat_rows)
+    if kind == "quota":
+        return build_quota(snap, now)
+    return (build_dash if kind == "dash" else build_models)(snap, now, primary)
 
 
-def build(kind: str, snap: TmSnapshot | None, reading, now: datetime) -> dict:
-    return build_mouse(reading, now) if kind == "mouse" else BUILDERS[kind](snap, now)
-
-
-def build_all(snap: TmSnapshot | None, reading, now: datetime) -> dict[str, dict]:
+def build_all(snap: TmSnapshot | None, reading, now: datetime,
+              primary: str = "today", heat_rows: int = 5) -> dict[str, dict]:
     """五条消息，顺序 dash / mouse / quota / models / heat。"""
-    return {kind: build(kind, snap, reading, now) for kind in KINDS}
+    return {kind: build(kind, snap, reading, now, primary, heat_rows) for kind in KINDS}
