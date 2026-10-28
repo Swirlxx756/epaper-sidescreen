@@ -37,6 +37,8 @@ constexpr int QUOTA_TITLE = 85, QUOTA_TOP = 90, QUOTA_BOTTOM = 278, TIME_BASE = 
 // Right: ACTIVITY (+ mouse + connection) -> TREND -> MODELS
 constexpr int ACT_ROW = 15;
 constexpr int HEAT_Y = 22, HEAT_H = 130, SEP_R1 = 155;
+// Calendar view: weekday letters, then one row of 7 cells per week of the month (1 px white gap).
+constexpr int CAL_CW = 26, CAL_CH = 23, CAL_X0 = COL_R0 + 3, CAL_HEAD = 30, CAL_Y0 = 34, CAL_Y1 = 152;
 constexpr int TREND_TITLE = 167, CHART_X = COL_R0, CHART_W = COL_W, CHART_Y0 = 172, CHART_Y1 = 211, DATES_BASE = 224;
 constexpr int SEP_R2 = 229;
 // MODELS sits at the bottom (helvetica 8, 11 px rows) so the calendar and TREND get the height.
@@ -327,20 +329,73 @@ void drawHeatGrid(Painter& p, const Heat& h) {
   }
 }
 
-void drawActivityRow(Painter& p, const Heat& h, const Mouse& m, bool online) {
-  bool live = h.got && h.st != ST_NA;
-  p.text(F_B8, COL_R0, ACT_ROW, "ACTIVITY");
-  int x = COL_R0 + p.width(F_B8, "ACTIVITY") + 6;
-  if (live) {
-    char note[16];
-    if (h.active >= 0) snprintf(note, sizeof(note), "%d/%d", h.active, h.n ? h.n : 60);
-    else snprintf(note, sizeof(note), "--");
-    p.text(F_R8, x, ACT_ROW, note);
-    x += p.width(F_R8, note) + 5;
+// "MM-DD HH:MM" -> the date part ("MM-DD") or the time part ("HH:MM"); no space: all of it is the time.
+void splitTime(const char* s, char* date, char* time, size_t cap) {
+  const char* sp = strchr(s, ' ');
+  if (!sp) {
+    date[0] = 0;
+    snprintf(time, cap, "%s", s);
+    return;
+  }
+  snprintf(date, cap, "%.*s", (int)(sp - s), s);
+  snprintf(time, cap, "%s", sp + 1);
+}
+
+// ACTIVITY / CALENDAR, today's date right after it, STALE, mouse, connection.
+void drawActivityRow(Painter& p, const Heat& h, const Top& t, const Mouse& m, bool online) {
+  const char* label = p.style.calendar ? "CALENDAR" : "ACTIVITY";
+  p.text(F_B8, COL_R0, ACT_ROW, label);
+  int x = COL_R0 + p.width(F_B8, label) + 6;
+  char date[12], time[12];
+  splitTime((t.got && t.st != ST_NA) ? t.time : "", date, time, sizeof(date));
+  if (date[0]) {
+    p.text(F_R8, x, ACT_ROW, date);
+    x += p.width(F_R8, date) + 5;
   }
   if (h.got && h.st == ST_STALE) p.staleTag(x + p.width(F_B8, "STALE") + 4, ACT_ROW);
   drawMouseStatus(p, m, 374, ACT_ROW);
   drawConnection(p, online);
+}
+
+// Calendar view: the month of today (the last heat day) as a wall calendar,
+// weekday letters on top (Sunday first, in the accent colour), one row per
+// week, 4..6 rows; the rows share the block height (at most CAL_CH each).
+// Cells use the heat grid's ramp (heatInk). Every day of the month gets its
+// number (white halo, so it stays crisp on a dithered cell), Sundays in the
+// accent colour, the rest black. The days of the previous month in the first
+// row get their heat background but no number; days after today stay white.
+// No mark for today (the date is in the title).
+void drawCalendar(Painter& p, const Heat& h) {
+  static const char* const kWd[7] = {"S", "M", "T", "W", "T", "F", "S"};
+  for (int c = 0; c < 7; c++)
+    p.center(F_R8, CAL_X0 + c * CAL_CW + CAL_CW / 2, CAL_HEAD, kWd[c], c == 0 ? p.style.accent : BLACK);
+  const Ymd today = addDays(h.start, h.n - 1);
+  if (!today.valid()) return;
+  const Ymd first = addDays(today, 1 - today.d);
+  int days = 28;
+  while (days < 31 && addDays(first, days).d != 1) days++;
+  const int lead = weekdaySun0(first), rows = (lead + days + 6) / 7;
+  const int ch = (CAL_Y1 - CAL_Y0) / rows < CAL_CH ? (CAL_Y1 - CAL_Y0) / rows : CAL_CH;
+  const int firstIdx = h.n - today.d;  // day index of the 1st of this month (may be < 0)
+  for (int slot = 0; slot < lead + days; slot++) {
+    int dm = slot - lead + 1, i = firstIdx + dm - 1;  // dm <= 0: previous month
+    int x = CAL_X0 + (slot % 7) * CAL_CW, y = CAL_Y0 + (slot / 7) * ch, w = CAL_CW - 1, hh = ch - 1;
+    uint8_t v = (i >= 0 && i < h.n) ? h.days[i] : UNKNOWN;
+    if (v != UNKNOWN && v > 0)
+      for (int j = y; j < y + hh; j++)
+        for (int k = x; k < x + w; k++) {
+          uint8_t c = heatInk(v, k, j);
+          if (c) p.g.drawPixel(k, j, c == 1 ? p.style.accent : BLACK);
+        }
+    if (dm <= 0) continue;
+    char num[4];
+    snprintf(num, sizeof(num), "%d", dm);
+    int nx = x + w / 2 - p.width(F_B8, num) / 2, ny = y + (hh + p.asc(F_B8)) / 2;
+    for (int dy = -1; dy <= 1; dy++)
+      for (int dx = -1; dx <= 1; dx++)
+        if (dx || dy) p.text(F_B8, nx + dx, ny + dy, num, WHITE);
+    p.text(F_B8, nx, ny, num, slot % 7 == 0 ? p.style.accent : BLACK);
+  }
 }
 
 void drawHeat(Painter& p, const Heat& h) {
@@ -349,7 +404,8 @@ void drawHeat(Painter& p, const Heat& h) {
     p.placeholder(COL_R0, HEAT_Y, COL_W, HEAT_H - 4, h.got && h.st == ST_NA ? "--" : "NO DATA", true);
     return;
   }
-  drawHeatGrid(p, h);
+  if (p.style.calendar) drawCalendar(p, h);
+  else drawHeatGrid(p, h);
 }
 
 // Trend: the days the calendar shows (unknown = 0) on a split time axis (the
@@ -523,10 +579,12 @@ void draw(Adafruit_GFX& g, U8G2_FOR_ADAFRUIT_GFX& u, const Dash& d, bool online,
 
   drawTokens(p, d.top);
   drawQuota(p, d.quota);
-  // Corner: the one date + time on the screen.
-  p.text(F_B12, COL_L0, TIME_BASE, (d.top.got && d.top.st != ST_NA) ? orDash(d.top.time) : "--");
+  // Corner: the time (the date is next to ACTIVITY / CALENDAR).
+  char date[12], time[12];
+  splitTime((d.top.got && d.top.st != ST_NA) ? d.top.time : "", date, time, sizeof(time));
+  p.text(F_B12, COL_L0, TIME_BASE, orDash(time));
 
-  drawActivityRow(p, d.heat, d.mouse, online);
+  drawActivityRow(p, d.heat, d.top, d.mouse, online);
   drawHeat(p, d.heat);
   drawTrend(p, d.heat);
   drawModels(p, d.models);

@@ -22,13 +22,13 @@ class PlaneCanvas : public Adafruit_GFX {
 };
 
 // The dashboard v2 screen as ui.cpp draws it. tri = false: B/W panel (accent = black).
-inline void drawView(PlaneCanvas& canvas, const ViewState& v, bool tri) {
+inline void drawView(PlaneCanvas& canvas, const ViewState& v, bool tri, bool calendar = false) {
   U8G2_FOR_ADAFRUIT_GFX u8g2;
   canvas.fillScreen(0xFFFF);
   u8g2.begin(canvas);
   u8g2.setFontMode(1);  // transparent background, like ui.cpp
   u8g2.setFontDirection(0);
-  dashv2::draw(canvas, u8g2, v.d, v.online, dashv2::Style{tri ? GXEPD_RED : (uint16_t)0x0000, tri});
+  dashv2::draw(canvas, u8g2, v.d, v.online, dashv2::Style{tri ? GXEPD_RED : (uint16_t)0x0000, tri, calendar});
 }
 
 // Binary PPM (P6), each panel pixel as a scale x scale block: white, black or an e-paper red (not pure #f00).
