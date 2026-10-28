@@ -352,10 +352,12 @@ void drawHeat(Painter& p, const Heat& h) {
   drawHeatGrid(p, h);
 }
 
-// Trend: same time axis as the calendar (the shown days, linear, unknown = 0),
-// a monotone cubic curve through each day's real value, one knot per day
-// (smooth, no corners, no overshoot: peaks and valleys are the days themselves). Only the 2 px curve in the
-// accent colour (black on B/W): no fill, no axes. Static buffers: the stack of
+// Trend: the days the calendar shows (unknown = 0) on a split time axis (the
+// last 15 days take the right half, the earlier days the left half, see
+// trendX), a monotone cubic curve through each day's real value, one knot per
+// day (smooth, no corners, no overshoot: peaks and valleys are the days
+// themselves). Only the 2 px curve in the accent colour (black on B/W): no
+// fill, no axes. Static buffers: the stack of
 // the loop task is shared with the serial parser.
 float g_xs[HEAT_MAX], g_ys[HEAT_MAX], g_ms[HEAT_MAX];
 
@@ -421,13 +423,13 @@ void drawTrend(Painter& p, const Heat& h) {
   const int from = h.firstDay();
   const int m = trendValues(h.trend, from, n, g_ys);  // one value per shown day
   for (int k = 0; k < m; k++) {
-    g_xs[k] = (float)CHART_X + (m > 1 ? (float)k * (float)(CHART_W - 1) / (float)(m - 1) : (float)(CHART_W - 1) / 2.0f);
+    g_xs[k] = (float)CHART_X + trendX(k, m, CHART_W);
     g_ys[k] = py(g_ys[k]);
   }
   if (m >= 2) {
     monotoneTangents(g_xs, g_ys, g_ms, m);
     int xa = (int)(g_xs[0] + 0.5f), xb = (int)(g_xs[m - 1] + 0.5f);
-    int k = 0;
+    int k = 0, kn = 0;
     auto yAt = [&](float xv) {
       while (k + 2 < m && xv > g_xs[k + 1]) k++;
       while (k > 0 && xv < g_xs[k]) k--;
@@ -435,6 +437,12 @@ void drawTrend(Painter& p, const Heat& h) {
     };
     for (int x = xa; x <= xb; x++) {
       float ya = yAt((float)x), yb = x < xb ? yAt((float)x + 1.0f) : ya;
+      // Left half: several days can fall into one pixel column; take their knots in too so no spike is lost.
+      for (; kn < m && g_xs[kn] < (float)x + 1.0f; kn++) {
+        if (g_xs[kn] < (float)x) continue;
+        if (g_ys[kn] < ya) ya = g_ys[kn];
+        if (g_ys[kn] > yb) yb = g_ys[kn];
+      }
       int lo = (int)(ya < yb ? ya : yb), hi = (int)(ya < yb ? yb : ya);
       if (lo < CHART_Y0) lo = CHART_Y0;
       if (hi + 1 > CHART_Y1) hi = CHART_Y1 - 1;
@@ -444,9 +452,12 @@ void drawTrend(Painter& p, const Heat& h) {
     p.g.fillRect((int)(g_xs[0] + 0.5f) - 1, (int)(g_ys[0] + 0.5f) - 1, 3, 3, curveColor);
   }
 
-  // Dates under the chart: first shown day, middle, last day.
+  // Dates under the chart: first shown day, the middle (with a split axis: the
+  // day where the right half starts, 15 days before today), last day.
   if (h.start.valid() && m > 0) {
-    Ymd first = addDays(h.start, from), mid = addDays(h.start, from + (m - 1) / 2), last = addDays(h.start, n - 1);
+    const int split = trendSplit(m);
+    Ymd first = addDays(h.start, from), mid = addDays(h.start, from + (split ? split : (m - 1) / 2)),
+        last = addDays(h.start, n - 1);
     char a[8], b[8], c[8];
     snprintf(a, sizeof(a), "%02d-%02d", first.m, first.d);
     snprintf(b, sizeof(b), "%02d-%02d", mid.m, mid.d);

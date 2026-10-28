@@ -845,6 +845,25 @@ static void test_dashed_and_trend() {
   m = trendValues(t, 0, 112, out);
   CHECK(m == 112);
 
+  // Split time axis: the last 15 day steps take the right half, the earlier days the left half.
+  const int W = 180;
+  CHECK(trendSplit(67) == 51 && trendSplit(16) == 0 && trendSplit(17) == 1 && trendSplit(3) == 0);
+  CHECK(trendX(0, 67, W) == 0.0f && trendX(66, 67, W) == (float)(W - 1));
+  CHECK(trendX(51, 67, W) == (float)(W / 2));  // 15 days before today sits in the middle
+  bool inc = true;
+  for (int k = 1; k < 67; k++) inc = inc && trendX(k, 67, W) > trendX(k - 1, 67, W);
+  CHECK(inc);
+  // Every step in the right half is equally wide, the step into it included, and wider than the left ones.
+  float step = trendX(66, 67, W) - trendX(65, 67, W);
+  CHECK(trendX(52, 67, W) - trendX(51, 67, W) == step);
+  CHECK(step > 3 * (trendX(1, 67, W) - trendX(0, 67, W)));
+  // 16 days or fewer: plain linear over the full width; a single value sits in the middle.
+  CHECK(trendX(0, 16, W) == 0.0f && trendX(15, 16, W) == (float)(W - 1));
+  CHECK(trendX(0, 15, W) == 0.0f && trendX(14, 15, W) == (float)(W - 1) && trendX(7, 15, W) == (float)(W - 1) / 2.0f);
+  CHECK(trendX(0, 1, W) == (float)(W - 1) / 2.0f);
+  // 17 days: the first day at the left edge, the second in the middle, then 15 steps to the right edge.
+  CHECK(trendX(0, 17, W) == 0.0f && trendX(1, 17, W) == (float)(W / 2) && trendX(16, 17, W) == (float)(W - 1));
+
   // White + red only (heat fill): no black pixels, every level; levels get denser (more red).
   using namespace diffuse;
   int prevRed = -1;

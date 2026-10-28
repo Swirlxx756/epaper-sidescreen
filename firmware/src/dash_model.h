@@ -285,18 +285,35 @@ inline uint8_t heatInk(int level, int x, int y) {
   return t < (level - 8) * 2 ? 2 : 1;
 }
 
-// Trend on the same time axis as the calendar: one value per shown day
-// (days from..n-1), unknown days count as 0, no averaging (the curve goes
-// through each day's real value, so the peak day reaches the top and today
-// shows what today used). out[] gets n - from values (0..63); returns the
-// count. The x position of value k is k * (width - 1) / (count - 1) (a single
-// value sits in the middle).
+// Trend values: one per day the calendar shows (days from..n-1), unknown days
+// count as 0, no averaging (the curve goes through each day's real value, so
+// the peak day reaches the top and today shows what today used). out[] gets
+// n - from values (0..63); returns the count.
 inline int trendValues(const uint8_t* trend, int from, int n, float* out) {
   if (from < 0) from = 0;
   int cnt = n - from;
   if (cnt <= 0) return 0;
   for (int k = 0; k < cnt; k++) out[k] = trend[from + k] == UNKNOWN ? 0.0f : (float)trend[from + k];
   return cnt;
+}
+
+// Split time axis of the trend: the last TREND_RECENT days (day steps) take the
+// right half, i.e. value trendSplit(cnt) sits at width / 2 and today on the
+// right edge, every step there equally wide; the earlier values are squeezed
+// into the left half (0 .. width / 2, linear). The step into the right half is
+// a wide one too, so a jump there is not drawn as a vertical line. With
+// cnt <= TREND_RECENT + 1 values the axis is plain linear over the full width;
+// a single value sits in the middle. Returns the x offset of value k
+// (0..cnt-1), increasing with k.
+constexpr int TREND_RECENT = 15;
+inline int trendSplit(int cnt) { return cnt > TREND_RECENT + 1 ? cnt - 1 - TREND_RECENT : 0; }  // value at the middle
+inline float trendX(int k, int cnt, int width) {
+  if (cnt <= 1) return (float)(width - 1) / 2.0f;
+  const int split = trendSplit(cnt);
+  if (split == 0) return (float)k * (float)(width - 1) / (float)(cnt - 1);
+  const float half = (float)(width / 2);
+  if (k <= split) return (float)k * half / (float)split;
+  return half + (float)(k - split) * ((float)(width - 1) - half) / (float)TREND_RECENT;
 }
 
 struct Mouse {
