@@ -1,6 +1,6 @@
 # 4.2 寸三色屏正式固件联调（P-32）
 
-记录日期：2026-10-28。以下时间均为澳大利亚阿德莱德（UTC+10:30）。记录时 10:35:47。
+记录日期：2026-10-28。以下时间均为澳大利亚阿德莱德（UTC+10:30）。记录时 10:37:56。
 
 ## 结论
 
@@ -78,7 +78,8 @@ python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload
 | 10:31 | 用户 Q3：选 A（恢复 ONLINE） | 评论 00:01 UTC |
 | 10:34 | 用户补答左上角时间 10:33 | 评论 00:04 UTC |
 | 10:34:02 | 恢复后第二帧 `planes`；10:34:24 `refresh done`，`busy_ms=22142` | 距上一帧完成 181 秒 |
-| 10:35:47 | 记录时主机仍在运行，最后完成 10:34:24，屏幕 ONLINE | 进程 35148 |
+| 10:37:25 | host3 第三帧 `planes`；10:37:48 `refresh done`，`busy_ms=22140` | 距上一帧完成 181 秒 |
+| 10:37:56 | 记录时主机仍在运行，最后完成 10:37:48，屏幕 ONLINE | 进程 35148 |
 
 ## 4. 关键日志
 
@@ -139,12 +140,15 @@ python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload
 10:31:01 WARNING unrecognized serial line ... DIAG epd refresh done ... busy_ms=22140 ...
 10:34:02 WARNING unrecognized serial line ... DIAG epd planes ... ry_color_px=720 ...
 10:34:24 WARNING unrecognized serial line ... DIAG epd refresh done ... busy_ms=22142 ...
+10:37:25 WARNING unrecognized serial line ... DIAG epd planes ... ry_color_px=720 ...
+10:37:48 WARNING unrecognized serial line ... DIAG epd refresh done ... busy_ms=22140 ...
 ```
 
 - 恢复主机在 10:30:38 打开串口；10:30:39 开始刷新，10:31:01 完成，OFFLINE 标记撤掉，`ry_color_px` 回到 720。
 - 离线帧完成 09:56:32.961 到恢复帧开始 10:30:39 相隔约 34 分 6 秒，远大于 180 秒。
 - 第二帧在 10:34:02 开始、10:34:24 完成，距上一帧完成 181 秒；`ry_color_px=720`。
-- Q3 用户文字：选 A（恢复 ONLINE）；补答左上角时间 10:33。10:34:02 的刷新使用 10:33 的 stats（主机在 10:33:58 仍有 `OK`），分钟数早 1 分钟；且比恢复第一帧（10:30:39，stats 时间 10:30）前进 3 分钟，说明数据已更新。
+- 第三帧在 10:37:25 开始、10:37:48 完成，距第二帧完成 181 秒；`ry_color_px=720`。主机之后继续运行。
+- Q3 用户文字：选 A（恢复 ONLINE）；补答左上角时间 10:33。10:34:02 的刷新使用 10:33 的 stats（主机在 10:33:58 仍有 `OK`），分钟数早 1 分钟；且比恢复第一帧（10:30:39，stats 时间 10:30）前进 3 分钟，说明数据已更新。10:37:48 的第三帧继续前进到 10:37，Q3 回答之后没有停止或复位。
 
 ## 5. 验证表
 
@@ -154,8 +158,8 @@ python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload
 | 正式仪表盘图文和黑/白/第三色 | 通过 | Q1 选 A：白底黑字、顶部黑条时间和 ONLINE、两栏标题下红/黄细线 |
 | 数据是最新值 | 通过 | Q1 9:45 对 09:46:01（早 1 分钟）；Q3 10:33 对 10:34:02（早 1 分钟）；Q3 比恢复首帧前进 3 分钟 |
 | 断线显示 OFFLINE、数据保留 | 通过 | Q2 选 A；离线帧 `ry_color_px=2206` 对在线 720，`busy_ms=22140`，420 秒内唯一一组 |
-| 恢复 ONLINE 并更新 | 通过 | Q3 选 A；`ry_color_px` 回到 720；10:30:39→10:31:01、10:34:02→10:34:24 两帧 |
-| 刷新间隔 ≥180 秒 | 通过（有 1 处推断） | #P2→首次仪表盘约 180.5 秒；host2 完成→离线帧约 180.7 秒；离线→恢复 2046 秒；恢复后两帧约 181 秒。host1 完成 09:46:24 到 host2 开始 09:52:48 共 384 秒，即使不计中间推断的离线帧也 >180 秒；计入时前后约 180/181 秒。Q1 后的离线帧无日志，单独标注为推断 |
+| 恢复 ONLINE 并更新 | 通过 | Q3 选 A；`ry_color_px` 回到 720；10:30:39→10:31:01、10:34:02→10:34:24、10:37:25→10:37:48 三帧 |
+| 刷新间隔 ≥180 秒 | 通过（有 1 处推断） | #P2→首次仪表盘约 180.5 秒；host2 完成→离线帧约 180.7 秒；离线→恢复 2046 秒；恢复后 10:31:01→10:34:02→10:37:48 均约 181 秒。host1 完成 09:46:24 到 host2 开始 09:52:48 共 384 秒，即使不计中间推断的离线帧也 >180 秒；计入时前后约 180/181 秒。Q1 后的离线帧无日志，单独标注为推断 |
 | 无故障 | 通过 | 所有日志无 `DIAG epd fault`、`DIAG display stopped`、`warn refresh_fast`、`ERR` |
 | 像素数估计作判据 | 未使用 | 未实测的像素数只作参考；判据是 Q1/Q2/Q3 的用户文字和实际日志 |
 
@@ -175,7 +179,7 @@ python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload
 | 板上固件 | 正式 `waveshare_esp32_42tri`，版本 1.1.0，test_pattern=0，v2_old，ry_invert=0 |
 | 上传 bin | SHA-256 `ECD7B9C3AFF76E611D6C79BBAA6F063306E9F5D533D409969B5B1FD332C74C1A` |
 | 主机 | 运行中，PID 35148（WMI 创建，pythonw）；日志 `.venv/prod-host3.log` |
-| 最后刷新 | 10:34:24 完成，ONLINE；记录时 10:35:47，下一次最早约 10:37:25 |
+| 最后刷新 | 10:37:48 完成，ONLINE；记录时 10:37:56，下一次最早约 10:40:48 |
 | 串口 | COM3，仅主机占用；没有第二个采集程序 |
 | 安全停止 | 主机未停止，仍在正常运行；没有 fault。需要停止时写 `.venv/host3.stop`，runner 会走 `bye` 并关闭串口；不要拔 USB |
 
