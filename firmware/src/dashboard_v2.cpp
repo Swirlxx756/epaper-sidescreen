@@ -353,8 +353,8 @@ void drawHeat(Painter& p, const Heat& h) {
 }
 
 // Trend: same time axis as the calendar (the shown days, linear, unknown = 0),
-// smoothed with a 3-day centred average, then a monotone cubic curve through one
-// knot per day (smooth, no corners, no overshoot). Only the 2 px curve in the
+// a monotone cubic curve through each day's real value, one knot per day
+// (smooth, no corners, no overshoot: peaks and valleys are the days themselves). Only the 2 px curve in the
 // accent colour (black on B/W): no fill, no axes. Static buffers: the stack of
 // the loop task is shared with the serial parser.
 float g_xs[HEAT_MAX], g_ys[HEAT_MAX], g_ms[HEAT_MAX];
@@ -419,7 +419,7 @@ void drawTrend(Painter& p, const Heat& h) {
   auto py = [&](float v) { return (float)(CHART_Y1 - 3) - v * (float)(ch - 5) / 63.0f; };
 
   const int from = h.firstDay();
-  const int m = trendSmooth(h.trend, from, n, g_ys);  // smoothed values, one per shown day
+  const int m = trendValues(h.trend, from, n, g_ys);  // one value per shown day
   for (int k = 0; k < m; k++) {
     g_xs[k] = (float)CHART_X + (m > 1 ? (float)k * (float)(CHART_W - 1) / (float)(m - 1) : (float)(CHART_W - 1) / 2.0f);
     g_ys[k] = py(g_ys[k]);

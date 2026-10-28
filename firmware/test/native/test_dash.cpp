@@ -790,7 +790,7 @@ static void test_diffuse() {
 }
 
 static void test_dashed_and_trend() {
-  printf("dashed outline / trend smoothing\n");
+  printf("dashed outline / trend values\n");
   // Dashed outline: all four corners are black for every size, and it is a dashed (not solid) line.
   bool corners = true, dashed = true;
   for (int w = 3; w <= 16; w++)
@@ -815,47 +815,35 @@ static void test_dashed_and_trend() {
   }
   CHECK(dither::dashOn(0, 10) && dither::dashOn(9, 10) && !dither::dashOn(1, 10) && !dither::dashOn(10, 10));
 
-  // Trend on the calendar's time axis: one value per shown day, unknown = 0, 3-day centred moving average.
+  // Trend on the calendar's time axis: one value per shown day, unknown = 0, no averaging.
   uint8_t t[HEAT_MAX];
   for (int i = 0; i < HEAT_MAX; i++) t[i] = UNKNOWN;
   float out[HEAT_MAX];
-  CHECK(trendSmooth(t, 0, 0, out) == 0);
-  CHECK(trendSmooth(t, 5, 5, out) == 0);
+  CHECK(trendValues(t, 0, 0, out) == 0);
+  CHECK(trendValues(t, 5, 5, out) == 0);
   // All unknown -> all 0
-  int m = trendSmooth(t, 0, 35, out);
+  int m = trendValues(t, 0, 35, out);
   bool zero = m == 35;
   for (int i = 0; i < m; i++) zero = zero && out[i] == 0.0f;
   CHECK(zero);
-  // A single spike of 30 spreads over three days: 10 each (centre and both neighbours); edges use what is available.
+  // A spike stays a spike at its full height; its neighbours are not lifted.
   t[10] = 30;
-  m = trendSmooth(t, 0, 35, out);
-  CHECK(m == 35 && out[9] == 10.0f && out[10] == 10.0f && out[11] == 10.0f);
-  CHECK(out[8] == 0.0f && out[12] == 0.0f && out[0] == 0.0f);
-  t[0] = 20;  // first day: only two days to average (itself and the next)
-  m = trendSmooth(t, 0, 35, out);
-  CHECK(out[0] == 10.0f && out[1] == (20.0f + 0 + 0) / 3.0f);
-  t[34] = 40;  // last day: itself and the previous one
-  m = trendSmooth(t, 0, 35, out);
-  CHECK(out[34] == 20.0f);
-  // The smoothed curve is never above the raw maximum and never below 0 (no overshoot from the averaging).
-  bool bounded = true;
-  for (int i = 0; i < m; i++) bounded = bounded && out[i] >= 0.0f && out[i] <= 40.0f;
-  CHECK(bounded);
+  m = trendValues(t, 0, 35, out);
+  CHECK(m == 35 && out[10] == 30.0f && out[9] == 0.0f && out[11] == 0.0f);
+  // Peak yesterday, little today: today is not pulled up by yesterday.
+  t[33] = 63;
+  t[34] = 4;
+  m = trendValues(t, 0, 35, out);
+  CHECK(out[33] == 63.0f && out[34] == 4.0f);
   // `from` selects the days shown (the same days as the calendar): the first days are ignored entirely.
-  m = trendSmooth(t, 7, 35, out);
+  m = trendValues(t, 7, 35, out);
   CHECK(m == 28);
-  CHECK(out[3] == 10.0f);  // day 10 is now index 3
-  m = trendSmooth(t, 34, 35, out);
-  CHECK(m == 1 && out[0] == 40.0f);  // a single value: no neighbours left after `from`
+  CHECK(out[3] == 30.0f);  // day 10 is now index 3
+  m = trendValues(t, 34, 35, out);
+  CHECK(m == 1 && out[0] == 4.0f);
   // Full tolerated window
-  m = trendSmooth(t, 0, 112, out);
+  m = trendValues(t, 0, 112, out);
   CHECK(m == 112);
-  // Flat input stays flat
-  for (int i = 0; i < 35; i++) t[i] = 25;
-  m = trendSmooth(t, 0, 35, out);
-  bool flat = true;
-  for (int i = 0; i < m; i++) flat = flat && out[i] == 25.0f;
-  CHECK(flat);
 
   // White + red only (heat fill): no black pixels, every level; levels get denser (more red).
   using namespace diffuse;

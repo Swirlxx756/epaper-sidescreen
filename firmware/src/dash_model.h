@@ -286,23 +286,16 @@ inline uint8_t heatInk(int level, int x, int y) {
 }
 
 // Trend on the same time axis as the calendar: one value per shown day
-// (days from..n-1), unknown days count as 0, smoothed with a 3-day centred
-// moving average (shorter at the two ends) so the swings are gentle. out[]
-// gets n - from values (0..63); returns the count. The x position of value k
-// is k * (width - 1) / (count - 1) (a single value sits in the middle).
-inline int trendSmooth(const uint8_t* trend, int from, int n, float* out) {
+// (days from..n-1), unknown days count as 0, no averaging (the curve goes
+// through each day's real value, so the peak day reaches the top and today
+// shows what today used). out[] gets n - from values (0..63); returns the
+// count. The x position of value k is k * (width - 1) / (count - 1) (a single
+// value sits in the middle).
+inline int trendValues(const uint8_t* trend, int from, int n, float* out) {
   if (from < 0) from = 0;
   int cnt = n - from;
   if (cnt <= 0) return 0;
-  auto val = [&](int i) { return trend[i] == UNKNOWN ? 0.0f : (float)trend[i]; };
-  for (int k = 0; k < cnt; k++) {
-    int a = from + k - 1, b = from + k + 1;
-    if (a < from) a = from;
-    if (b > n - 1) b = n - 1;
-    float sum = 0;
-    for (int i = a; i <= b; i++) sum += val(i);
-    out[k] = sum / (float)(b - a + 1);
-  }
+  for (int k = 0; k < cnt; k++) out[k] = trend[from + k] == UNKNOWN ? 0.0f : (float)trend[from + k];
   return cnt;
 }
 
