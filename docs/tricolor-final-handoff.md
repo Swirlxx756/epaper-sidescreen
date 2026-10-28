@@ -25,7 +25,7 @@
 | 串口 | `COM3` 仍在系统里，CH343 `1A86:55D3` PnP `Status=OK`；没有主机进程。**没有打开 COM3 验证占用**（本任务只做正常停机，不打开新串口），因此“串口已释放”只按进程证据判断 |
 | 结论 | 主机已退出；没有本任务产生的停止标记；退出原因和串口 close 均无独立日志。不得把这次停机写成“本任务执行了 stop 文件”或“观测到退出码 0” |
 
-核对时只读取了这次停机目标相关的进程信息、P-32 的 host3 日志、runner 参数和 stop 标记，没有读取其他工作树的文档或凭据配置；其余资料和交付都在本任务 cwd。
+核对时读取的是 P-32 工作区的 host3 日志（`.venv/prod-host3.log`）、pid/stop 标记（`.venv/host3.stop.pid`、`host3.stop` 是否存在）和 host_runner 工具代码，只作为本次停机目标的证据；没有读该工作区的文档，也没有读或复制凭据配置。其余资料和交付都在本任务 cwd。
 
 ## 3. 板上最后已知状态和静置规则
 
@@ -99,9 +99,9 @@
 | P-29 安装设置、选端口、受控联调、停止条件 | [tricolor-production-handoff.md](tricolor-production-handoff.md) |
 | 主机参数、退出码、日志和正常停止 | [host/README.md](../host/README.md) |
 | 固件参数、协议和诊断行 | [firmware/README.md](../firmware/README.md) §9 |
+| 黑白屏通用指南和三色入口 | [guide.md](guide.md) |
 
 `firmware/README.md` §9 的参数表和诊断行仍有效，但其中“正式仪表盘实屏待验证”是 P-29 当时的状态；本任务按范围没有改 `firmware/`，当前状态以本交接为准。
-| 黑白屏通用指南和三色入口 | [guide.md](guide.md) |
 
 ## 8. 本任务没有做
 
