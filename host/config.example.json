@@ -14,5 +14,10 @@
   "limits_interval": 180,
   "ccusage_cmd": null,
   "disk": null,
-  "gpu": true
+  "gpu": true,
+  "v2": {
+    "enabled": true,
+    "tm_file": null,
+    "mouse": true
+  }
 }

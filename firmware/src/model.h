@@ -1,6 +1,8 @@
 #pragma once
 #include <Arduino.h>
 
+#include "dash_model.h"
+
 // Everything the dashboard shows, already formatted for display.
 // Missing / null fields are stored as "--" (strings) or -1 (percentages).
 struct Stats {
@@ -20,11 +22,20 @@ struct Stats {
 struct ViewState {
   bool hasData = false;  // false -> boot / waiting screen
   bool online = false;
-  Stats s;
+  Stats s;            // protocol v1 (stats)
+  bool v2 = false;    // true: the last data message was v2 -> draw the v2 dashboard
+  dash::Dash d;       // protocol v2 blocks
 
   // Used to detect "content changed".
   String signature() const {
     if (!hasData) return "boot";
+    if (v2) {
+      char buf[24];
+      uint64_t h = d.signature();
+      snprintf(buf, sizeof(buf), "v2|%c|%08lx%08lx", online ? '1' : '0', (unsigned long)(h >> 32),
+               (unsigned long)(h & 0xFFFFFFFFUL));
+      return String(buf);
+    }
     String sig;
     sig.reserve(160);
     sig += online ? '1' : '0';

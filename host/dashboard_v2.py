@@ -1,0 +1,279 @@
+"""仪表盘 v2 消息构造（纯函数）。契约见 docs/dashboard-v2-protocol.md。
+
+输入 = TmSnapshot（tm_source.py）+ 鼠标读数 + 当前时间，输出 = dash / quota / models /
+heat / mouse 五个 dict。所有数字在这里格式化成字符串，新鲜度、告警判断也在这里；固件只画。
+每条消息编码后（含 `\\n`）保证 ≤ 1024 字节，超了就裁剪。
+"""
+from __future__ import annotations
+
+import json
+import math
+from datetime import datetime, timedelta
+
+from tm_source import TmSnapshot
+
+MAX_LINE = 1024
+HEAT_DAYS = 182
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+MODEL_NAME_MAX = 18  # 固件显示上限；超过的部分固件也会截断，主机先截可省字节
+
+# 新鲜度阈值（秒），见契约「状态字段 st」
+TM_OK_S, TM_STALE_S = 15 * 60, 2 * 3600
+MOUSE_OK_S, MOUSE_STALE_S = 10 * 60, 60 * 60
+
+KINDS = ("dash", "mouse", "quota", "models", "heat")  # 发送顺序
+
+
+# ---------------------------------------------------------------------------
+# 格式化
+# ---------------------------------------------------------------------------
+def fmt_tokens(n) -> str:
+    """3 位有效数字 + K/M/B/T：7_130_000_000 -> '7.13B'，969e6 -> '969M'，45_200 -> '45.2K'。"""
+    n = float(n)
+    if n < 1000:
+        return str(int(n))
+    units = "KMBT"
+    v, i = n / 1000, 0
+    while float(f"{v:.3g}") >= 1000 and i < len(units) - 1:  # 999.6K 先进位成 1000，再换单位
+        v /= 1000
+        i += 1
+    v = float(f"{v:.3g}")
+    return f"{v:.2f}{units[i]}" if v < 10 else f"{v:.1f}{units[i]}" if v < 100 else f"{v:.0f}{units[i]}"
+
+
+def fmt_cost(x) -> str:
+    return f"${float(x):,.2f}"
+
+
+def fmt_countdown(seconds: float) -> str:
+    """1h57m / 5d8h / 42m（向下取整到分钟）。"""
+    minutes = max(0, int(seconds // 60))
+    hours, mins = divmod(minutes, 60)
+    if hours >= 24:
+        return f"{hours // 24}d{hours % 24}h"
+    return f"{hours}h{mins:02d}m" if hours else f"{mins}m"
+
+
+def _aware(now: datetime) -> datetime:
+    return now if now.tzinfo else now.astimezone()
+
+
+def _hhmm(ts: datetime, now: datetime) -> str:
+    return ts.astimezone(now.tzinfo).strftime("%H:%M")
+
+
+def wire_size(msg: dict) -> int:
+    """与 epaper_host.encode 同口径：紧凑 JSON + `\\n`，UTF-8 字节数。"""
+    return len((json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# 新鲜度
+# ---------------------------------------------------------------------------
+def _bucket(age_s: float, ok_s: float, stale_s: float) -> str:
+    return "ok" if age_s <= ok_s else "stale" if age_s <= stale_s else "na"
+
+
+def tm_state(snap: TmSnapshot | None, now: datetime) -> str:
+    if snap is None or snap.observed_at is None:
+        return "na"
+    return _bucket((now - snap.observed_at).total_seconds(), TM_OK_S, TM_STALE_S)
+
+
+def mouse_state(reading, now: datetime) -> str:
+    if reading is None:
+        return "na"
+    status = getattr(reading, "status", "na")
+    if status == "off":
+        return "off"
+    if status != "ok":
+        return "na"
+    at = getattr(reading, "observed_at", None)
+    if at is None:
+        return "na"
+    return _bucket(now.timestamp() - at, MOUSE_OK_S, MOUSE_STALE_S)
+
+
+# ---------------------------------------------------------------------------
+# 超长裁剪
+# ---------------------------------------------------------------------------
+def _shrink_models(msg: dict) -> bool:
+    m = msg.get("m") or []
+    long = [x for x in m if len(x[0]) > MODEL_NAME_MAX]
+    if long:
+        for x in long:
+            x[0] = x[0][:MODEL_NAME_MAX - 1] + "~"
+        return True
+    if m:
+        m.pop()
+        return True
+    return False
+
+
+def _shrink_quota(msg: dict) -> bool:
+    ps = msg.get("p") or []
+    if any(len(p.get("plan", "")) > 8 for p in ps):
+        for p in ps:
+            if len(p.get("plan", "")) > 8:
+                p["plan"] = p["plan"][:7] + "~"
+        return True
+    if any("rst" in it for p in ps for it in p.get("i", [])):
+        for p in ps:
+            for it in p.get("i", []):
+                it.pop("rst", None)
+        return True
+    for p in reversed(ps):  # 先从最后一家删额度项，空了再删整家
+        if p.get("i"):
+            p["i"].pop()
+            return True
+    if ps:
+        ps.pop()
+        return True
+    return False
+
+
+_SHRINKERS = {"models": _shrink_models, "quota": _shrink_quota}
+
+
+def fit(msg: dict, limit: int = MAX_LINE) -> dict:
+    """裁剪到编码后 ≤ limit 字节。能裁的只有 models / quota；其余消息结构固定，不会超。"""
+    shrink = _SHRINKERS.get(msg.get("type"))
+    while wire_size(msg) > limit:
+        if shrink is None or not shrink(msg):
+            raise ValueError(f"{msg.get('type')} message cannot fit in {limit} bytes")
+    return msg
+
+
+# ---------------------------------------------------------------------------
+# 五种消息
+# ---------------------------------------------------------------------------
+def build_dash(snap: TmSnapshot | None, now: datetime) -> dict:
+    now = _aware(now)
+    st = tm_state(snap, now)
+    msg: dict = {"v": 2, "type": "dash", "time": now.strftime("%m-%d %H:%M"), "st": st}
+    if snap is not None and st != "na":
+        msg["total"] = {"tok": fmt_tokens(snap.total_tokens), "cost": fmt_cost(snap.total_cost)}
+        msg["today"] = {"tok": fmt_tokens(snap.today_tokens), "cost": fmt_cost(snap.today_cost)}
+    if snap is not None and snap.observed_at is not None:
+        msg["tm"] = "TM " + _hhmm(snap.observed_at, now)
+    return fit(msg)
+
+
+def _provider_state(p, now: datetime) -> str:
+    if not p.ok or p.updated_at is None:
+        return "na"
+    st = _bucket((now - p.updated_at).total_seconds(), TM_OK_S, TM_STALE_S)
+    return "stale" if st == "ok" and p.stale else st
+
+
+def build_quota(snap: TmSnapshot | None, now: datetime) -> dict:
+    now = _aware(now)
+    st = tm_state(snap, now)
+    msg: dict = {"v": 2, "type": "quota", "st": st}
+    if snap is None or st == "na":
+        return msg
+    out = []
+    for p in snap.quota:
+        entry: dict = {"n": p.name}
+        if p.plan:
+            entry["plan"] = p.plan
+        pst = _provider_state(p, now)
+        if pst != "ok":
+            entry["st"] = pst
+        if pst != "na":
+            if p.bal is not None:
+                entry["bal"] = p.bal
+            else:
+                items = []
+                for it in p.items:
+                    left, rst = it.left, None
+                    if it.resets_at is not None:
+                        remain = (it.resets_at - now).total_seconds()
+                        if remain > 0:
+                            rst = fmt_countdown(remain)
+                        else:  # 重置时刻已过，但还没取得新读数：不假定变回 100
+                            left = None
+                    item: dict = {"l": it.l, "left": left}
+                    if rst is not None:
+                        item["rst"] = rst
+                    items.append(item)
+                entry["i"] = items
+        out.append(entry)
+    msg["p"] = out
+    return fit(msg)
+
+
+def build_models(snap: TmSnapshot | None, now: datetime) -> dict:
+    now = _aware(now)
+    st = tm_state(snap, now)
+    msg: dict = {"v": 2, "type": "models", "st": st}
+    if snap is not None and st != "na":
+        msg["m"] = [[m.name, fmt_tokens(m.tokens), m.pct] for m in snap.models]
+    return fit(msg)
+
+
+def build_heat(snap: TmSnapshot | None, now: datetime) -> dict:
+    now = _aware(now)
+    end = now.date()
+    start = end - timedelta(days=HEAT_DAYS - 1)
+    st = tm_state(snap, now)
+    msg: dict = {"v": 2, "type": "heat", "st": st, "start": start.isoformat(), "end": end.isoformat()}
+    if snap is None or st == "na":
+        return msg
+    vals: list[int | None] = []
+    for i in range(HEAT_DAYS):
+        day = (start + timedelta(days=i)).isoformat()
+        if day in snap.daily:
+            vals.append(snap.daily[day])
+        elif snap.daily_known_from is not None and day >= snap.daily_known_from:
+            vals.append(0)  # 所有设备都已在记录，那天没有记录 = 没用
+        else:
+            vals.append(None)
+    known = [v for v in vals if v is not None]
+    peak = max(known, default=0)
+    d, t = [], []
+    for v in vals:
+        if v is None:
+            d.append("-")
+            t.append("-")
+        elif v <= 0:
+            d.append("0")
+            t.append(B64[0])
+        else:
+            d.append(str(min(5, -(-v * 5 // peak))))  # ceil(v/peak*5)，整数运算避免浮点边界
+            t.append(B64[min(63, math.floor(v * 63 / peak + 0.5))])
+    msg.update(d="".join(d), t="".join(t))
+    if known:
+        msg["peak"] = fmt_tokens(peak)
+    msg["active30"] = sum(1 for v in vals[-30:] if v)
+    return fit(msg)
+
+
+def build_mouse(reading, now: datetime) -> dict:
+    """reading 为 None（鼠标模块不可用）-> st:"na"。字段见 mouse_rapoo.MouseReading。"""
+    now = _aware(now)
+    msg: dict = {"v": 2, "type": "mouse", "st": mouse_state(reading, now)}
+    if reading is None:
+        return msg
+    pct = getattr(reading, "pct", None)
+    if msg["st"] != "na":
+        msg["pct"] = None if pct is None else max(0, min(100, int(pct)))
+        chg = getattr(reading, "charging", None)
+        if chg is not None:
+            msg["chg"] = bool(chg)
+        at = getattr(reading, "observed_at", None)
+        if at is not None:
+            msg["at"] = _hhmm(datetime.fromtimestamp(at, now.tzinfo), now)
+    return fit(msg)
+
+
+BUILDERS = {"dash": build_dash, "quota": build_quota, "models": build_models, "heat": build_heat}
+
+
+def build(kind: str, snap: TmSnapshot | None, reading, now: datetime) -> dict:
+    return build_mouse(reading, now) if kind == "mouse" else BUILDERS[kind](snap, now)
+
+
+def build_all(snap: TmSnapshot | None, reading, now: datetime) -> dict[str, dict]:
+    """五条消息，顺序 dash / mouse / quota / models / heat。"""
+    return {kind: build(kind, snap, reading, now) for kind in KINDS}

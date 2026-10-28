@@ -5,6 +5,7 @@
 #include <U8g2_for_Adafruit_GFX.h>
 
 #include "config.h"
+#include "dashboard_v2.h"
 
 // ---------------------------------------------------------------------
 // Panel driver selection (see config.h)
@@ -253,6 +254,11 @@ static void drawSystem(const Theme& t, const Stats& s, int16_t x, int16_t top, i
 }
 
 static void drawDashboard(const ViewState& v) {
+  // Protocol v2 data -> the v2 screen (400x300 only); v2 needs that size.
+  if (v.v2 && display.width() == dashv2::WIDTH && display.height() == dashv2::HEIGHT) {
+    dashv2::draw(display, u8g2, v.d, v.online, dashv2::Style{ACCENT, EPD_TRICOLOR != 0});
+    return;
+  }
   const Theme& t = theme();
   int16_t w = display.width(), h = display.height();
   drawHeader(t, v);

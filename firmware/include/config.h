@@ -138,8 +138,9 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 #endif
 
 #define FW_NAME    "epaper-sidescreen"
-#define FW_PROTO   "v1"
+#define FW_PROTO   "v2"  // protocol: v1 stats + v2 dashboard blocks
 // Firmware release. Three-colour builds print it before READY as
 // "DIAG fw version=... test_pattern=N" (READY itself is unchanged).
 //   1.1.0  P-29: production three-colour env pinned to v2_old / ry_invert 0
-#define FW_VERSION "1.1.0"
+//   1.2.0  dashboard v2: protocol v2 blocks + new 400x300 screen (READY says v2)
+#define FW_VERSION "1.2.0"

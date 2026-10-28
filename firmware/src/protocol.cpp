@@ -1,0 +1,325 @@
+#include "protocol.h"
+
+#include <ArduinoJson.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+using namespace dash;
+
+// ---------------------------------------------------------------------
+// v1 field conversion: anything missing / null / unparsable -> "--" or -1
+// ---------------------------------------------------------------------
+static String compact(double n) {
+  const char* units[] = {"", "K", "M", "B", "T"};
+  int u = 0;
+  while (fabs(n) >= 1000 && u < 4) {
+    n /= 1000;
+    u++;
+  }
+  return String(n, (u == 0 || n >= 100) ? 0 : 1) + units[u];
+}
+
+// Pre-formatted string as-is, numbers compacted (145900000 -> 145.9M).
+static String fmtText(JsonVariantConst v) {
+  if (v.is<const char*>()) {
+    String s = v.as<const char*>();
+    s.trim();
+    return s.length() ? s : String("--");
+  }
+  if (v.is<double>()) return compact(v.as<double>());
+  return "--";
+}
+
+static String fmtCost(JsonVariantConst v) {
+  if (v.is<double>()) return "$" + String(v.as<double>(), 2);
+  String s = fmtText(v);
+  return (s == "--" || s.startsWith("$")) ? s : "$" + s;
+}
+
+static String fmtMinutes(JsonVariantConst v) {
+  if (!v.is<double>()) return fmtText(v);
+  long m = lround(v.as<double>());
+  if (m < 0) return "--";
+  if (m < 60) return String(m) + "m";
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%ldh%02ldm", m / 60, m % 60);
+  return buf;
+}
+
+static String fmtTemp(JsonVariantConst v) {
+  if (v.is<double>()) return String(lround(v.as<double>())) + "\xC2\xB0" "C";  // °C
+  return fmtText(v);
+}
+
+static int toPct(JsonVariantConst v) {
+  double d;
+  if (v.is<double>()) {
+    d = v.as<double>();
+  } else if (v.is<const char*>()) {
+    const char* s = v.as<const char*>();
+    char* end;
+    d = strtod(s, &end);
+    if (end == s) return -1;
+  } else {
+    return -1;
+  }
+  return constrain((int)lround(d), 0, 100);
+}
+
+static void parseStats(JsonObjectConst o, Stats& s) {
+  s.time = fmtText(o["time"]);
+  s.cpu = toPct(o["cpu"]);
+  s.mem = toPct(o["mem"]);
+  s.disk = toPct(o["disk"]);
+  s.netUp = fmtText(o["net_up"]);
+  s.netDown = fmtText(o["net_down"]);
+  s.hasGpu = !o["gpu"].isNull() || !o["gpu_temp"].isNull();
+  s.gpu = toPct(o["gpu"]);
+  s.gpuTemp = fmtTemp(o["gpu_temp"]);
+
+  JsonObjectConst tok = o["tok"];  // null object if missing -> all "--"
+  s.blockTokens = fmtText(tok["block_tokens"]);
+  s.blockCost = fmtCost(tok["block_cost"]);
+  s.burn = fmtText(tok["burn_tpm"]);
+  s.remain = fmtMinutes(tok["remain_min"]);
+  s.todayTokens = fmtText(tok["today_tokens"]);
+  s.todayCost = fmtCost(tok["today_cost"]);
+}
+
+// ---------------------------------------------------------------------
+// v2 blocks. Each parser fills a private copy and only returns true when the
+// whole message was valid, so a bad message never half-updates the view.
+// ---------------------------------------------------------------------
+static bool fail(HandleResult& r, const char* code, const char* field = nullptr) {
+  if (field)
+    snprintf(r.err, sizeof(r.err), "%s %s", code, field);
+  else
+    snprintf(r.err, sizeof(r.err), "%s", code);
+  return false;
+}
+
+static void getStr(JsonVariantConst v, char* dst, size_t cap) {
+  setStr(dst, cap, v.is<const char*>() ? v.as<const char*>() : "");
+}
+
+// 0..100, anything else (null, missing, text) -> -1.
+static int8_t getPct8(JsonVariantConst v) {
+  if (!v.is<double>()) return -1;
+  return (int8_t)constrain((int)lround(v.as<double>()), 0, 100);
+}
+
+// st: missing = ok.
+static bool parseSt(JsonObjectConst o, St& st, HandleResult& r) {
+  JsonVariantConst v = o["st"];
+  st = ST_OK;
+  if (v.isNull()) return true;
+  const char* s = v.is<const char*>() ? v.as<const char*>() : "";
+  if (strcmp(s, "ok") == 0) st = ST_OK;
+  else if (strcmp(s, "stale") == 0) st = ST_STALE;
+  else if (strcmp(s, "na") == 0) st = ST_NA;
+  else if (strcmp(s, "off") == 0) st = ST_OFF;
+  else return fail(r, "bad_field", "st");
+  return true;
+}
+
+static bool parseDash(JsonObjectConst o, Top& t, HandleResult& r) {
+  t = Top();
+  t.got = true;
+  if (!parseSt(o, t.st, r)) return false;
+  if (t.st == ST_NA) return true;  // stored empty: nothing stale is shown
+  getStr(o["time"], t.time, sizeof(t.time));
+  getStr(o["total"]["tok"], t.totalTok, sizeof(t.totalTok));
+  getStr(o["total"]["cost"], t.totalCost, sizeof(t.totalCost));
+  getStr(o["today"]["tok"], t.todayTok, sizeof(t.todayTok));
+  getStr(o["today"]["cost"], t.todayCost, sizeof(t.todayCost));
+  getStr(o["tm"], t.tm, sizeof(t.tm));
+  return true;
+}
+
+static bool parseQuota(JsonObjectConst o, Quota& q, HandleResult& r) {
+  q = Quota();
+  q.got = true;
+  if (!parseSt(o, q.st, r)) return false;
+  if (q.st == ST_NA) return true;
+  JsonVariantConst pv = o["p"];
+  if (pv.isNull()) return fail(r, "missing_field", "p");
+  if (!pv.is<JsonArrayConst>()) return fail(r, "bad_field", "p");
+  for (JsonVariantConst e : pv.as<JsonArrayConst>()) {
+    if (q.n >= MAX_PROVIDERS) break;  // extra providers are ignored
+    if (!e.is<JsonObjectConst>()) return fail(r, "bad_field", "p");
+    JsonObjectConst po = e.as<JsonObjectConst>();
+    QProvider& p = q.p[q.n++];
+    if (!parseSt(po, p.st, r)) return false;
+    getStr(po["n"], p.name, sizeof(p.name));
+    getStr(po["plan"], p.plan, sizeof(p.plan));
+    if (p.st == ST_NA) continue;
+    getStr(po["bal"], p.bal, sizeof(p.bal));
+    JsonVariantConst iv = po["i"];
+    if (!iv.isNull() && !iv.is<JsonArrayConst>()) return fail(r, "bad_field", "i");
+    for (JsonVariantConst ie : iv.as<JsonArrayConst>()) {
+      if (p.nItems >= MAX_ITEMS) break;
+      if (!ie.is<JsonObjectConst>()) return fail(r, "bad_field", "i");
+      JsonObjectConst io = ie.as<JsonObjectConst>();
+      QItem& it = p.items[p.nItems++];
+      getStr(io["l"], it.label, sizeof(it.label));
+      it.left = getPct8(io["left"]);
+      getStr(io["rst"], it.reset, sizeof(it.reset));
+    }
+  }
+  return true;
+}
+
+static bool parseModels(JsonObjectConst o, Models& m, HandleResult& r) {
+  m = Models();
+  m.got = true;
+  if (!parseSt(o, m.st, r)) return false;
+  if (m.st == ST_NA) return true;
+  JsonVariantConst mv = o["m"];
+  if (mv.isNull()) return fail(r, "missing_field", "m");
+  if (!mv.is<JsonArrayConst>()) return fail(r, "bad_field", "m");
+  for (JsonVariantConst e : mv.as<JsonArrayConst>()) {
+    if (m.n >= MAX_MODELS) break;
+    if (!e.is<JsonArrayConst>()) return fail(r, "bad_field", "m");
+    JsonArrayConst row = e.as<JsonArrayConst>();
+    ModelRow& mr = m.m[m.n++];
+    JsonVariantConst name = row[0];
+    setModelName(mr.name, sizeof(mr.name), name.is<const char*>() ? name.as<const char*>() : "");
+    getStr(row[1], mr.tok, sizeof(mr.tok));
+    mr.pct = getPct8(row[2]);
+  }
+  return true;
+}
+
+static bool parseHeat(JsonObjectConst o, Heat& h, HandleResult& r) {
+  h = Heat();
+  h.got = true;
+  if (!parseSt(o, h.st, r)) return false;
+  if (h.st == ST_NA) return true;
+
+  JsonVariantConst dv = o["d"], tv = o["t"];
+  if (dv.isNull() && tv.isNull()) return fail(r, "missing_field", "d");
+  if (!dv.isNull()) {
+    const char* s = dv.is<const char*>() ? dv.as<const char*>() : nullptr;
+    if (!s || strlen(s) != (size_t)HEAT_DAYS) return fail(r, "bad_field", "d");
+    for (int i = 0; i < HEAT_DAYS; i++) {
+      uint8_t c = decodeHeat(s[i]);
+      if (c == BAD_CHAR) return fail(r, "bad_field", "d");
+      h.days[i] = c;
+    }
+    h.hasDays = true;
+  }
+  if (!tv.isNull()) {
+    const char* s = tv.is<const char*>() ? tv.as<const char*>() : nullptr;
+    if (!s || strlen(s) != (size_t)HEAT_DAYS) return fail(r, "bad_field", "t");
+    for (int i = 0; i < HEAT_DAYS; i++) {
+      uint8_t c = decodeTrend(s[i]);
+      if (c == BAD_CHAR) return fail(r, "bad_field", "t");
+      h.trend[i] = c;
+    }
+    h.hasTrend = true;
+  }
+  h.start = parseYmd(o["start"].is<const char*>() ? o["start"].as<const char*>() : "");
+  h.end = parseYmd(o["end"].is<const char*>() ? o["end"].as<const char*>() : "");
+  if (!h.end.valid()) h.end = addDays(h.start, HEAT_DAYS - 1);
+  getStr(o["peak"], h.peak, sizeof(h.peak));
+  JsonVariantConst av = o["active30"];
+  h.active30 = av.is<double>() ? (int16_t)constrain((int)lround(av.as<double>()), 0, 999) : -1;
+  return true;
+}
+
+static bool parseMouse(JsonObjectConst o, Mouse& m, HandleResult& r) {
+  m = Mouse();
+  m.got = true;
+  if (!parseSt(o, m.st, r)) return false;
+  if (m.st == ST_NA || m.st == ST_OFF) return true;  // no battery value to show
+  m.pct = getPct8(o["pct"]);
+  m.chg = o["chg"].is<bool>() && o["chg"].as<bool>();
+  getStr(o["at"], m.at, sizeof(m.at));
+  return true;
+}
+
+// ---------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------
+HandleResult tooLongResult() {
+  HandleResult r;
+  fail(r, "too_long");
+  return r;
+}
+
+HandleResult handleLine(ViewState& view, const char* line, size_t len) {
+  HandleResult r;
+  if (len == 0) {  // ignore blank lines
+    r.blank = true;
+    return r;
+  }
+  if (len > PROTO_MAX_LINE_LEN) return tooLongResult();
+
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, line, len);
+  if (err) {
+    snprintf(r.err, sizeof(r.err), "bad_json %s", err.c_str());
+    return r;
+  }
+  if (!doc.is<JsonObject>()) {
+    fail(r, "not_object");
+    return r;
+  }
+  JsonObjectConst root = doc.as<JsonObjectConst>();
+
+  // "v" missing is treated as 1 (old hosts). Only 1 and 2 exist.
+  int ver = 1;
+  JsonVariantConst vv = root["v"];
+  if (!vv.isNull()) {
+    if (!vv.is<int>() || (vv.as<int>() != 1 && vv.as<int>() != 2)) {
+      fail(r, "bad_version");
+      return r;
+    }
+    ver = vv.as<int>();
+  }
+  const char* type = root["type"].is<const char*>() ? root["type"].as<const char*>() : nullptr;
+  if (!type) {
+    fail(r, "missing_type");
+    return r;
+  }
+
+  bool ok = true;
+  if (strcmp(type, "ping") == 0) {
+    // heartbeat only, either version
+  } else if (strcmp(type, "full_refresh") == 0) {
+    r.forceFull = true;
+  } else if (strcmp(type, "stats") == 0) {
+    if (ver != 1) return fail(r, "bad_version"), r;
+    parseStats(root, view.s);
+    view.hasData = true;
+    view.v2 = false;  // back to the v1 screen
+  } else if (strcmp(type, "dash") == 0 || strcmp(type, "quota") == 0 || strcmp(type, "models") == 0 ||
+             strcmp(type, "heat") == 0 || strcmp(type, "mouse") == 0) {
+    if (ver != 2) return fail(r, "bad_version"), r;
+    if (strcmp(type, "dash") == 0) {
+      Top t;
+      if ((ok = parseDash(root, t, r))) view.d.top = t;
+    } else if (strcmp(type, "quota") == 0) {
+      Quota q;
+      if ((ok = parseQuota(root, q, r))) view.d.quota = q;
+    } else if (strcmp(type, "models") == 0) {
+      Models m;
+      if ((ok = parseModels(root, m, r))) view.d.models = m;
+    } else if (strcmp(type, "heat") == 0) {
+      Heat h;
+      if ((ok = parseHeat(root, h, r))) view.d.heat = h;
+    } else {
+      Mouse m;
+      if ((ok = parseMouse(root, m, r))) view.d.mouse = m;
+    }
+    if (!ok) return r;
+    view.hasData = true;
+    view.v2 = true;
+  } else {
+    fail(r, "unknown_type");
+    return r;
+  }
+  r.ok = true;
+  return r;
+}

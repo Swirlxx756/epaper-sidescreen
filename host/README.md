@@ -1,6 +1,6 @@
 # 墨水屏副屏 · 电脑端程序
 
-Windows 上运行的 Python 程序。它每 10 秒采集一次系统状态（CPU、内存、磁盘、网速、NVIDIA GPU）和 AI token 用量（默认通过 tokscale 获取，也可以改用 ccusage），然后按协议 v1 通过 USB 串口发送给 ESP32。协议说明见 `firmware/README.md` 第 6 节。
+Windows 上运行的 Python 程序。它每 10 秒采集一次系统状态（CPU、内存、磁盘、网速、NVIDIA GPU）和 AI token 用量（默认通过 tokscale 获取，也可以改用 ccusage），然后按协议 v1 通过 USB 串口发送给 ESP32。协议说明见 `firmware/README.md` 第 6 节。固件是 v2 时，程序改发仪表盘 v2 消息，见第 8 节。
 
 ## 1. 安装
 
@@ -95,6 +95,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 | `ccusage_cmd` | `null` | ccusage 的路径。`null` 表示在 PATH 里查找 `ccusage.cmd` |
 | `disk` | `null` | 统计哪个盘的占用率，例如 `"D:\\"`。`null` 表示系统盘 |
 | `gpu` | `true` | 是否调用 `nvidia-smi` |
+| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse` |
 
 ## 4. 发送的数据
 
@@ -176,3 +177,54 @@ python -m unittest discover -s host/tests -v
 测试使用模拟串口，覆盖长刷新期间持续应答、无回应、乱码/ERR、读写断连、恢复与资源回收、原入口 dry-run 的真实系统采集格式，以及 `dashboard_demo.py` 的固定示例。测试不打开真实设备、不安装驱动、不烧录。软件通过不代表实屏通过。
 
 三色屏的实物联调（选 COM、等待、抓日志、断线恢复、停止条件）按 [联调交接](../docs/tricolor-production-handoff.md) 执行。`OK`/`refresh done` 都不代表画面通过。
+
+## 8. 仪表盘 v2（固件是 v2 时）
+
+协议见 [dashboard-v2-protocol.md](../docs/dashboard-v2-protocol.md)。v2 的数据**不再调用 tokscale / ccusage / psutil**，只读 Token Monitor 写在本机的文件：
+
+```
+%APPDATA%\Token Monitor\hub-devices.json
+```
+
+Token Monitor 是 Hub，大约每分钟把两台电脑的数据写进这个文件。本程序只读，不改它。文件正在被写、读到半截时，会沿用上一次读好的数据（日志里记一条警告）。文件换了路径，在 config 里写 `v2.tm_file`。
+
+### 怎么运行
+
+正常运行不用改：`python epaper_host.py --port COM5`。连上后程序自己判断固件版本：
+
+- 固件打印 `READY ... v2 ...`，或者对主机发的 v2 `ping` 回 `OK`：走 v2。
+- 固件只有 v1 的 `READY`，或者对 v2 消息回 `ERR bad_version`：走原来的 v1 `stats`，行为和以前一样。
+- 板子一直不回应：和以前一样发 v1 `stats`，只告警。
+
+不想用 v2 时，在 config 里写 `"v2": {"enabled": false}`。
+
+`--once` 默认仍然发 v1。要发一轮 v2 就加 `--v2`：`python epaper_host.py --once --v2 --port COM5`。`--v2` 也可以不加 `--once`，表示不判断版本、一直用 v2。
+
+不开串口，只看五条消息长什么样：
+
+```bat
+python epaper_host.py --dry-run-v2
+```
+
+JSON 一行一条打印在 stdout（顺序 `dash`、`mouse`、`quota`、`models`、`heat`），每条的字节数写在 stderr。这个命令不打开鼠标接收器，所以 `mouse` 一条总是 `"st":"na"`。读不到文件时返回 1。
+
+### 数据从哪来
+
+| 消息 | 内容 | 来源 |
+|---|---|---|
+| `dash` | 总量、今日、顶栏时间 | 所有设备 `allTime` / `today` 相加。某台设备的「今天」已过期（没同步、跨天了），不计入今日 |
+| `quota` | Claude、Codex、Antigrav、DeepSeek 的剩余额度和重置倒计时 | 每家取各设备里 `status=ok` 且 `updatedAt` 最新的一条。Antigravity 按模型组分，5 小时和周窗口只留剩得更少的。重置时间已过但还没有新读数，显示 `--`，不会假设变回 100% |
+| `models` | 前 5 个模型和占比 | 所有设备 `allTime.models` 相加 |
+| `heat` | 最近 182 天热图和趋势 | 所有设备 `history.daily` 按日期相加。所有设备都开始记录之后没有记录的日子算 0，之前没有记录的日子是未知（屏幕上画斜线） |
+| `mouse` | 鼠标电量 | `mouse_rapoo.py`。模块不存在或出错时发 `"st":"na"` |
+
+数据新鲜度：设备 `updatedAt` 距今 15 分钟内正常，15 分钟到 2 小时显示 `STALE`，超过 2 小时或读不到显示 `--`。鼠标是 10 分钟 / 1 小时。
+
+### 多久发一次
+
+- 每 10 秒检查 `dash` 和 `mouse`；`quota`、`models`、`heat` 每 60 秒检查一次。
+- 内容和上次发出去的一样就不重发。顶栏时间每分钟变一次，所以 `dash` 大约每分钟发一次。
+- 超过 30 秒什么都没发，就发一条 v2 `ping` 保活。
+- 每条发出后等板子回 `OK`（最多 2 秒）再发下一条；没等到就先停，没发的下一轮补。
+- 重连后所有消息重新发一遍。
+

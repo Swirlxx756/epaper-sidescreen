@@ -4,9 +4,14 @@
 Collects system stats + AI token usage (via tokscale or ccusage) and pushes one
 protocol-v1 JSON line over USB serial every N seconds.
 
+With v2 firmware (READY ... v2, or the board accepts a v2 ping) it instead pushes the
+dashboard-v2 blocks (dash/mouse/quota/models/heat) built from Token Monitor's local
+Hub file; see docs/dashboard-v2-protocol.md. v1 firmware keeps the v1 stats path.
+
   python epaper_host.py                 # auto-detect port, run forever
   python epaper_host.py --port COM5     # fixed port
   python epaper_host.py --dry-run --once
+  python epaper_host.py --dry-run-v2    # print the five v2 messages, no serial
   python epaper_host.py --list-ports
 """
 from __future__ import annotations
@@ -23,6 +28,9 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+
+import dashboard_v2
+import tm_source
 
 try:
     import serial
@@ -52,6 +60,13 @@ DEFAULT_CONFIG = {
     "ccusage_cmd": None,       # null = find ccusage(.cmd) on PATH
     "disk": None,              # null = system drive
     "gpu": True,               # query nvidia-smi if available
+    "v2": None,                # dashboard-v2 options, merged over DEFAULT_V2 (see load_config)
+}
+
+DEFAULT_V2 = {
+    "enabled": True,           # false = never probe/use v2, always v1 stats
+    "tm_file": None,           # null = %APPDATA%\Token Monitor\hub-devices.json
+    "mouse": True,             # read the mouse battery via mouse_rapoo.py
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -398,8 +413,146 @@ def build_stats(sysc: SystemCollector, tokc: TokenCollector) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Dashboard v2 (Token Monitor Hub file + mouse battery)
+# ---------------------------------------------------------------------------
+V2_EVAL_INTERVAL = {"dash": 0.0, "mouse": 0.0, "quota": 60.0, "models": 60.0, "heat": 60.0}
+V2_KEEPALIVE = 30.0   # ping when nothing else was sent for this long (< 60 s)
+V2_ACK_WAIT = 2.0     # after each line, wait this long for OK/ERR before the next one
+
+
+def v2_options(cfg: dict) -> dict:
+    given = cfg.get("v2") or {}
+    return {**DEFAULT_V2, **{k: v for k, v in given.items() if not k.startswith("_")}}
+
+
+def load_mouse_source():
+    """A started mouse_rapoo.RapooMouse (snapshot() -> MouseReading) or None. Any import or start
+    failure just means the mouse message reports st:"na"; the host keeps running."""
+    try:
+        import mouse_rapoo
+        factory = getattr(mouse_rapoo, "RapooMouse", None)
+        if factory is None:
+            return mouse_rapoo if callable(getattr(mouse_rapoo, "snapshot", None)) else None
+        src = factory()
+        src.start()
+        return src
+    except Exception as e:  # noqa: BLE001 - optional component, never break the host
+        log.info("mouse module unavailable (mouse will report na): %s", e)
+        return None
+
+
+class V2Pusher:
+    """Decides which v2 messages are due. Cadence: dash+mouse every tick, quota/models/heat
+    every 60 s; a message identical to the last one sent is skipped (keepalive ping instead)."""
+
+    def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None):
+        self.tm = tm
+        self.mouse = mouse           # object with snapshot(), or None
+        self._mouse_factory = mouse_factory  # called once, on first use (so v1 runs never touch HID)
+        self.reset()
+
+    def close(self) -> None:
+        stop = getattr(self.mouse, "stop", None)
+        if callable(stop):
+            stop()
+
+    def reset(self) -> None:
+        """New connection: forget what the firmware has been sent."""
+        self._last: dict[str, dict] = {}
+        self._next_eval: dict[str, float] = {}
+        self._last_send = float("-inf")
+
+    def mouse_reading(self):
+        if self.mouse is None and self._mouse_factory is not None:
+            factory, self._mouse_factory = self._mouse_factory, None
+            self.mouse = factory()
+        if self.mouse is None:
+            return None
+        try:
+            return self.mouse.snapshot()
+        except Exception as e:  # noqa: BLE001
+            log.warning("mouse snapshot failed: %s", e)
+            return None
+
+    def due(self, mono: float, now: datetime) -> list[tuple[str, dict]]:
+        snap = self.tm.snapshot(now)
+        reading = None
+        out = []
+        for kind in dashboard_v2.KINDS:
+            if mono < self._next_eval.get(kind, float("-inf")):
+                continue
+            if kind == "mouse":
+                reading = self.mouse_reading()
+            try:
+                msg = dashboard_v2.build(kind, snap, reading, now)
+            except ValueError as e:
+                log.error("v2 %s message skipped: %s", kind, e)
+                self._next_eval[kind] = mono + max(V2_EVAL_INTERVAL[kind], 10.0)
+                continue
+            if msg == self._last.get(kind):
+                self._next_eval[kind] = mono + V2_EVAL_INTERVAL[kind]
+            else:
+                out.append((kind, msg))
+        return out
+
+    def mark_sent(self, kind: str, msg: dict, mono: float) -> None:
+        self._last[kind] = msg
+        self._next_eval[kind] = mono + V2_EVAL_INTERVAL[kind]
+        self._last_send = mono
+
+    def keepalive_due(self, mono: float) -> bool:
+        return mono - self._last_send >= V2_KEEPALIVE
+
+
+def push_v2(link: "Link", pusher: V2Pusher, mono: float, now: datetime) -> int:
+    """Send whatever is due, one line at a time (wait for the board's reply in between so a
+    busy board is not flooded); an unanswered line ends this round, the rest retries next tick."""
+    sent = 0
+    for kind, msg in pusher.due(mono, now):
+        before = link.ack_count
+        if not link.send(msg):
+            break
+        pusher.mark_sent(kind, msg, mono)
+        sent += 1
+        if not link.wait_ack(before, V2_ACK_WAIT):
+            break
+    if not sent and pusher.keepalive_due(mono) and link.send({"v": 2, "type": "ping"}):
+        pusher._last_send = mono
+    return sent
+
+
+def cmd_dry_run_v2(cfg: dict) -> int:
+    """Print the five v2 messages built from the real Token Monitor file (no serial, and the
+    mouse receiver is not opened: the mouse message is built from "no reading", st:"na")."""
+    v2 = v2_options(cfg)
+    source = tm_source.TmSource(v2["tm_file"])
+    now = datetime.now().astimezone()
+    snap = source.snapshot(now)
+    if snap is None:
+        log.error("cannot read Token Monitor file %s: %s", source.path, source.last_error)
+    for kind, msg in dashboard_v2.build_all(snap, None, now).items():
+        data = encode(msg)
+        out = getattr(sys.stdout, "buffer", None)  # raw UTF-8 regardless of the console code page
+        if out is not None:
+            out.write(data)
+            out.flush()
+        else:
+            print(data.decode("utf-8"), end="", flush=True)
+        log.info("v2 %-6s %4d bytes", kind, len(data))
+    return 0 if snap is not None else 1
+
+
+# ---------------------------------------------------------------------------
 # Serial
 # ---------------------------------------------------------------------------
+def parse_ready_proto(line: str) -> str | None:
+    """'READY epaper-sidescreen v2 GDEY042T81 400x300' -> 'v2' (v1 / unknown -> 'v1' / None)."""
+    parts = line.split()
+    if len(parts) < 3 or not parts[2].startswith("v") or not parts[2][1:].isdigit():
+        return None
+    return "v2" if int(parts[2][1:]) >= 2 else "v1"
+
+
 def describe_port(p) -> str:
     vid = f"{p.vid:04X}" if p.vid is not None else "----"
     pid = f"{p.pid:04X}" if p.pid is not None else "----"
@@ -431,12 +584,16 @@ class Link:
         self._reader = None
         self._stop_rx = threading.Event()
         self._failed = threading.Event()
-        self._state = threading.Lock()
+        self._state = threading.Condition()  # also wakes wait_* when the reader sees a reply
         self.opened_at = 0.0
         self.last_response = None
         self.ok_count = 0
         self.err_count = 0
         self._next_warning = 0.0
+        self.ready_proto = None   # "v1"/"v2" from the firmware's READY line, if seen
+        self.proto = None         # negotiated: "v1"/"v2"; None = not decided yet
+        self.last_err = ""
+        self._next_probe = 0.0
 
     @property
     def connected(self) -> bool:
@@ -476,6 +633,9 @@ class Link:
             self.last_response = None
             self.ok_count = self.err_count = 0
             self._next_warning = self.opened_at + self.handshake_timeout
+            self.ready_proto = self.proto = None
+            self.last_err = ""
+            self._next_probe = 0.0
         log.info("serial port opened: %s @ %d; protocol response pending; display unverified", port, self.baud)
         self._reader = threading.Thread(target=self._read_loop, args=(s,), daemon=True, name="serial-rx")
         self._reader.start()
@@ -490,6 +650,11 @@ class Link:
                 self._next_warning = self.last_response + self.response_timeout
                 self.ok_count += kind == "OK"
                 self.err_count += kind == "ERR"
+                if kind == "ERR":
+                    self.last_err = line
+                elif kind == "READY":
+                    self.ready_proto = parse_ready_proto(line)
+                self._state.notify_all()
             if first:
                 log.info("protocol response received; display remains unverified")
             if kind == "ERR":
@@ -539,6 +704,56 @@ class Link:
         log.warning("%s; check selected port, baud, firmware or long refresh. "
                     "Continuing stats without reset/reopen; display unverified",
                     "handshake deadline: no READY/OK/ERR" if initial else "protocol response timeout")
+
+    @property
+    def has_response(self) -> bool:
+        return self.last_response is not None
+
+    @property
+    def ack_count(self) -> int:
+        with self._state:
+            return self.ok_count + self.err_count
+
+    def wait_handshake(self, timeout: float) -> bool:
+        """Wait (without sleeping in a loop) for the first READY/OK/ERR after open."""
+        with self._state:
+            return self._state.wait_for(lambda: self.last_response is not None, timeout)
+
+    def wait_ack(self, before: int, timeout: float) -> bool:
+        """Wait until more replies than `before` (ack_count) have arrived."""
+        with self._state:
+            return self._state.wait_for(lambda: self.ok_count + self.err_count > before, timeout)
+
+    def negotiate(self, probe_timeout=3.0, retry=15.0) -> str | None:
+        """Decide v1/v2 for this connection. None = undecided (no reply yet, or the v2 probe went
+        unanswered; it is retried every `retry` seconds)."""
+        if self.proto or not self.connected:
+            return self.proto
+        with self._state:
+            ready, responded = self.ready_proto, self.last_response is not None
+        if ready:
+            self.proto = ready
+        elif responded and time.monotonic() >= self._next_probe:
+            self.proto = self._probe_v2(probe_timeout)
+            if self.proto is None:
+                self._next_probe = time.monotonic() + retry
+        if self.proto:
+            log.info("firmware protocol: %s", self.proto)
+        return self.proto
+
+    def _probe_v2(self, timeout) -> str | None:
+        """Send a v2 ping: OK -> v2, ERR bad_version -> v1, anything else -> undecided."""
+        with self._state:
+            ok0, err0 = self.ok_count, self.err_count
+        if not self.send({"v": 2, "type": "ping"}):
+            return None
+        with self._state:
+            self._state.wait_for(lambda: self.ok_count > ok0 or self.err_count > err0, timeout)
+            if self.ok_count > ok0:
+                return "v2"
+            if self.err_count > err0 and "bad_version" in self.last_err:
+                return "v1"
+        return None
 
     def wait_response(self, timeout, *, after_ok=None) -> bool:
         deadline = time.monotonic() + timeout
@@ -626,6 +841,10 @@ def main(argv=None) -> int:
     ap.add_argument("--config", type=Path, help="config JSON (default: config.json next to this script)")
     ap.add_argument("--dry-run", action="store_true", help="don't open serial, print JSON to stdout")
     ap.add_argument("--once", action="store_true", help="send a single update and exit")
+    ap.add_argument("--dry-run-v2", action="store_true",
+                    help="don't open serial; print the five dashboard-v2 messages built from the Token Monitor file")
+    ap.add_argument("--v2", action="store_true",
+                    help="skip v1/v2 detection and use v2 (with --once: send one v2 round and exit)")
     ap.add_argument("--list-ports", action="store_true", help="list serial ports and exit")
     ap.add_argument("--log", type=Path, help="also write the log to this file")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
@@ -659,42 +878,80 @@ def main(argv=None) -> int:
     port = args.port or cfg["port"]
     interval = max(1.0, float(args.interval or cfg["interval"]))
 
+    if args.dry_run_v2:
+        return cmd_dry_run_v2(cfg)
     if not args.dry_run and serial is None:
         log.error("pyserial is not installed: pip install -r requirements.txt")
         return 1
 
-    sysc = SystemCollector(cfg["disk"], cfg["gpu"])
-    tok_interval, tok_timeout = float(cfg["token_interval"]), float(cfg["token_timeout"])
     source = str(cfg["token_source"]).lower()
-    if source == "ccusage":
-        tokc: TokenCollector = CcusageSource(cfg["ccusage_cmd"], tok_interval, tok_timeout)
-    elif source == "tokscale":
-        tokc = TokscaleSource(cfg["tokscale_cmd"], tok_interval, tok_timeout,
-                              cfg["tokscale_clients"], float(cfg["limits_interval"]))
-    else:
+    if source not in ("tokscale", "ccusage"):
         log.error('token_source must be "tokscale" or "ccusage", got %r', cfg["token_source"])
         return 1
-    tokc.start()
-    log.info("token source: %s (%s)", tokc.source, tokc.cmd)
+    tok_interval, tok_timeout = float(cfg["token_interval"]), float(cfg["token_timeout"])
+    v2 = v2_options(cfg)
+    use_v2 = (bool(v2["enabled"]) or args.v2) and not args.dry_run
+
+    class V1Stack:
+        """System + token collectors for the v1 stats path (psutil, tokscale/ccusage)."""
+
+        def __init__(self):
+            self.sysc = SystemCollector(cfg["disk"], cfg["gpu"])
+            if source == "ccusage":
+                self.tokc: TokenCollector = CcusageSource(cfg["ccusage_cmd"], tok_interval, tok_timeout)
+            else:
+                self.tokc = TokscaleSource(cfg["tokscale_cmd"], tok_interval, tok_timeout,
+                                           cfg["tokscale_clients"], float(cfg["limits_interval"]))
+            self.tokc.start()
+            log.info("token source: %s (%s)", self.tokc.source, self.tokc.cmd)
+
+        def stats(self) -> dict:
+            return build_stats(self.sysc, self.tokc)
+
+    # v2 never needs them, so with serial + continuous they are created on the first v1 tick;
+    # --once and the dry runs keep the original eager behaviour.
+    lazy_v1 = use_v2 and not args.once and not args.v2
+    v1: V1Stack | None = None
+    pusher = V2Pusher(tm_source.TmSource(v2["tm_file"]),
+                      mouse_factory=load_mouse_source if v2["mouse"] else None) if use_v2 else None
     link = None
     next_retry = 0.0
+    session = None  # link.opened_at of the connection the pusher state belongs to
     try:
-        if args.once:
-            log.info("waiting for first token snapshot (up to %.0fs); Ctrl+C to exit", tok_timeout * 3 + 5)
-            tokc.wait_first(tok_timeout * 3 + 5)
-            time.sleep(1.0)
+        if not (args.v2 and not args.dry_run):
+            if not lazy_v1:
+                v1 = V1Stack()
+            if args.once:
+                log.info("waiting for first token snapshot (up to %.0fs); Ctrl+C to exit", tok_timeout * 3 + 5)
+                v1.tokc.wait_first(tok_timeout * 3 + 5)
+                time.sleep(1.0)
         if not args.dry_run:
             link = Link(port, baud, float(cfg["handshake_timeout"]),
                         float(cfg["response_timeout"]))
         while True:
             t0 = time.monotonic()
-            msg = build_stats(sysc, tokc)
+            msg = v1.stats() if v1 is not None and (link is None or args.once) else None
             if link is None:
                 print(encode(msg).decode("utf-8"), end="", flush=True)
             else:
                 if not link.connected and t0 >= next_retry:
                     link.connect()
                     next_retry = time.monotonic() + max(5.0, float(cfg["reconnect_interval"]))
+                    if use_v2 and not args.once and not args.v2 and link.connected:
+                        link.wait_handshake(2.0)  # READY/OK tell us v1 or v2 before the first data line
+                if args.once and args.v2:
+                    if not link.wait_response(link.handshake_timeout, after_ok=0):
+                        log.error("no handshake response; port open alone is not protocol success")
+                        return 2
+                    with link._state:
+                        baseline = link.ok_count
+                    sent = push_v2(link, pusher, t0, datetime.now().astimezone())
+                    with link._state:
+                        acked = link.ok_count - baseline
+                    if sent < len(dashboard_v2.KINDS) or acked < sent or link.err_count:
+                        log.error("v2 receipt not confirmed (timeout, ERR or disconnect); display unverified")
+                        return 2
+                    return 0
                 if args.once:
                     if not link.wait_response(link.handshake_timeout, after_ok=0):
                         log.error("no handshake response; port open alone is not protocol success")
@@ -706,7 +963,18 @@ def main(argv=None) -> int:
                         log.error("stats receipt not confirmed (timeout, ERR or disconnect); display unverified")
                         return 2
                 else:
-                    link.send(msg)
+                    if use_v2 and link.connected and session != link.opened_at:
+                        session = link.opened_at
+                        pusher.reset()
+                    proto = ("v2" if args.v2 else link.negotiate()) if use_v2 else "v1"
+                    if proto == "v2":
+                        push_v2(link, pusher, t0, datetime.now().astimezone())
+                    elif proto == "v1" or not link.has_response:
+                        # v1 firmware, or a board that has not answered anything (original behaviour)
+                        if v1 is None:
+                            v1 = V1Stack()
+                        link.send(v1.stats())
+                    # else: replied to the first ping but the v2 probe is still pending - hold stats
                     link.diagnose()
             if args.once:
                 return 0
@@ -715,7 +983,10 @@ def main(argv=None) -> int:
         log.info("bye")
         return 130 if args.once else 0
     finally:
-        tokc.stop()
+        if v1 is not None:
+            v1.tokc.stop()
+        if pusher is not None:
+            pusher.close()
         if link is not None:
             link.close()
 

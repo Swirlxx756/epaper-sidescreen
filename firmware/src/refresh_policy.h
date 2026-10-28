@@ -75,10 +75,12 @@ struct RefreshScheduler {
 
   template <class Render, class Clock>
   RefreshKind tick(const View& live, uint32_t now, bool faulted, Render render, Clock clock) {
-    View snap = live;
-    Sig sig = snap.signature();
-    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, snap.hasData, faulted);
+    // Nothing can change `live` before the copy below, so deciding on `live` is the same as
+    // deciding on the snapshot; copy only when we actually draw (the v2 view is ~1 KB).
+    Sig sig = live.signature();
+    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, live.hasData, faulted);
     if (kind == REFRESH_NONE) return kind;
+    View snap = live;
     forceFull = false;  // a full_refresh arriving during render stays pending
     render(snap, kind);
     shownSig = sig;

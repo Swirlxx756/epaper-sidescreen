@@ -1,11 +1,12 @@
 // ESP32 e-paper sidescreen — receives one JSON object per line over USB
-// serial (protocol v1) and renders a Claude-tokens + system dashboard.
+// serial (protocol v1 stats, protocol v2 dashboard blocks) and renders the
+// v1 Claude-tokens + system screen or the v2 dashboard.
 
 #include <Arduino.h>
-#include <ArduinoJson.h>
 
 #include "config.h"
 #include "model.h"
+#include "protocol.h"
 #include "refresh_policy.h"
 #include "ui.h"
 
@@ -15,133 +16,22 @@ static RefreshScheduler<ViewState, String> sched;
 static bool faultReported = false;
 
 // ---------------------------------------------------------------------
-// Field conversion: anything missing / null / unparsable -> "--" or -1
+// Protocol: parsing lives in protocol.cpp (no Serial there, so WiFi / BLE
+// can feed the same lines). This is only the serial side.
 // ---------------------------------------------------------------------
-static String compact(double n) {
-  const char* units[] = {"", "K", "M", "B", "T"};
-  int u = 0;
-  while (fabs(n) >= 1000 && u < 4) {
-    n /= 1000;
-    u++;
-  }
-  return String(n, (u == 0 || n >= 100) ? 0 : 1) + units[u];
-}
+static_assert(MAX_LINE_LEN == PROTO_MAX_LINE_LEN, "serial line buffer and protocol line limit differ");
 
-// Pre-formatted string as-is, numbers compacted (145900000 -> 145.9M).
-static String fmtText(JsonVariantConst v) {
-  if (v.is<const char*>()) {
-    String s = v.as<const char*>();
-    s.trim();
-    return s.length() ? s : String("--");
-  }
-  if (v.is<double>()) return compact(v.as<double>());
-  return "--";
-}
-
-static String fmtCost(JsonVariantConst v) {
-  if (v.is<double>()) return "$" + String(v.as<double>(), 2);
-  String s = fmtText(v);
-  return (s == "--" || s.startsWith("$")) ? s : "$" + s;
-}
-
-static String fmtMinutes(JsonVariantConst v) {
-  if (!v.is<double>()) return fmtText(v);
-  long m = lround(v.as<double>());
-  if (m < 0) return "--";
-  if (m < 60) return String(m) + "m";
-  char buf[16];
-  snprintf(buf, sizeof(buf), "%ldh%02ldm", m / 60, m % 60);
-  return buf;
-}
-
-static String fmtTemp(JsonVariantConst v) {
-  if (v.is<double>()) return String(lround(v.as<double>())) + "\xC2\xB0" "C";  // °C
-  return fmtText(v);
-}
-
-static int toPct(JsonVariantConst v) {
-  double d;
-  if (v.is<double>()) {
-    d = v.as<double>();
-  } else if (v.is<const char*>()) {
-    const char* s = v.as<const char*>();
-    char* end;
-    d = strtod(s, &end);
-    if (end == s) return -1;
-  } else {
-    return -1;
-  }
-  return constrain((int)lround(d), 0, 100);
-}
-
-static void parseStats(JsonObjectConst o, Stats& s) {
-  s.time = fmtText(o["time"]);
-  s.cpu = toPct(o["cpu"]);
-  s.mem = toPct(o["mem"]);
-  s.disk = toPct(o["disk"]);
-  s.netUp = fmtText(o["net_up"]);
-  s.netDown = fmtText(o["net_down"]);
-  s.hasGpu = !o["gpu"].isNull() || !o["gpu_temp"].isNull();
-  s.gpu = toPct(o["gpu"]);
-  s.gpuTemp = fmtTemp(o["gpu_temp"]);
-
-  JsonObjectConst tok = o["tok"];  // null object if missing -> all "--"
-  s.blockTokens = fmtText(tok["block_tokens"]);
-  s.blockCost = fmtCost(tok["block_cost"]);
-  s.burn = fmtText(tok["burn_tpm"]);
-  s.remain = fmtMinutes(tok["remain_min"]);
-  s.todayTokens = fmtText(tok["today_tokens"]);
-  s.todayCost = fmtCost(tok["today_cost"]);
-}
-
-// ---------------------------------------------------------------------
-// Protocol
-// ---------------------------------------------------------------------
-static void reply(const char* msg) { Serial.println(msg); }
-
-static void replyErr(const String& reason) {
-  Serial.print("ERR ");
-  Serial.println(reason);
-}
-
-static void handleLine(const char* line, size_t len) {
-  if (len == 0) return;  // ignore blank lines
-
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, line, len);
-  if (err) {
-    replyErr(String("bad_json ") + err.c_str());
+static void replyResult(const HandleResult& r) {
+  if (r.blank) return;
+  if (!r.ok) {
+    Serial.print("ERR ");
+    Serial.println(r.err);
     return;
   }
-  if (!doc.is<JsonObject>()) {
-    replyErr("not_object");
-    return;
-  }
-  JsonVariantConst ver = doc["v"];
-  if (!ver.isNull() && !(ver.is<int>() && ver.as<int>() == 1)) {
-    replyErr("bad_version");
-    return;
-  }
-  const char* type = doc["type"];
-  if (!type) {
-    replyErr("missing_type");
-    return;
-  }
-
-  if (strcmp(type, "stats") == 0) {
-    parseStats(doc.as<JsonObjectConst>(), view.s);
-    view.hasData = true;
-  } else if (strcmp(type, "ping") == 0) {
-    // heartbeat only
-  } else if (strcmp(type, "full_refresh") == 0) {
-    sched.forceFull = true;
-  } else {
-    replyErr("unknown_type");
-    return;
-  }
+  if (r.forceFull) sched.forceFull = true;
   lastMsgMs = millis();
   if (lastMsgMs == 0) lastMsgMs = 1;
-  reply("OK");
+  Serial.println("OK");
 }
 
 // Non-blocking: consumes whatever is in the RX buffer. Also called from the
@@ -157,10 +47,10 @@ static void pollSerial() {
     if (c == '\r') continue;
     if (c == '\n') {
       if (tooLong) {
-        replyErr("too_long");
+        replyResult(tooLongResult());
       } else {
         buf[len] = '\0';
-        handleLine(buf, len);
+        replyResult(handleLine(view, buf, len));
       }
       len = 0;
       tooLong = false;

@@ -1,0 +1,563 @@
+// Host-side tests for dashboard v2: dither, string / heat decoding, the
+// protocol layer (handleLine) for v1 and v2 messages, error codes and the
+// content signature. No hardware, no Serial. Build + run (from firmware/,
+// after `pio run -e waveshare_esp32_42tri` has fetched the libraries; see
+// README §9.7):
+//   g++ -std=c++17 -Wall -Wextra -DARDUINO=100 -DARDUINOJSON_ENABLE_ARDUINO_STRING=0 -DARDUINOJSON_ENABLE_ARDUINO_STREAM=0 -DARDUINOJSON_ENABLE_ARDUINO_PRINT=0 -DARDUINOJSON_ENABLE_PROGMEM=0 -Itest/host_shim -Isrc -I.pio/libdeps/waveshare_esp32_42tri/ArduinoJson/src test/native/test_dash.cpp src/protocol.cpp -o test_dash && ./test_dash
+
+#include <stdio.h>
+#include <string.h>
+
+#include <string>
+
+#include "dash_model.h"
+#include "dither.h"
+#include "protocol.h"
+
+static int failures = 0, checks = 0;
+#define CHECK(cond)                                            \
+  do {                                                         \
+    checks++;                                                  \
+    if (!(cond)) {                                             \
+      failures++;                                              \
+      printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                          \
+  } while (0)
+#define CHECK_STR(a, b)                                                                  \
+  do {                                                                                   \
+    checks++;                                                                            \
+    if (strcmp((a), (b)) != 0) {                                                         \
+      failures++;                                                                        \
+      printf("  FAIL %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, (a), (b));          \
+    }                                                                                    \
+  } while (0)
+
+using namespace dash;
+
+// ---------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------
+static HandleResult feed(ViewState& v, const std::string& line) { return handleLine(v, line.c_str(), line.size()); }
+
+static std::string rep(char c, int n) { return std::string(n, c); }
+
+// 182 days: first 160 unknown, last 22 known (0..5 cycling).
+static std::string sampleHeatD() {
+  std::string s = rep('-', 160);
+  for (int i = 0; i < 22; i++) s += (char)('0' + i % 6);
+  return s;
+}
+static std::string sampleHeatT() {
+  const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string s = rep('-', 160);
+  for (int i = 0; i < 22; i++) s += alpha[(i * 3) % 64];
+  return s;
+}
+static std::string heatMsg(const std::string& d, const std::string& t, const char* extra = "") {
+  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-04-30\",\"end\":\"2026-10-28\",\"d\":\"" + d +
+         "\",\"t\":\"" + t + "\",\"peak\":\"1.19B\",\"active30\":21" + extra + "}";
+}
+
+static const char* DASH =
+    "{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"ok\","
+    "\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
+    "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}";
+static const char* QUOTA =
+    "{\"v\":2,\"type\":\"quota\",\"st\":\"ok\",\"p\":["
+    "{\"n\":\"Claude\",\"plan\":\"Max 5x\",\"st\":\"ok\",\"i\":[{\"l\":\"5h\",\"left\":63,\"rst\":\"1h57m\"},{\"l\":\"Wk\",\"left\":64,\"rst\":\"5d8h\"}]},"
+    "{\"n\":\"Codex\",\"plan\":\"Plus\",\"i\":[{\"l\":\"5h\",\"left\":53,\"rst\":\"2h46m\"},{\"l\":\"Wk\",\"left\":93,\"rst\":\"6d21h\"}]},"
+    "{\"n\":\"Antigrav\",\"plan\":\"Pro\",\"i\":[{\"l\":\"Gem\",\"left\":100,\"rst\":\"4h59m\"},{\"l\":\"G/C\",\"left\":72,\"rst\":\"4h44m\"}]},"
+    "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5" "38.66\"}]}";
+static const char* MODELS =
+    "{\"v\":2,\"type\":\"models\",\"st\":\"ok\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",60],[\"gpt-6.1-sol\",\"753M\",11]]}";
+static const char* MOUSE = "{\"v\":2,\"type\":\"mouse\",\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"}";
+
+struct Gfx {  // counts / records ink pixels
+  bool ink[64][64] = {};
+  int count = 0;
+  void drawPixel(int16_t x, int16_t y, uint16_t) {
+    if (x >= 0 && y >= 0 && x < 64 && y < 64 && !ink[y][x]) {
+      ink[y][x] = true;
+      count++;
+    }
+  }
+};
+
+// ---------------------------------------------------------------------
+static void test_dither() {
+  printf("dither\n");
+  // Ink per 4x4 tile and per level: 0 / 2 / 4 / 8 / 12 / 16 of 16 = 0 / 12.5 / 25 / 50 / 75 / 100 %.
+  const int expect[6] = {0, 2, 4, 8, 12, 16};
+  for (int lv = 0; lv < 6; lv++) {
+    int n = 0;
+    for (int y = 0; y < 4; y++)
+      for (int x = 0; x < 4; x++) n += dither::isInk(lv, x, y);
+    CHECK(n == expect[lv]);
+  }
+  // Levels nest: ink at level k is also ink at k+1 (no flicker between levels).
+  bool nested = true;
+  for (int lv = 0; lv < 5; lv++)
+    for (int y = 0; y < 4; y++)
+      for (int x = 0; x < 4; x++)
+        if (dither::isInk(lv, x, y) && !dither::isInk(lv + 1, x, y)) nested = false;
+  CHECK(nested);
+  // Clamped outside 0..5.
+  CHECK(!dither::isInk(-3, 1, 1));
+  CHECK(dither::isInk(9, 1, 1));
+
+  // Pattern is a function of absolute coordinates: period 4, also for negative x/y.
+  bool periodic = true;
+  for (int lv = 1; lv < 5; lv++)
+    for (int y = -8; y < 8; y++)
+      for (int x = -8; x < 8; x++)
+        if (dither::isInk(lv, x, y) != dither::isInk(lv, x + 4, y + 8)) periodic = false;
+  CHECK(periodic);
+
+  // 12.5 %: sparse, no two ink pixels touch; 50 %: a perfect checkerboard.
+  bool sparse = true, checker = true;
+  for (int y = 0; y < 8; y++)
+    for (int x = 0; x < 8; x++) {
+      if (dither::isInk(1, x, y) && (dither::isInk(1, x + 1, y) || dither::isInk(1, x, y + 1))) sparse = false;
+      if (dither::isInk(3, x, y) == dither::isInk(3, x + 1, y)) checker = false;
+      if (dither::isInk(3, x, y) == dither::isInk(3, x, y + 1)) checker = false;
+    }
+  CHECK(sparse);
+  CHECK(checker);
+
+  // Alignment: two adjacent rectangles of one level draw exactly what one big one does.
+  for (int lv = 1; lv <= 4; lv++) {
+    Gfx whole, parts;
+    dither::fillRect(whole, 3, 5, 20, 12, lv, 0);
+    dither::fillRect(parts, 3, 5, 7, 12, lv, 0);
+    dither::fillRect(parts, 10, 5, 13, 12, lv, 0);
+    bool same = true;
+    for (int y = 0; y < 64; y++)
+      for (int x = 0; x < 64; x++)
+        if (whole.ink[y][x] != parts.ink[y][x]) same = false;
+    CHECK(same);
+  }
+  // A rect of 8x8 (two whole tiles each way) has exactly 4x the tile ink.
+  for (int lv = 0; lv < 6; lv++) {
+    Gfx g;
+    dither::fillRect(g, 8, 8, 8, 8, lv, 0);
+    CHECK(g.count == expect[lv] * 4);
+  }
+  // Separator line: every other dot.
+  Gfx hl;
+  dither::hLine(hl, 0, 3, 16, 0);
+  CHECK(hl.count == 8);
+  bool alt = true;
+  for (int x = 0; x < 15; x++)
+    if (hl.ink[3][x] == hl.ink[3][x + 1]) alt = false;
+  CHECK(alt);
+  Gfx vl;
+  dither::vLine(vl, 5, 0, 16, 0);
+  CHECK(vl.count == 8);
+}
+
+static void test_strings() {
+  printf("strings / decoding\n");
+  char b[8];
+  setStr(b, sizeof(b), "  hello  ");
+  CHECK_STR(b, "hello");
+  setStr(b, sizeof(b), "0123456789");  // 7 chars + NUL
+  CHECK_STR(b, "0123456");
+  setStr(b, sizeof(b), nullptr);
+  CHECK_STR(b, "");
+  setStr(b, sizeof(b), "a\nb\tc");  // control characters dropped
+  CHECK_STR(b, "abc");
+  // UTF-8: "¥" is 2 bytes, never cut in half.
+  char c[4];
+  setStr(c, sizeof(c), "\xC2\xA5" "38.66");  // fits 3 bytes: "¥3"
+  CHECK_STR(c, "\xC2\xA5" "3");
+  char d[3];
+  setStr(d, sizeof(d), "a\xC2\xA5" "b");  // cap 3 -> 2 bytes: 'a' + half of ¥ -> only 'a'
+  CHECK_STR(d, "a");
+  char e[2];
+  setStr(e, sizeof(e), "\xC2\xA5");
+  CHECK_STR(e, "");
+  // A complete character right at the end is kept.
+  char f[4];
+  setStr(f, sizeof(f), "a\xC2\xA5");
+  CHECK_STR(f, "a\xC2\xA5");
+
+  // Model names: <= 18 chars kept, longer -> 17 chars + '~'.
+  char n[24];
+  setModelName(n, sizeof(n), "claude-opus-5-5");
+  CHECK_STR(n, "claude-opus-5-5");
+  setModelName(n, sizeof(n), "123456789012345678");  // exactly 18
+  CHECK_STR(n, "123456789012345678");
+  setModelName(n, sizeof(n), "1234567890123456789");  // 19
+  CHECK_STR(n, "12345678901234567~");
+  setModelName(n, sizeof(n), "anthropic/claude-3-7-sonnet-20250219-extra-long-name-here");
+  CHECK_STR(n, "anthropic/claude-~");
+  CHECK(utf8Len(n) == 18);
+  setModelName(n, sizeof(n), "\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5");  // 19 x ¥
+  CHECK(utf8Len(n) <= 18 && strlen(n) < sizeof(n));  // multi-byte: shortened to fit the field
+  CHECK(n[strlen(n) - 1] == '~');
+
+  // Heat digits and trend alphabet.
+  CHECK(decodeHeat('0') == 0 && decodeHeat('5') == 5);
+  CHECK(decodeHeat('-') == UNKNOWN);
+  CHECK(decodeHeat('6') == BAD_CHAR && decodeHeat('a') == BAD_CHAR);
+  CHECK(decodeTrend('A') == 0 && decodeTrend('Z') == 25);
+  CHECK(decodeTrend('a') == 26 && decodeTrend('z') == 51);
+  CHECK(decodeTrend('0') == 52 && decodeTrend('9') == 61);
+  CHECK(decodeTrend('+') == 62 && decodeTrend('/') == 63);
+  CHECK(decodeTrend('-') == UNKNOWN);
+  CHECK(decodeTrend('!') == BAD_CHAR && decodeTrend(' ') == BAD_CHAR);
+  // The 64 symbols are all distinct and cover 0..63.
+  bool seen[64] = {};
+  const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (int i = 0; i < 64; i++) seen[decodeTrend(alpha[i])] = true;
+  bool all = true;
+  for (int i = 0; i < 64; i++) all = all && seen[i];
+  CHECK(all);
+
+  // Dates.
+  Ymd s = parseYmd("2026-04-30");
+  CHECK(s.valid() && s.y == 2026 && s.m == 4 && s.d == 30);
+  Ymd w = addDays(s, 7);
+  CHECK(w.m == 5 && w.d == 7);
+  Ymd e2 = addDays(s, 181);
+  CHECK(e2.y == 2026 && e2.m == 10 && e2.d == 28);
+  Ymd mid = addDays(s, 90);
+  CHECK(mid.m == 7 && mid.d == 29);
+  Ymd leap = addDays(parseYmd("2028-02-28"), 1);
+  CHECK(leap.m == 2 && leap.d == 29);
+  Ymd yr = addDays(parseYmd("2026-12-31"), 1);
+  CHECK(yr.y == 2027 && yr.m == 1 && yr.d == 1);
+  CHECK(!parseYmd("2026-02-31").valid());
+  CHECK(!parseYmd("2026/04/30").valid());
+  CHECK(!parseYmd("").valid());
+  CHECK(!parseYmd(nullptr).valid());
+}
+
+static void test_v1() {
+  printf("handleLine v1\n");
+  ViewState v;
+  HandleResult r = feed(v, "{\"v\":1,\"type\":\"ping\"}");
+  CHECK(r.ok && !r.forceFull && !v.hasData);
+  r = feed(v, "{\"type\":\"ping\"}");  // v missing = v1
+  CHECK(r.ok);
+  r = feed(v, "{\"v\":1,\"type\":\"full_refresh\"}");
+  CHECK(r.ok && r.forceFull);
+  r = feed(v,
+           "{\"v\":1,\"type\":\"stats\",\"time\":\"10-28 14:05\",\"cpu\":23,\"mem\":61.4,\"disk\":\"72\","
+           "\"net_up\":\"120K\",\"net_down\":3400000,\"gpu\":15,\"gpu_temp\":52,"
+           "\"tok\":{\"block_tokens\":145900000,\"block_cost\":40.69,\"burn_tpm\":\"3.3K\",\"remain_min\":135,"
+           "\"today_tokens\":\"210M\",\"today_cost\":58.2}}");
+  CHECK(r.ok && v.hasData && !v.v2);
+  CHECK_STR(v.s.time.c_str(), "10-28 14:05");
+  CHECK(v.s.cpu == 23 && v.s.mem == 61 && v.s.disk == 72);
+  CHECK_STR(v.s.netDown.c_str(), "3.4M");
+  CHECK(v.s.hasGpu && v.s.gpu == 15);
+  CHECK_STR(v.s.gpuTemp.c_str(), "52\xC2\xB0" "C");
+  CHECK_STR(v.s.blockTokens.c_str(), "146M");
+  CHECK_STR(v.s.blockCost.c_str(), "$40.69");
+  CHECK_STR(v.s.remain.c_str(), "2h15m");
+  CHECK_STR(v.s.todayCost.c_str(), "$58.20");
+  // Missing fields -> "--" / -1
+  ViewState v2;
+  r = feed(v2, "{\"v\":1,\"type\":\"stats\"}");
+  CHECK(r.ok);
+  CHECK_STR(v2.s.time.c_str(), "--");
+  CHECK(v2.s.cpu == -1 && !v2.s.hasGpu);
+
+  // Errors
+  CHECK(feed(v, "").blank);
+  r = feed(v, "{nope");
+  CHECK(!r.ok && strncmp(r.err, "bad_json", 8) == 0);
+  r = feed(v, "[1,2]");
+  CHECK(!r.ok && strcmp(r.err, "not_object") == 0);
+  r = feed(v, "{\"v\":1}");
+  CHECK(!r.ok && strcmp(r.err, "missing_type") == 0);
+  r = feed(v, "{\"v\":1,\"type\":\"nope\"}");
+  CHECK(!r.ok && strcmp(r.err, "unknown_type") == 0);
+  r = feed(v, "{\"v\":3,\"type\":\"ping\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_version") == 0);
+  r = feed(v, "{\"v\":0,\"type\":\"ping\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_version") == 0);
+  r = feed(v, "{\"v\":\"1\",\"type\":\"ping\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_version") == 0);
+  r = feed(v, "{\"v\":2,\"type\":\"stats\"}");  // stats is v1 only
+  CHECK(!r.ok && strcmp(r.err, "bad_version") == 0);
+  std::string big = "{\"v\":1,\"type\":\"ping\",\"pad\":\"" + rep('x', 1100) + "\"}";
+  r = feed(v, big);
+  CHECK(!r.ok && strcmp(r.err, "too_long") == 0);
+  r = tooLongResult();
+  CHECK(!r.ok && strcmp(r.err, "too_long") == 0);
+}
+
+static void test_v2() {
+  printf("handleLine v2\n");
+  ViewState v;
+  CHECK(feed(v, "{\"v\":2,\"type\":\"ping\"}").ok);
+  CHECK(!v.hasData && !v.v2);  // ping alone does not switch screens
+  CHECK(feed(v, "{\"v\":2,\"type\":\"full_refresh\"}").forceFull);
+
+  // dash
+  HandleResult r = feed(v, DASH);
+  CHECK(r.ok && v.hasData && v.v2);
+  CHECK(v.d.top.got && v.d.top.st == ST_OK);
+  CHECK_STR(v.d.top.time, "10-28 19:40");
+  CHECK_STR(v.d.top.totalTok, "7.13B");
+  CHECK_STR(v.d.top.totalCost, "$2,292.70");
+  CHECK_STR(v.d.top.todayTok, "1.19B");
+  CHECK_STR(v.d.top.todayCost, "$311.23");
+  CHECK_STR(v.d.top.tm, "TM 19:39");
+  CHECK(!v.d.quota.got && !v.d.models.got && !v.d.heat.got && !v.d.mouse.got);  // never received
+
+  // quota
+  r = feed(v, QUOTA);
+  CHECK(r.ok && v.d.quota.got && v.d.quota.n == 4);
+  CHECK_STR(v.d.quota.p[0].name, "Claude");
+  CHECK_STR(v.d.quota.p[0].plan, "Max 5x");
+  CHECK(v.d.quota.p[0].nItems == 2 && v.d.quota.p[0].items[1].left == 64);
+  CHECK_STR(v.d.quota.p[0].items[0].reset, "1h57m");
+  CHECK_STR(v.d.quota.p[2].items[0].label, "Gem");
+  CHECK(v.d.quota.p[2].items[0].left == 100);
+  CHECK(v.d.quota.p[3].nItems == 0);
+  CHECK_STR(v.d.quota.p[3].bal, "\xC2\xA5" "38.66");
+  CHECK(v.d.quota.p[1].st == ST_OK);  // st omitted = ok
+
+  // quota details: null left, extra providers / items ignored, label cut to 4+NUL
+  r = feed(v,
+           "{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"A\",\"i\":[{\"l\":\"abcdefgh\",\"left\":null},{\"l\":\"b\",\"left\":5},"
+           "{\"l\":\"c\",\"left\":150},{\"l\":\"d\",\"left\":1}]},{\"n\":\"B\"},{\"n\":\"C\"},{\"n\":\"D\"},{\"n\":\"E\"}]}");
+  CHECK(r.ok && v.d.quota.n == 4);
+  CHECK(v.d.quota.p[0].nItems == 3);
+  CHECK(v.d.quota.p[0].items[0].left == -1);
+  CHECK(v.d.quota.p[0].items[2].left == 100);  // clamped
+  CHECK(strlen(v.d.quota.p[0].items[0].label) <= 5);
+  CHECK(v.d.quota.p[3].name[0] == 'D');
+
+  // models
+  r = feed(v, MODELS);
+  CHECK(r.ok && v.d.models.got && v.d.models.n == 2);
+  CHECK_STR(v.d.models.m[0].name, "claude-opus-5-5");
+  CHECK_STR(v.d.models.m[0].tok, "4.30B");
+  CHECK(v.d.models.m[0].pct == 60);
+  CHECK_STR(v.d.models.m[1].name, "gpt-6.1-sol");
+  r = feed(v, "{\"v\":2,\"type\":\"models\",\"m\":[[\"a-very-long-model-name-indeed\",\"1M\",1],[\"b\",\"1M\",null],[\"c\",\"1\",1],[\"d\",\"1\",1],[\"e\",\"1\",1],[\"f\",\"1\",1]]}");
+  CHECK(r.ok && v.d.models.n == 5);  // 6th dropped
+  CHECK(utf8Len(v.d.models.m[0].name) == 18);
+  CHECK(v.d.models.m[0].name[strlen(v.d.models.m[0].name) - 1] == '~');
+  CHECK(v.d.models.m[1].pct == -1);
+
+  // heat
+  r = feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
+  CHECK(r.ok && v.d.heat.got && v.d.heat.hasDays && v.d.heat.hasTrend);
+  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[159] == UNKNOWN);
+  CHECK(v.d.heat.days[160] == 0 && v.d.heat.days[161] == 1 && v.d.heat.days[165] == 5 && v.d.heat.days[166] == 0);
+  CHECK(v.d.heat.trend[159] == UNKNOWN && v.d.heat.trend[160] == 0 && v.d.heat.trend[161] == 3);
+  CHECK(v.d.heat.trend[181] == (21 * 3) % 64);
+  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 4 && v.d.heat.start.d == 30);
+  CHECK(v.d.heat.end.m == 10 && v.d.heat.end.d == 28);
+  CHECK_STR(v.d.heat.peak, "1.19B");
+  CHECK(v.d.heat.active30 == 21);
+  // Contract example line stays under the 1024 byte limit.
+  CHECK(heatMsg(sampleHeatD(), sampleHeatT()).size() < 1024);
+  // only d, only t
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 182) + "\"}");
+  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.days[100] == 3);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 182) + "\"}");
+  CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[100] == 1);
+  CHECK(!v.d.heat.start.valid());  // no start -> no month labels, no error
+
+  // mouse
+  r = feed(v, MOUSE);
+  CHECK(r.ok && v.d.mouse.got && v.d.mouse.st == ST_OK && v.d.mouse.pct == 68 && !v.d.mouse.chg);
+  CHECK_STR(v.d.mouse.at, "19:39");
+  r = feed(v, "{\"v\":2,\"type\":\"mouse\",\"st\":\"stale\",\"pct\":12,\"chg\":true,\"at\":\"13:40\"}");
+  CHECK(r.ok && v.d.mouse.st == ST_STALE && v.d.mouse.pct == 12 && v.d.mouse.chg);
+  r = feed(v, "{\"v\":2,\"type\":\"mouse\",\"st\":\"off\",\"pct\":null}");
+  CHECK(r.ok && v.d.mouse.st == ST_OFF && v.d.mouse.pct == -1);
+  r = feed(v, "{\"v\":2,\"type\":\"mouse\",\"st\":\"na\"}");
+  CHECK(r.ok && v.d.mouse.st == ST_NA);
+  r = feed(v, "{\"v\":2,\"type\":\"mouse\",\"pct\":250}");
+  CHECK(r.ok && v.d.mouse.pct == 100);
+
+  // st: na clears the block (no stale values kept)
+  feed(v, QUOTA);
+  r = feed(v, "{\"v\":2,\"type\":\"quota\",\"st\":\"na\"}");
+  CHECK(r.ok && v.d.quota.got && v.d.quota.st == ST_NA && v.d.quota.n == 0);
+  feed(v, DASH);
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"st\":\"na\",\"time\":\"x\"}");
+  CHECK(r.ok && v.d.top.st == ST_NA && v.d.top.time[0] == 0);
+  feed(v, DASH);
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"st\":\"stale\",\"time\":\"10-28 19:50\",\"total\":{\"tok\":\"7.13B\"}}");
+  CHECK(r.ok && v.d.top.st == ST_STALE);
+  CHECK_STR(v.d.top.time, "10-28 19:50");
+  CHECK(v.d.top.totalCost[0] == 0 && v.d.top.todayTok[0] == 0);  // omitted -> empty -> shown as "--"
+  // null / missing values are stored empty
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"total\":{\"tok\":null,\"cost\":5}}");
+  CHECK(r.ok && v.d.top.totalTok[0] == 0 && v.d.top.totalCost[0] == 0);
+
+  // Long strings are cut to the field size.
+  r = feed(v, "{\"v\":2,\"type\":\"dash\",\"time\":\"" + rep('t', 200) + "\",\"tm\":\"" + rep('m', 200) + "\"}");
+  CHECK(r.ok && strlen(v.d.top.time) == sizeof(v.d.top.time) - 1);
+  CHECK(strlen(v.d.top.tm) == sizeof(v.d.top.tm) - 1);
+  r = feed(v, "{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"" + rep('n', 80) + "\",\"plan\":\"" + rep('p', 80) + "\",\"bal\":\"" +
+                  rep('9', 80) + "\"}]}");
+  CHECK(r.ok && strlen(v.d.quota.p[0].name) == sizeof(v.d.quota.p[0].name) - 1);
+  CHECK(strlen(v.d.quota.p[0].plan) == sizeof(v.d.quota.p[0].plan) - 1);
+  CHECK(strlen(v.d.quota.p[0].bal) == sizeof(v.d.quota.p[0].bal) - 1);
+
+  // Mode switching: v1 stats -> v1 screen, next v2 data message -> v2 screen.
+  CHECK(v.v2);
+  CHECK(feed(v, "{\"v\":1,\"type\":\"stats\",\"time\":\"x\"}").ok);
+  CHECK(!v.v2 && v.hasData);
+  CHECK(feed(v, "{\"v\":1,\"type\":\"ping\"}").ok);
+  CHECK(!v.v2);
+  CHECK(feed(v, MOUSE).ok);
+  CHECK(v.v2);
+  CHECK(v.d.top.got);  // v2 blocks survived the detour
+}
+
+static void test_v2_errors() {
+  printf("handleLine v2 errors\n");
+  ViewState v;
+  feed(v, DASH);
+  feed(v, QUOTA);
+  feed(v, MODELS);
+  feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
+  feed(v, MOUSE);
+  std::string before = v.signature().c_str();
+  HandleResult r;
+#define EXPECT_ERR(line, text)                  \
+  do {                                          \
+    r = feed(v, line);                          \
+    CHECK(!r.ok && strcmp(r.err, text) == 0);   \
+    if (strcmp(r.err, text) != 0) printf("    got \"%s\" for %s\n", r.err, #line); \
+  } while (0)
+
+  EXPECT_ERR("{\"v\":3,\"type\":\"dash\"}", "bad_version");
+  EXPECT_ERR("{\"v\":\"2\",\"type\":\"dash\"}", "bad_version");
+  EXPECT_ERR("{\"v\":2.5,\"type\":\"dash\"}", "bad_version");
+  EXPECT_ERR("{\"type\":\"dash\"}", "bad_version");        // v missing = v1, dash is v2 only
+  EXPECT_ERR("{\"v\":1,\"type\":\"quota\"}", "bad_version");
+  EXPECT_ERR("{\"v\":2,\"type\":\"nope\"}", "unknown_type");
+  EXPECT_ERR("{\"v\":2}", "missing_type");
+  // missing / wrong fields
+  EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"st\":\"ok\"}", "missing_field p");
+  EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":5}", "bad_field p");
+  EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":[1]}", "bad_field p");
+  EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"a\",\"i\":3}]}", "bad_field i");
+  EXPECT_ERR("{\"v\":2,\"type\":\"models\"}", "missing_field m");
+  EXPECT_ERR("{\"v\":2,\"type\":\"models\",\"m\":[\"x\"]}", "bad_field m");
+  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\"}", "missing_field d");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 181) + "\"}"), "bad_field d");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 183) + "\"}"), "bad_field d");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('7', 182) + "\"}"), "bad_field d");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('!', 182) + "\"}"), "bad_field t");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":" + std::string("12") + "}"), "bad_field d");
+  EXPECT_ERR("{\"v\":2,\"type\":\"mouse\",\"st\":\"weird\"}", "bad_field st");
+  EXPECT_ERR("{\"v\":2,\"type\":\"dash\",\"st\":5}", "bad_field st");
+  // too long / not json
+  EXPECT_ERR(("{\"v\":2,\"type\":\"dash\",\"time\":\"" + rep('x', 1100) + "\"}"), "too_long");
+  r = feed(v, "{\"v\":2,\"type\":");
+  CHECK(!r.ok && strncmp(r.err, "bad_json", 8) == 0);
+  // 1024 bytes is fine, 1025 is not
+  std::string pad = "{\"v\":2,\"type\":\"ping\",\"x\":\"";
+  pad += rep('a', 1024 - pad.size() - 2) + "\"}";
+  CHECK(pad.size() == 1024);
+  CHECK(feed(v, pad).ok);
+  CHECK(!feed(v, pad + " ").ok);
+
+  // None of the failed messages changed the view.
+  CHECK(std::string(v.signature().c_str()) == before);
+  CHECK(v.v2);
+}
+
+static void test_signature() {
+  printf("signature\n");
+  ViewState a, b;
+  const std::string heat = heatMsg(sampleHeatD(), sampleHeatT());
+  for (ViewState* v : {&a, &b}) {
+    v->online = true;
+    feed(*v, DASH);
+    feed(*v, QUOTA);
+    feed(*v, MODELS);
+    feed(*v, heat);
+    feed(*v, MOUSE);
+  }
+  std::string base = a.signature().c_str();
+  CHECK(base == b.signature().c_str());
+  CHECK(base != "boot");
+
+  // Repeating the same message changes nothing.
+  feed(a, DASH);
+  feed(a, QUOTA);
+  feed(a, heat);
+  CHECK(base == a.signature().c_str());
+
+  // Every displayed thing changes the signature.
+  auto changed = [&](const std::string& line) {
+    ViewState c = b;
+    feed(c, line);
+    return std::string(c.signature().c_str()) != base;
+  };
+  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:41\",\"st\":\"ok\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
+                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}"));
+  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"stale\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
+                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:39\"}"));
+  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"ok\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
+                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.24\"},\"tm\":\"TM 19:39\"}"));
+  CHECK(changed("{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 19:40\",\"st\":\"ok\",\"total\":{\"tok\":\"7.13B\",\"cost\":\"$2,292.70\"},"
+                "\"today\":{\"tok\":\"1.19B\",\"cost\":\"$311.23\"},\"tm\":\"TM 19:41\"}"));
+  CHECK(changed("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"Claude\",\"plan\":\"Max 5x\",\"i\":[{\"l\":\"5h\",\"left\":62,\"rst\":\"1h57m\"}]}]}"));
+  CHECK(changed("{\"v\":2,\"type\":\"quota\",\"st\":\"stale\",\"p\":[]}"));
+  CHECK(changed("{\"v\":2,\"type\":\"models\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",61]]}"));
+  CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"ok\",\"pct\":67,\"chg\":false,\"at\":\"19:39\"}"));
+  CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"ok\",\"pct\":68,\"chg\":true,\"at\":\"19:39\"}"));
+  CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"off\"}"));
+  {
+    std::string d = sampleHeatD();
+    d[170] = d[170] == '2' ? '3' : '2';  // one heat cell
+    CHECK(changed(heatMsg(d, sampleHeatT())));
+    std::string t = sampleHeatT();
+    t[181] = t[181] == 'B' ? 'C' : 'B';  // one trend point
+    CHECK(changed(heatMsg(sampleHeatD(), t)));
+    std::string d2 = sampleHeatD();
+    d2[3] = '1';  // an unknown day becomes known
+    CHECK(changed(heatMsg(d2, sampleHeatT())));
+    std::string pk = heatMsg(sampleHeatD(), sampleHeatT());
+    pk.replace(pk.find("1.19B"), 5, "1.20B");  // peak label
+    CHECK(changed(pk));
+  }
+  // online flag and screen mode matter too
+  ViewState c = b;
+  c.online = false;
+  CHECK(std::string(c.signature().c_str()) != base);
+  ViewState d = b;
+  feed(d, "{\"v\":1,\"type\":\"stats\"}");
+  CHECK(std::string(d.signature().c_str()) != base);
+  // not-yet-received block differs from an empty received one
+  ViewState e1, e2;
+  feed(e1, DASH);
+  feed(e2, DASH);
+  feed(e2, "{\"v\":2,\"type\":\"models\",\"st\":\"na\"}");
+  CHECK(std::string(e1.signature().c_str()) != e2.signature().c_str());
+  // field boundaries matter: ("ab","c") != ("a","bc")
+  Dash x, y;
+  setStr(x.top.time, sizeof(x.top.time), "ab");
+  setStr(x.top.totalTok, sizeof(x.top.totalTok), "c");
+  setStr(y.top.time, sizeof(y.top.time), "a");
+  setStr(y.top.totalTok, sizeof(y.top.totalTok), "bc");
+  CHECK(x.signature() != y.signature());
+  // The model stays small (it is copied on the stack by the scheduler).
+  printf("  sizeof(Dash)=%zu sizeof(Heat)=%zu\n", sizeof(Dash), sizeof(Heat));
+  CHECK(sizeof(Dash) < 1500);
+}
+
+int main() {
+  test_dither();
+  test_strings();
+  test_v1();
+  test_v2();
+  test_v2_errors();
+  test_signature();
+  printf("\n%d checks, %d failed\n", checks, failures);
+  return failures ? 1 : 0;
+}

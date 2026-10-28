@@ -1,6 +1,6 @@
 # ESP32 墨水屏副屏固件
 
-ESP32 墨水屏副屏的固件，用 PlatformIO（Arduino 框架）构建。ESP32 通过 USB 串口一行一行接收 JSON（协议 v1），在墨水屏上显示 token 用量和系统监控。
+ESP32 墨水屏副屏的固件，用 PlatformIO（Arduino 框架）构建。ESP32 通过 USB 串口一行一行接收 JSON（协议 v1 / v2），在墨水屏上显示 token 用量和系统监控（v1），或新版仪表盘（v2：总量、额度、模型、热图、趋势、鼠标电量）。
 
 第一次使用请先看 [`docs/guide.md`](../docs/guide.md)（从接线到运行的完整步骤）。本文是固件的参考手册：改屏幕型号、引脚、协议、三色屏参数时查它。
 
@@ -10,13 +10,20 @@ firmware/
 ├── include/config.h    选屏幕型号、引脚、刷新参数   ← 一般只改这里
 ├── VENDOR_SOURCES.md   三色驱动的厂商来源和逐项依据
 ├── src/
-│   ├── main.cpp        串口协议 + 刷新调度
+│   ├── main.cpp        串口读行 + 刷新调度（只管切行、回 OK/ERR）
+│   ├── protocol.*      一行 JSON → 更新显示数据（与 Serial 无关，以后 WiFi / BLE 可共用）
 │   ├── refresh_policy.h  何时刷新、全刷/局刷（纯逻辑，可在电脑上测试）
-│   ├── ui.cpp / ui.h   屏幕驱动初始化 + 布局绘制
+│   ├── ui.cpp / ui.h   屏幕驱动初始化 + v1 布局绘制
+│   ├── dashboard_v2.*  v2 仪表盘（400×300）的绘制，只依赖 Adafruit_GFX + U8g2
+│   ├── dash_model.h    v2 显示数据（紧凑、定长，约 1 KB）+ 内容签名
+│   ├── dither.h        4×4 Bayer 抖动（纯逻辑）
 │   ├── epd_tri.*       4.2 寸三色屏驱动（厂商时序，无 Arduino 依赖）
 │   ├── tri_planes.h    三色双平面帧缓冲
-│   └── model.h         显示数据结构
-└── test/native/        三色驱动/刷新策略的电脑端测试（模拟屏幕，不需要硬件）
+│   └── model.h         显示数据结构（v1 的 Stats + v2 的 Dash）
+└── test/
+    ├── native/         电脑端测试：三色驱动/刷新策略（test_tri）、v2 协议/抖动/签名（test_dash）
+    ├── host_shim/      电脑上代替 Arduino.h 的最小替身（只给测试和预览用）
+    └── preview/        离线预览：把 v2 界面画成 PPM 图片，见 9.7
 ```
 
 ## 1. 准备环境
@@ -32,7 +39,7 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.1.0，参数按 P-24 实屏校准固定。状态见第 9 节 | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.2.0，参数按 P-24 实屏校准固定。状态见第 9 节 | 同上，详见第 9 节 |
 | `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
@@ -109,12 +116,12 @@ VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、�
 
 烧录失败时手动进入下载模式：按住 **BOOT**，按一下 **RST**（微雪板叫 **EN**），松开 RST，再松开 BOOT，然后重新烧录。烧完按一次 RST / EN。更多排错见 [`docs/guide.md`](../docs/guide.md) 5.4。
 
-## 6. 串口协议 v1（简要）
+## 6. 串口协议（v1 + v2）
 
 - 串口参数为 115200 8N1，UTF-8 编码。每条消息是一行 JSON，以 `\n` 结尾，单行最多 1024 字节，超长的行会被丢弃并回复 `ERR too_long`。
-- 上电后打印 `READY epaper-sidescreen v1 <panel> <宽>x<高>`，例如 `READY epaper-sidescreen v1 GDEY042T81 400x300`。
+- 上电后打印 `READY epaper-sidescreen v2 <panel> <宽>x<高>`，例如 `READY epaper-sidescreen v2 GDEY042T81 400x300`。`v2` 表示固件认识 v2 消息（旧固件打印 `v1`）。
   - 注意：S3 走原生 USB，电脑打开串口时板子不会复位，所以可能收不到 READY。电脑端应该发一条 `ping`，以收到 `OK` 作为连接成功的判断。
-- 每条合法消息回复 `OK`。出错时回复 `ERR <原因>`，原因有：`bad_json <ArduinoJson 错误码>`、`not_object`、`bad_version`、`missing_type`、`unknown_type`、`too_long`。电脑端应忽略其他非 OK/ERR 的行。
+- 每条合法消息回复 `OK`。出错时回复 `ERR <原因>`，原因有：`bad_json <ArduinoJson 错误码>`、`not_object`、`bad_version`、`missing_type`、`unknown_type`、`too_long`，v2 另有 `missing_field <名>`、`bad_field <名>`。出错的消息不会改动任何显示数据。电脑端应忽略其他非 OK/ERR 的行。
 - 消息类型：
   - `{"v":1,"type":"stats", ...}`：仪表盘数据，字段见下面的例子。每条 stats 都是一份完整快照，缺失或为 null 的字段显示 `--`；`gpu` 和 `gpu_temp` 都没有时，GPU 两行会隐藏。
   - `{"v":1,"type":"ping"}`：心跳，用于保持在线状态。
@@ -134,15 +141,34 @@ VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、�
 - `gpu_temp` 传数字时显示成 `52°C`。
 - 百分比可以是整数、小数或数字字符串，会取整并限制在 0–100。
 
+`v` 只能是 1 或 2（省略按 1 处理），其他值回复 `ERR bad_version`；`stats` 只接受 v1，`dash/quota/models/heat/mouse` 只接受 v2，不匹配也回 `bad_version`。
+
+### v2 消息（完整契约见 [`docs/dashboard-v2-protocol.md`](../docs/dashboard-v2-protocol.md)）
+
+- 一行一个区块的完整快照，后到的覆盖先到的；单行同样最多 1024 字节。所有数字由电脑端格式化成字符串，固件只画，不算时间。
+- `{"v":2,"type":"dash",...}` 顶栏时间 + 总量 + 今日；`quota` 额度（最多 4 家、每家最多 3 项，超出的忽略）；`models` 模型排行（最多 5 项）；`heat` 热图 + 趋势（各 182 个字符，`d` 为 `0`–`5`/`-`，`t` 为 Base64 字母/`-`，长度不对回 `bad_field d` / `bad_field t`）；`mouse` 鼠标电量。另有 v2 的 `ping`、`full_refresh`。
+- 每个区块有 `st`：`ok`（省略也是 ok）/ `stale`（旧值照画，标题右侧加反色 `STALE` 标签）/ `na`（固件清空该区块并显示 `--`，不画旧值）；`mouse` 另有 `off`。从没收到过的区块显示 `NO DATA`（布局不变）。
+- 额度告警：该家 `st` 与整块 `st` 都是 ok 时，`left` ≤ 10 的额度条剩余部分用强调色；鼠标 `pct` ≤ 15 且 `st` 为 ok 时电池填充用强调色。
+- 字符串超长会被截断（在 UTF-8 字符边界上），模型名超过 18 个字符变成前 17 个字符加 `~`。
+- 切换：收到任一 v2 数据消息（`dash/quota/models/heat/mouse`）就显示 v2 界面；之后再收到 v1 `stats` 就切回 v1 界面（已收到的 v2 区块保留）。v2 的 `ping`、`full_refresh` 不切界面。v2 界面只在 400×300 的屏上画（4.2 寸黑白、三色）；别的屏收到 v2 数据仍显示 v1 界面。
+- 解析函数是 `handleLine(view, line, len)`（`src/protocol.cpp`），只更新数据、返回 `OK`/`ERR` 的结果，不碰 `Serial`；`main.cpp` 的串口代码只负责切行再调用它。以后从 WiFi / BLE 收到同样的行，调用同一个函数即可。
+
 不接电脑端程序也能手动测试：在串口监视器里粘贴上面那行 JSON（必须是单行），回车后应看到 `OK`，几秒后屏幕刷新。
 
 ## 7. 显示与刷新策略
 
 - **开机画面**：显示 "Waiting for host..."、串口参数、屏幕型号和分辨率，收到第一条 stats 后切换到仪表盘。
-- **仪表盘**：
+- **仪表盘（v1，收到 `stats` 时）**：
   - 顶部黑条：左边是时间（电脑端发来的 `time`），右边是 `ONLINE`，离线时变成反色的 `OFFLINE`。
   - 左块 **CLAUDE TOKENS**：5h block 的费用、tokens（大号数字）、Burn /min、Block left、Today、Today cost。
   - 右块 **SYSTEM**：CPU、MEM、DISK 条形图，Net up 和 Net down，GPU 条形图和 GPU temp（没有 GPU 数据时隐藏）。
+- **仪表盘（v2，收到 v2 数据消息时，仅 400×300）**：整屏 400×300，左右两栏，中间一条 50% 抖动竖线，区块之间用 50% 抖动横线。不再显示 CPU / 内存 / 磁盘 / 网速 / GPU。
+  - 顶栏（高 24，黑底白字）：左边 `dash.time`，右边 `ONLINE`，离线时变成 `OFFLINE` 徽标（三色屏为强调色底）。
+  - 左栏：**TOTAL TOKENS**（大号总 token + 总费用）；**QUOTA**（每家一行标题：名称 + 套餐，余额型的余额靠右放在同一行，如 `DeepSeek  PAYG  ¥38.66`；下面每项一行：标签、条形图、剩余 %、重置倒计时。行距固定，装不下的整行丢掉、不压缩：3 家 × 2 项 + 1 个余额行刚好放下。条形图剩余部分实心黑，已用部分 12.5% 抖动，`left` ≤ 10 且 ok 时剩余部分和 1 px 外框都用强调色，所以 0% 也看得见）；**MODELS**（名称、token、占比）。
+  - 右栏：**ACTIVITY** 热图（26 列 × 7 行，格 6×6、间距 1，按列从旧到新，每列的月份标签由 `start` 推出；档 0–5 对应 0 / 12.5 / 25 / 50 / 75 / 100% 黑，未知日只画 1 px 外框（空小方块），档 0 全空白；标题右侧 `30d active N`）；**TREND**（`t` 的 0–63 高度画 2 px 折线，未知日处断线，线下 12.5% 抖动填充；标题右侧 `peak ...`，底部三个日期：起点、中点、终点）；**TODAY**（今日 token、费用、数据时间 `tm`）；右下角 **MOUSE** 框（104×58）：电池图标按 `pct` 填充，大号百分比，下面一行状态：`off` 显示 `--%` + `OFF`，`na` 显示 `--%` + `N/A`，充电显示 `CHG`，其余显示 `at` 时间；`pct` ≤ 15 且 ok 时电池外框和填充都用强调色。
+  - 缺失显示：区块从没收到显示 `NO DATA`（热图 / 趋势画外框，中间写字），`na` 显示 `--`，`stale` 在标题右侧加 `STALE`。文字永远是实心黑，不压在抖动上；强调色只用于 `OFFLINE`、额度 ≤ 10、电量 ≤ 15，黑白屏退化为黑。
+  - 刷新依据是显示内容的签名（64 位哈希，覆盖所有显示内容和 ONLINE/OFFLINE）：内容没变就不刷新。
+  - 离线预览：`bash test/preview/run.sh` 把这个界面画成图片，见 9.7。
 - **刷新**：
   - 只有显示内容变化时才刷新。默认用局部刷新，每 20 次局部刷新或每 30 分钟做一次全刷，以清除残影。
   - 两次刷新至少间隔 5 秒。
@@ -195,7 +221,7 @@ pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 
 烧录时用 `--upload-port COMx` 指定唯一的目标端口；端口号每次以 `python host/epaper_host.py --list-ports` 当场列出的为准，不要沿用旧记录里的 COM 号。
 
-上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.1.0 test_pattern=0`，然后是 `READY epaper-sidescreen v1 WS42TRI 400x300`（READY 格式没有变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
+上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.2.0 test_pattern=0`，然后是 `READY epaper-sidescreen v2 WS42TRI 400x300`（协议字段 `v1` 改为 `v2`，其余格式没变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
 
 ### 9.2 驱动路径（`EPD_TRI_PROFILE`）
 
@@ -250,7 +276,7 @@ build_flags =
 诊断行都以 `DIAG ` 开头，和 `OK`/`ERR`/`READY` 互不干扰（电脑端会忽略不认识的行），已有消息的字段和含义都没有改。
 
 ```
-DIAG fw version=1.1.0 test_pattern=0
+DIAG fw version=1.2.0 test_pattern=0
 DIAG epd probe cmd=0x2F reads=0x01,0x01,0x01 rule=0x01->v2_new,else->v2_old basis=read_0x01
 DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback note=0xFF_same_as_undriven_DIN
 DIAG epd config profile=auto_v2 path=v2_new ry_invert=1 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000
@@ -278,6 +304,7 @@ DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 - 黑白平面和红/黄平面同时绘制，每个像素只能是白、黑、红/黄三者之一，所以两个平面的背景始终一致。
 - 红/黄色用在：离线时的 `OFFLINE` 标记（红/黄底白字）、各区标题下的分隔线、达到 `EPD_TRI_ALERT_PCT` 的条形图、开机画面的标题。其余部分和黑白版一样。
 - 没有 GPU 数据时 GPU 行会隐藏；没有 token 数据时显示 `--`，和黑白版相同。
+- v2 界面（见第 7 节）的强调色只用于告警：`OFFLINE` 徽标、剩余 ≤ 10% 的额度条（含外框）、电量 ≤ 15% 的电池（含外框）。热图、趋势、分隔线、标题都不用强调色（强调色不能和抖动混用）。
 
 ### 9.7 测试
 
@@ -286,7 +313,21 @@ DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry
 g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o test_tri && ./test_tri
 ```
 
-测试用一块模拟屏幕：解码软件 SPI、回应 `0x2F`、驱动 BUSY。这只是软件模拟，**不是实屏证据**。覆盖内容：
+v2 的测试和预览（电脑端，需要先在 `firmware/` 下跑过一次 `pio run -e waveshare_esp32_42tri` 把库拉到 `.pio/libdeps/`）：
+
+```bash
+# v2 协议 / 抖动 / 解码 / 签名测试（一条命令，需 MSYS2 g++；Windows 下 g++ 在 C:/msys64/ucrt64/bin）
+g++ -std=c++17 -Wall -Wextra -DARDUINO=100 -DARDUINOJSON_ENABLE_ARDUINO_STRING=0 -DARDUINOJSON_ENABLE_ARDUINO_STREAM=0 -DARDUINOJSON_ENABLE_ARDUINO_PRINT=0 -DARDUINOJSON_ENABLE_PROGMEM=0 -Itest/host_shim -Isrc -I.pio/libdeps/waveshare_esp32_42tri/ArduinoJson/src test/native/test_dash.cpp src/protocol.cpp -o test_dash && ./test_dash
+
+# 离线预览：编译真正的 src/dashboard_v2.cpp + Adafruit GFX + U8g2，输出 test/preview/out/*.ppm
+bash test/preview/run.sh        # 可加参数放大，如 bash test/preview/run.sh 3；再加一个文件名（每行一条协议消息）会另外画出 out/live.ppm
+```
+
+- `test_dash` 覆盖：抖动各档的黑点比例、档位嵌套、按绝对坐标对齐（相邻区块不出接缝）；字符串截断（UTF-8 不切半个字）、模型名 `~`、热图 / 趋势字符解码、日期推算；`handleLine` 对 v1 / v2 各消息的解析、`bad_version` / `too_long` / `missing_field` / `bad_field` 等错误码、出错不改数据、`na` 清空区块、界面切换；内容签名（每个显示项变化都会改变，重复消息不变）。
+- 预览用示例消息生成：`normal`（正常）、`normal_bw`（黑白屏）、`alert`（额度告警 + 低电量 + OFFLINE）、`stale_off`（数据过期 + 鼠标 off）、`stale_mouse`、`charging`、`na_all`、`partial`（只收到 dash）、`missing`（全缺失）、`stress`（4 家 × 3 项额度）。红色是强调色。预览只说明绘图代码画出什么，**不是实屏照片**：墨水屏的对比度、抖动观感、红 / 黄色都要烧录后看。
+- 注意：`ARDUINOJSON_ENABLE_*` 几个 `-D` 是因为电脑上用的是 `test/host_shim/Arduino.h` 这个最小替身，不是真正的 Arduino 核心。
+
+下面是三色驱动测试（test_tri）。它用一块模拟屏幕：解码软件 SPI、回应 `0x2F`、驱动 BUSY。这只是软件模拟，**不是实屏证据**。覆盖内容：
 
 - **驱动**：三条路径各自的命令序列、平面寄存器和红/黄极性；指定路径时不读回；读回结果不一致时报故障且不发送数据；BUSY 卡住时在超时内报故障，之后不再尝试；读回 `0xFF` 时日志标为兜底而不是识别。
 - **串口不中断**：整个刷新过程中串口服务间隔不超过 1 ms，两次服务之间最多发 51 个 SPI 字节。

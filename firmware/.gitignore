@@ -5,3 +5,7 @@
 .vscode/ipch
 test_tri
 test_tri.exe
+test_dash
+test_dash.exe
+test/preview/out/
+test/preview/build/
