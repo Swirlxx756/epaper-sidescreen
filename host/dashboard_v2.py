@@ -254,8 +254,8 @@ def build_models(snap: TmSnapshot | None, now: datetime, primary: str = "today")
 
 
 def heat_window(today, weeks: int):
-    """整周窗口：最近 `weeks` 周，起点是最早那周的周一，终点是今天。返回 (start, 天数)。"""
-    start = today - timedelta(days=today.weekday() + 7 * (weeks - 1))   # weekday(): 周一 = 0
+    """整周窗口（一周从周日开始）：最近 `weeks` 周，起点是最早那周的周日，终点是今天。返回 (start, 天数)。"""
+    start = today - timedelta(days=(today.weekday() + 1) % 7 + 7 * (weeks - 1))   # weekday(): 周一 = 0，周日 = 6
     return start, (today - start).days + 1
 
 

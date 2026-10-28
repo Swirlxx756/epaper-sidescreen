@@ -300,11 +300,11 @@ void drawQuota(Painter& p, const Quota& q) {
 // Right column
 // ---------------------------------------------------------------------
 
-// Heat calendar: 7 rows (Monday..Sunday, no labels), one column per week, the
+// Heat calendar: 7 rows (Sunday..Saturday, no labels), one column per week, the
 // oldest week on the left, today in the last column; the last 10 weeks are
 // shown. 18 px square cells without outline or gap (180 x 126 in total). Each
-// day is filled by heatInk (white -> red -> red + black); unknown = sparse
-// black diagonal dots on white; today is marked by a small triangle to the
+// day is filled by heatInk (white -> red -> red + black); unknown and 0 stay
+// white; today is marked by a small triangle to the
 // right of the grid, pointing at its row.
 void drawHeatGrid(Painter& p, const Heat& h) {
   const int firstRow = h.firstRow();
@@ -354,37 +354,30 @@ void drawHeat(Painter& p, const Heat& h) {
 
 // Trend: the days the calendar shows (unknown = 0) on a split time axis (the
 // last 15 days take the right half, the earlier days the left half, see
-// trendX), a monotone cubic curve through each day's real value, one knot per
-// day (smooth, no corners, no overshoot: peaks and valleys are the days
-// themselves). Only the 2 px curve in the accent colour (black on B/W): no
-// fill, no axes. Static buffers: the stack of
-// the loop task is shared with the serial parser.
+// trendX), a Catmull-Rom curve through each day's real value, one knot per day:
+// the slope at a day is the chord between its two neighbours, so the curve
+// keeps flowing through a day instead of flattening at every one (a monotone
+// spline levels off at each up/down day, which looks wavy on daily data). The
+// small overshoot this allows is clipped to the chart (0 .. peak). The curve
+// is sampled densely and stroked with a round brush of TREND_STROKE px, so a
+// steep part is as thick as a flat one. Only the curve in the accent colour
+// (black on B/W): no fill, no axes. Static buffers: the stack of the loop task
+// is shared with the serial parser.
+#ifndef TREND_STROKE
+#define TREND_STROKE 1
+#endif
 float g_xs[HEAT_MAX], g_ys[HEAT_MAX], g_ms[HEAT_MAX];
 
-// Fritsch-Carlson monotone cubic tangents for m points.
-void monotoneTangents(const float* x, const float* y, float* m, int n) {
+// Catmull-Rom tangents for knots with uneven x: the slope of the chord through
+// both neighbours; the two ends use their single segment.
+void curveTangents(const float* x, const float* y, float* m, int n) {
   if (n < 2) {
     m[0] = 0;
     return;
   }
-  float d[HEAT_MAX];
-  for (int k = 0; k + 1 < n; k++) d[k] = (y[k + 1] - y[k]) / (x[k + 1] - x[k]);
-  m[0] = d[0];
-  m[n - 1] = d[n - 2];
-  for (int k = 1; k + 1 < n; k++) m[k] = (d[k - 1] * d[k] <= 0) ? 0 : (d[k - 1] + d[k]) / 2;
-  for (int k = 0; k + 1 < n; k++) {
-    if (d[k] == 0) {
-      m[k] = m[k + 1] = 0;
-      continue;
-    }
-    float a = m[k] / d[k], b = m[k + 1] / d[k];
-    float s2 = a * a + b * b;
-    if (s2 > 9) {
-      float tau = 3 / sqrtf(s2);
-      m[k] = tau * a * d[k];
-      m[k + 1] = tau * b * d[k];
-    }
-  }
+  m[0] = (y[1] - y[0]) / (x[1] - x[0]);
+  m[n - 1] = (y[n - 1] - y[n - 2]) / (x[n - 1] - x[n - 2]);
+  for (int k = 1; k + 1 < n; k++) m[k] = (y[k + 1] - y[k - 1]) / (x[k + 1] - x[k - 1]);
 }
 
 float hermite(const float* x, const float* y, const float* m, int k, float xv) {
@@ -392,6 +385,36 @@ float hermite(const float* x, const float* y, const float* m, int k, float xv) {
   float t = (xv - x[k]) / h, t2 = t * t, t3 = t2 * t;
   return (2 * t3 - 3 * t2 + 1) * y[k] + (t3 - 2 * t2 + t) * h * m[k] + (-2 * t3 + 3 * t2) * y[k + 1] +
          (t3 - t2) * h * m[k + 1];
+}
+
+// Round brush of TREND_STROKE px centred on (x, y): 1 = one pixel, 2 = 2 x 2,
+// 3 = a plus (3 x 3 without the corners).
+void stamp(Adafruit_GFX& g, int x, int y, uint16_t c) {
+#if TREND_STROKE <= 1
+  g.drawPixel(x, y, c);
+#elif TREND_STROKE == 2
+  g.fillRect(x, y, 2, 2, c);
+#else
+  g.drawFastHLine(x - 1, y, 3, c);
+  g.drawFastVLine(x, y - 1, 3, c);
+#endif
+}
+
+// Brush along the pixel line from (x0, y0) to (x1, y1) (Bresenham), the first point excluded.
+void strokeTo(Adafruit_GFX& g, int x0, int y0, int x1, int y1, uint16_t c) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy;
+  while (x0 != x1 || y0 != y1) {
+    int e2 = 2 * err;
+    if (e2 >= dy) {
+      err += dy;
+      x0 += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      y0 += sy;
+    }
+    stamp(g, x0, y0, c);
+  }
 }
 
 void drawTrend(Painter& p, const Heat& h) {
@@ -417,8 +440,9 @@ void drawTrend(Painter& p, const Heat& h) {
   }
 
   const uint16_t curveColor = p.style.tri ? p.style.accent : BLACK;
-  // Value 0 sits 3 px above the bottom, 63 (= peak) touches the top; the 2 px line occupies y..y+1.
-  auto py = [&](float v) { return (float)(CHART_Y1 - 3) - v * (float)(ch - 5) / 63.0f; };
+  // Value 0 sits 3 px above the bottom, 63 (= peak) 2 px below the top, so the brush stays inside.
+  const float yTop = (float)(CHART_Y0 + 2), yBottom = (float)(CHART_Y1 - 3);
+  auto py = [&](float v) { return yBottom - v * (yBottom - yTop) / 63.0f; };
 
   const int from = h.firstDay();
   const int m = trendValues(h.trend, from, n, g_ys);  // one value per shown day
@@ -427,26 +451,23 @@ void drawTrend(Painter& p, const Heat& h) {
     g_ys[k] = py(g_ys[k]);
   }
   if (m >= 2) {
-    monotoneTangents(g_xs, g_ys, g_ms, m);
-    int xa = (int)(g_xs[0] + 0.5f), xb = (int)(g_xs[m - 1] + 0.5f);
-    int k = 0, kn = 0;
-    auto yAt = [&](float xv) {
-      while (k + 2 < m && xv > g_xs[k + 1]) k++;
-      while (k > 0 && xv < g_xs[k]) k--;
-      return hermite(g_xs, g_ys, g_ms, k, xv);
-    };
-    for (int x = xa; x <= xb; x++) {
-      float ya = yAt((float)x), yb = x < xb ? yAt((float)x + 1.0f) : ya;
-      // Left half: several days can fall into one pixel column; take their knots in too so no spike is lost.
-      for (; kn < m && g_xs[kn] < (float)x + 1.0f; kn++) {
-        if (g_xs[kn] < (float)x) continue;
-        if (g_ys[kn] < ya) ya = g_ys[kn];
-        if (g_ys[kn] > yb) yb = g_ys[kn];
+    curveTangents(g_xs, g_ys, g_ms, m);
+    // Sample each segment at about 4 points per pixel of its length, round, and stroke from point to point.
+    int px = (int)lroundf(g_xs[0]), pyi = (int)lroundf(g_ys[0]);
+    stamp(p.g, px, pyi, curveColor);
+    for (int k = 0; k + 1 < m; k++) {
+      float dx = g_xs[k + 1] - g_xs[k], dy = fabsf(g_ys[k + 1] - g_ys[k]);
+      int steps = 1 + (int)(4.0f * (dx > dy ? dx : dy));
+      for (int i = 1; i <= steps; i++) {
+        float xv = g_xs[k] + dx * (float)i / (float)steps;
+        float yv = i == steps ? g_ys[k + 1] : hermite(g_xs, g_ys, g_ms, k, xv);
+        if (yv < yTop) yv = yTop;  // overshoot past the peak or below 0 is clipped
+        if (yv > yBottom) yv = yBottom;
+        int nx = (int)lroundf(xv), ny = (int)lroundf(yv);
+        if (nx != px || ny != pyi) strokeTo(p.g, px, pyi, nx, ny, curveColor);
+        px = nx;
+        pyi = ny;
       }
-      int lo = (int)(ya < yb ? ya : yb), hi = (int)(ya < yb ? yb : ya);
-      if (lo < CHART_Y0) lo = CHART_Y0;
-      if (hi + 1 > CHART_Y1) hi = CHART_Y1 - 1;
-      p.g.drawFastVLine(x, lo, hi - lo + 2, curveColor);
     }
   } else if (m == 1) {
     p.g.fillRect((int)(g_xs[0] + 0.5f) - 1, (int)(g_ys[0] + 0.5f) - 1, 3, 3, curveColor);
@@ -469,10 +490,7 @@ void drawTrend(Painter& p, const Heat& h) {
 }
 
 void drawModels(Painter& p, const Models& m) {
-  char title[24];
-  if (m.got && m.scope[0]) snprintf(title, sizeof(title), "MODELS (%s)", m.scope);
-  else snprintf(title, sizeof(title), "MODELS");
-  p.title(COL_R0, COL_R1, MODELS_TITLE, title, nullptr, m.got && m.st == ST_STALE);
+  p.title(COL_R0, COL_R1, MODELS_TITLE, "MODELS", nullptr, m.got && m.st == ST_STALE);  // no scope (TODAY / TOTAL) in the title
   if (!m.got || m.st == ST_NA) {
     p.placeholder(COL_R0, MODELS_TITLE + 6, COL_R1 - COL_R0 + 1, 50, m.got ? "--" : "NO DATA", false);
     return;

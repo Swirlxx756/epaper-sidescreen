@@ -17,7 +17,7 @@
 namespace dash {
 
 // Heat / trend: the host sends whole weeks (10 weeks = 64..70 days by default,
-// the first day is a Monday); the firmware lays out by the string length it
+// the first day is a Sunday); the firmware lays out by the string length it
 // gets and keeps at most the last HEAT_MAX days (16 weeks, tolerance for older
 // hosts). The calendar shows the last HEAT_CAL_WEEKS weeks, 7 days each.
 constexpr int HEAT_MAX = 112;
@@ -168,6 +168,8 @@ inline int weekdayMon0(const Ymd& a) {
   int w = (int)((daysFromCivil(a.y, a.m, a.d) + 3) % 7);
   return w < 0 ? w + 7 : w;
 }
+// Weekday, Sunday = 0 .. Saturday = 6: the calendar's row order (the week starts on Sunday).
+inline int weekdaySun0(const Ymd& a) { return a.valid() ? (weekdayMon0(a) + 1) % 7 : 0; }
 
 inline Ymd parseYmd(const char* s) {
   Ymd r;
@@ -257,10 +259,10 @@ struct Heat {
     memset(days, UNKNOWN, sizeof(days));
     memset(trend, UNKNOWN, sizeof(trend));
   }
-  // Calendar slots: col = weekday (0 = Monday), row = week (oldest first, today
-  // in the last week). Day 0 sits at its weekday (start is a Monday on the
-  // default host). On screen a week is a column and a weekday is a row.
-  int slot(int i) const { return weekdayMon0(start) + i; }
+  // Calendar slots: col = weekday (0 = Sunday), row = week (Sunday..Saturday,
+  // oldest first, today in the last week). Day 0 sits at its weekday (start is
+  // a Sunday on the default host). On screen a week is a column and a weekday is a row.
+  int slot(int i) const { return weekdaySun0(start) + i; }
   int col(int i) const { return slot(i) % HEAT_CAL_COLS; }
   int row(int i) const { return slot(i) / HEAT_CAL_COLS; }
   int totalRows() const { return n == 0 ? 0 : row(n - 1) + 1; }
@@ -269,7 +271,7 @@ struct Heat {
   int shownRows() const { return totalRows() - firstRow(); }
   // First day (index) that is on screen; TREND uses the same days.
   int firstDay() const {
-    int d = firstRow() * HEAT_CAL_COLS - weekdayMon0(start);
+    int d = firstRow() * HEAT_CAL_COLS - weekdaySun0(start);
     return d < 0 ? 0 : d;
   }
 };

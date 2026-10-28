@@ -200,10 +200,10 @@ class HeatTests(unittest.TestCase):
 
     def test_range_rows_and_lengths(self):
         m = self.msg
-        # 10-28 是周三：15 周 = 最早一周的周一 07-20 起 14*7 + 3 = 101 天
-        self.assertEqual((m["start"], m["end"], m["rows"]), ("2026-07-20", "2026-10-28", 7))
-        self.assertEqual((len(m["d"]), len(m["t"])), (101, 101))
-        self.assertEqual(datetime.fromisoformat(m["start"]).weekday(), 0)
+        # 10-28 是周三：15 周 = 最早一周的周日 07-19 起 14*7 + 4 = 102 天
+        self.assertEqual((m["start"], m["end"], m["rows"]), ("2026-07-19", "2026-10-28", 7))
+        self.assertEqual((len(m["d"]), len(m["t"])), (102, 102))
+        self.assertEqual(datetime.fromisoformat(m["start"]).weekday(), 6)
         self.assertEqual((m["peak"], m["active"]), ("1.13B", 6))
         self.assertNotIn("active30", m)
 
@@ -219,27 +219,27 @@ class HeatTests(unittest.TestCase):
                 with self.subTest(today=today.date(), weeks=weeks):
                     snap = tm_source.TmSnapshot(observed_at=today.astimezone(timezone.utc))
                     m = dv.build_heat(snap, today, 7, weeks)
-                    self.assertEqual(len(m["d"]), (weeks - 1) * 7 + offset + 1)
-                    self.assertEqual(datetime.fromisoformat(m["start"]).weekday(), 0)
+                    self.assertEqual(len(m["d"]), (weeks - 1) * 7 + (offset + 1) % 7 + 1)   # 周日 = 本周第 1 天
+                    self.assertEqual(datetime.fromisoformat(m["start"]).weekday(), 6)
                     self.assertEqual(m["end"], today.date().isoformat())
 
     def test_weeks_option_changes_the_window(self):
-        m = dv.build_heat(snapshot(), NOW, 7, 4)     # 周三：3*7 + 3 = 24 天，从 10-05（周一）起
-        self.assertEqual((m["start"], len(m["d"])), ("2026-10-05", 24))
-        self.assertEqual(m["d"][:15], "-" * 15)      # 10-05..10-19 还没有记录
-        self.assertEqual(m["d"][15:], "23460006C")
+        m = dv.build_heat(snapshot(), NOW, 7, 4)     # 周三：3*7 + 4 = 25 天，从 10-04（周日）起
+        self.assertEqual((m["start"], len(m["d"])), ("2026-10-04", 25))
+        self.assertEqual(m["d"][:16], "-" * 16)      # 10-04..10-19 还没有记录
+        self.assertEqual(m["d"][16:], "23460006C")
 
     def test_density_levels_unknown_and_zero_days(self):
         d = self.msg["d"]
         # 10-20 起有记录；10-24..26 所有设备都已在记录却没数据 = 真 0；10-20 之前没记录 = 未知
-        self.assertEqual(d[:92], "-" * 92)
-        self.assertEqual(d[92:], "23460006C")   # 10-20..10-28：ceil(v/peak*12)，10–12 档写作 A–C
+        self.assertEqual(d[:93], "-" * 93)
+        self.assertEqual(d[93:], "23460006C")   # 10-20..10-28：ceil(v/peak*12)，10–12 档写作 A–C
         self.assertEqual(set(d), set("-02346C"))
 
     def test_trend_heights_are_base64_chars_relative_to_peak(self):
         t = self.msg["t"]
-        self.assertEqual(t[:92], "-" * 92)
-        self.assertEqual(t[92:], "GLRcAAAc/")    # 100M->6, 200M->11, 300M->17, 500M->28, 0->0, 1.13B->63
+        self.assertEqual(t[:93], "-" * 93)
+        self.assertEqual(t[93:], "GLRcAAAc/")    # 100M->6, 200M->11, 300M->17, 500M->28, 0->0, 1.13B->63
 
     def test_boundaries_exactly_on_a_level_edge(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-10-22",
@@ -250,26 +250,26 @@ class HeatTests(unittest.TestCase):
         self.assertEqual(d[-7:], "12239C0")
 
     def test_peak_and_active_cover_the_whole_window(self):
-        snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-07-20",
-                                    daily={"2026-07-20": 5, "2026-09-10": 1, "2026-10-28": 10})
+        snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-07-19",
+                                    daily={"2026-07-19": 5, "2026-09-10": 1, "2026-10-28": 10})
         m = dv.build_heat(snap, NOW)
         self.assertEqual((m["d"][0], m["d"][-1]), ("6", "C"))
-        self.assertEqual((m["active"], m["peak"]), (3, "10"))   # 最早一天（07-20 周一）也在窗口里
-        snap.daily["2026-07-19"] = 999                           # 前一天（周日）落在窗口外
+        self.assertEqual((m["active"], m["peak"]), (3, "10"))   # 最早一天（07-19 周日）也在窗口里
+        snap.daily["2026-07-18"] = 999                           # 前一天（周六）落在窗口外
         self.assertEqual(dv.build_heat(snap, NOW)["peak"], "10")
 
     def test_all_unknown_and_na(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc))
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"], m["t"], m["active"]), ("-" * 101, "-" * 101, 0))
+        self.assertEqual((m["d"], m["t"], m["active"]), ("-" * 102, "-" * 102, 0))
         self.assertNotIn("peak", m)
         self.assertEqual(dv.build_heat(None, NOW), {"v": 2, "type": "heat", "st": "na", "rows": 7,
-                                                   "start": "2026-07-20", "end": "2026-10-28"})
+                                                   "start": "2026-07-19", "end": "2026-10-28"})
 
     def test_all_zero_known_days(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-01-01")
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"], m["t"], m["peak"], m["active"]), ("0" * 101, "A" * 101, "0", 0))
+        self.assertEqual((m["d"], m["t"], m["peak"], m["active"]), ("0" * 102, "A" * 102, "0", 0))
 
 
 class MouseTests(unittest.TestCase):
@@ -526,7 +526,7 @@ class PusherTests(unittest.TestCase):
         self.p.set_options(heat_rows=5)
         self.assertEqual(dict(self.p.due(6, NOW))["heat"]["rows"], 5)
         self.p.set_options(heat_weeks=4)
-        self.assertEqual(len(dict(self.p.due(7, NOW))["heat"]["d"]), 24)
+        self.assertEqual(len(dict(self.p.due(7, NOW))["heat"]["d"]), 25)
 
     def test_set_options_ignores_invalid_values(self):
         self.p.set_options(primary="weekly", heat_rows=6, heat_weeks=3)

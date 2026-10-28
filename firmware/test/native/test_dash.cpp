@@ -231,6 +231,9 @@ static void test_strings() {
   CHECK(weekdayMon0(civilFromDays(0)) == 3);
   CHECK(weekdayMon0(parseYmd("2024-02-29")) == 3);
   CHECK(weekdayMon0(parseYmd("2026-10-25")) == 6 && weekdayMon0(parseYmd("2026-10-26")) == 0);
+  // Calendar order (Sunday = 0): 2026-10-25 is a Sunday, 10-24 a Saturday, 10-28 a Wednesday; invalid -> 0.
+  CHECK(weekdaySun0(parseYmd("2026-10-25")) == 0 && weekdaySun0(parseYmd("2026-10-24")) == 6);
+  CHECK(weekdaySun0(parseYmd("2026-10-28")) == 3 && weekdaySun0(parseYmd("")) == 0);
   Ymd leap = addDays(parseYmd("2028-02-28"), 1);
   CHECK(leap.m == 2 && leap.d == 29);
   Ymd yr = addDays(parseYmd("2026-12-31"), 1);
@@ -379,17 +382,18 @@ static void test_v2() {
   CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 7 && v.d.heat.start.d == 20);
   CHECK_STR(v.d.heat.peak, "1.19B");
   CHECK(v.d.heat.active == 41);
-  // Horizontal calendar, 7 columns Monday..Sunday, one row per week, left to right, top to bottom.
-  CHECK(weekdayMon0(v.d.heat.start) == 0);
-  CHECK(v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
-  CHECK(v.d.heat.col(6) == 6 && v.d.heat.row(6) == 0);
-  CHECK(v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1);
-  // Today is 2026-10-28, a Wednesday: column 2 of the last row. 100 / 7 = 14 -> 15 rows in total.
-  CHECK(v.d.heat.col(100) == 2 && v.d.heat.row(100) == 14);
+  // Calendar weeks run Sunday..Saturday (slot 0 = Sunday, the top row on screen); this sample starts on a
+  // Monday, so day 0 is slot 1 of the first week.
+  CHECK(weekdaySun0(v.d.heat.start) == 1);
+  CHECK(v.d.heat.col(0) == 1 && v.d.heat.row(0) == 0);
+  CHECK(v.d.heat.col(5) == 6 && v.d.heat.row(5) == 0);
+  CHECK(v.d.heat.col(6) == 0 && v.d.heat.row(6) == 1);  // the first Sunday starts the next week
+  // Today is 2026-10-28, a Wednesday: slot 3 of the last week. 101 / 7 = 14 -> 15 weeks in total.
+  CHECK(v.d.heat.col(100) == 3 && v.d.heat.row(100) == 14);
   CHECK(v.d.heat.totalRows() == 15);
-  // Only the last 10 weeks are shown: weeks 5..14 -> shown weeks 0..9, the first shown day is 35 (a Monday).
-  CHECK(v.d.heat.firstRow() == 5 && v.d.heat.shownRows() == 10 && v.d.heat.firstDay() == 35);
-  CHECK(v.d.heat.row(35) - v.d.heat.firstRow() == 0 && v.d.heat.col(35) == 0);
+  // Only the last 10 weeks are shown: weeks 5..14 -> shown weeks 0..9, the first shown day is 34 (a Sunday).
+  CHECK(v.d.heat.firstRow() == 5 && v.d.heat.shownRows() == 10 && v.d.heat.firstDay() == 34);
+  CHECK(v.d.heat.row(34) - v.d.heat.firstRow() == 0 && v.d.heat.col(34) == 0);
   CHECK(v.d.heat.row(100) - v.d.heat.firstRow() == 9);
   // Every shown day has its own cell.
   {
@@ -417,33 +421,33 @@ static void test_v2() {
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 35) + "\"}");
   CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[20] == 1);
 
-  // The window length comes from the data length. Default host: 5 weeks, 29..35 days, first day a Monday.
+  // The window length comes from the data length. Whole weeks: 5 weeks, 29..35 days, first day a Sunday.
   for (int len : {29, 30, 33, 35}) {
-    r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"d\":\"" + rep('2', len) + "\"}");
+    r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-27\",\"d\":\"" + rep('2', len) + "\"}");
     CHECK(r.ok && v.d.heat.n == len && v.d.heat.totalRows() == 5 && v.d.heat.firstRow() == 0 && v.d.heat.firstDay() == 0);
   }
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"d\":\"" + rep('2', 28) + "\"}");  // exactly 4 weeks
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-27\",\"d\":\"" + rep('2', 28) + "\"}");  // exactly 4 weeks
   CHECK(r.ok && v.d.heat.totalRows() == 4 && v.d.heat.shownRows() == 4);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-08-24\",\"d\":\"" + rep('2', 71) + "\"}");  // 11th week: oldest week dropped
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-08-23\",\"d\":\"" + rep('2', 71) + "\"}");  // 11th week: oldest week dropped
   CHECK(r.ok && v.d.heat.totalRows() == 11 && v.d.heat.firstRow() == 1 && v.d.heat.shownRows() == 10 && v.d.heat.firstDay() == 7);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"01234512\"}");  // 8 days from a Monday: 2 rows
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"d\":\"01234512\"}");  // 8 days from a Sunday: 2 weeks
   CHECK(r.ok && v.d.heat.n == 8 && v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1 && v.d.heat.totalRows() == 2);
-  // A start that is not a Monday shifts day 0 to its weekday: Sunday start -> column 6, then the next row.
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"d\":\"" + rep('2', 10) + "\"}");
-  CHECK(r.ok && weekdayMon0(v.d.heat.start) == 6 && v.d.heat.col(0) == 6 && v.d.heat.row(0) == 0);
+  // A start that is not a Sunday shifts day 0 to its weekday: Saturday start -> slot 6, then the next week.
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-24\",\"d\":\"" + rep('2', 10) + "\"}");
+  CHECK(r.ok && weekdaySun0(v.d.heat.start) == 6 && v.d.heat.col(0) == 6 && v.d.heat.row(0) == 0);
   CHECK(v.d.heat.col(1) == 0 && v.d.heat.row(1) == 1 && v.d.heat.totalRows() == 3);
   // Short strings and a single day
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"0123\",\"t\":\"A-BC\"}");
   CHECK(r.ok && v.d.heat.n == 4 && v.d.heat.days[3] == 3 && v.d.heat.trend[1] == UNKNOWN && v.d.heat.trend[3] == 2);
   CHECK(v.d.heat.days[4] == UNKNOWN && v.d.heat.totalRows() == 1);  // beyond n: unknown
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-28\",\"d\":\"5\"}");
-  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.totalRows() == 1 && v.d.heat.col(0) == 2);
+  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.totalRows() == 1 && v.d.heat.col(0) == 3);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"0123458D\"}");
   CHECK(r.ok == false);  // 'D' is not a density level (0..9, A..C)
   // The old `rows` field is ignored (any value, even a bad one, is accepted and changes nothing).
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"rows\":5,\"d\":\"" + rep('2', 35) + "\"}");
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-27\",\"rows\":5,\"d\":\"" + rep('2', 35) + "\"}");
   CHECK(r.ok && v.d.heat.totalRows() == 5 && v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"rows\":99,\"d\":\"" + rep('2', 35) + "\"}");
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-27\",\"rows\":99,\"d\":\"" + rep('2', 35) + "\"}");
   CHECK(r.ok && v.d.heat.totalRows() == 5);
   // An old host sending 182 days: only the last 112 are kept (16 weeks, start moves forward by 70 days);
   // the calendar still shows the last 10 weeks.
@@ -455,7 +459,7 @@ static void test_v2() {
   Ymd moved = addDays(parseYmd("2026-04-27"), 70);
   CHECK(v.d.heat.start.m == moved.m && v.d.heat.start.d == moved.d);
   CHECK(v.d.heat.trend[56] == decodeTrend('3'));
-  CHECK(v.d.heat.totalRows() == 16 && v.d.heat.shownRows() == 10 && v.d.heat.firstDay() == 42);
+  CHECK(v.d.heat.totalRows() == 17 && v.d.heat.shownRows() == 10 && v.d.heat.firstDay() == 48);  // day 0 is a Monday = slot 1
 
   // mouse
   r = feed(v, MOUSE);
