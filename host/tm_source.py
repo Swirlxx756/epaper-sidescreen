@@ -23,7 +23,7 @@ log = logging.getLogger("epaper_host.tm")
 # 额度只显示这四家，顺序固定；值 = 屏幕上的名字
 PROVIDERS = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigrav", "deepseek": "DeepSeek"}
 MAX_MODELS = 5
-MAX_ITEMS = 2  # 每家最多 2 个额度项（屏上额度区只放得下 3 家 × 2 项 + 1 行余额）
+MAX_ITEMS = 3  # 每家最多 3 个额度项
 
 # Antigravity 的窗口标签是 "<模型组> 5-hour" / "<模型组> weekly"
 _GROUP_ABBR = {"gemini": "Gem", "claude/gpt": "G/C"}

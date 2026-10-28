@@ -41,20 +41,20 @@ static HandleResult feed(ViewState& v, const std::string& line) { return handleL
 
 static std::string rep(char c, int n) { return std::string(n, c); }
 
-// 182 days: first 160 unknown, last 22 known (0..5 cycling).
+// 30 days: first 8 unknown, last 22 known (0..5 cycling).
 static std::string sampleHeatD() {
-  std::string s = rep('-', 160);
+  std::string s = rep('-', 8);
   for (int i = 0; i < 22; i++) s += (char)('0' + i % 6);
   return s;
 }
 static std::string sampleHeatT() {
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string s = rep('-', 160);
+  std::string s = rep('-', 8);
   for (int i = 0; i < 22; i++) s += alpha[(i * 3) % 64];
   return s;
 }
 static std::string heatMsg(const std::string& d, const std::string& t, const char* extra = "") {
-  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-04-30\",\"end\":\"2026-10-28\",\"d\":\"" + d +
+  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-09-29\",\"end\":\"2026-10-28\",\"d\":\"" + d +
          "\",\"t\":\"" + t + "\",\"peak\":\"1.19B\",\"active30\":21" + extra + "}";
 }
 
@@ -223,6 +223,11 @@ static void test_strings() {
   CHECK(e2.y == 2026 && e2.m == 10 && e2.d == 28);
   Ymd mid = addDays(s, 90);
   CHECK(mid.m == 7 && mid.d == 29);
+  // Weekdays (Monday = 0): 2026-10-28 is a Wednesday, 1970-01-01 a Thursday, 2024-02-29 a Thursday.
+  CHECK(weekdayMon0(parseYmd("2026-10-28")) == 2);
+  CHECK(weekdayMon0(civilFromDays(0)) == 3);
+  CHECK(weekdayMon0(parseYmd("2024-02-29")) == 3);
+  CHECK(weekdayMon0(parseYmd("2026-10-25")) == 6 && weekdayMon0(parseYmd("2026-10-26")) == 0);
   Ymd leap = addDays(parseYmd("2028-02-28"), 1);
   CHECK(leap.m == 2 && leap.d == 29);
   Ymd yr = addDays(parseYmd("2026-12-31"), 1);
@@ -348,22 +353,46 @@ static void test_v2() {
   // heat
   r = feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
   CHECK(r.ok && v.d.heat.got && v.d.heat.hasDays && v.d.heat.hasTrend);
-  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[159] == UNKNOWN);
-  CHECK(v.d.heat.days[160] == 0 && v.d.heat.days[161] == 1 && v.d.heat.days[165] == 5 && v.d.heat.days[166] == 0);
-  CHECK(v.d.heat.trend[159] == UNKNOWN && v.d.heat.trend[160] == 0 && v.d.heat.trend[161] == 3);
-  CHECK(v.d.heat.trend[181] == (21 * 3) % 64);
-  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 4 && v.d.heat.start.d == 30);
-  CHECK(v.d.heat.end.m == 10 && v.d.heat.end.d == 28);
+  CHECK(v.d.heat.n == 30);
+  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[7] == UNKNOWN);
+  CHECK(v.d.heat.days[8] == 0 && v.d.heat.days[9] == 1 && v.d.heat.days[13] == 5 && v.d.heat.days[14] == 0);
+  CHECK(v.d.heat.trend[7] == UNKNOWN && v.d.heat.trend[8] == 0 && v.d.heat.trend[9] == 3);
+  CHECK(v.d.heat.trend[29] == (21 * 3) % 64);
+  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 9 && v.d.heat.start.d == 29);
+  // Weekday alignment: 2026-09-29 is a Tuesday, the last day (10-28) a Wednesday.
+  CHECK(weekdayMon0(v.d.heat.start) == 1);
+  CHECK(v.d.heat.slot(0) % 7 == 1 && v.d.heat.slot(29) % 7 == 2);
+  CHECK(v.d.heat.slot(29) / 7 == 4 && v.d.heat.rows() == 5);
   CHECK_STR(v.d.heat.peak, "1.19B");
   CHECK(v.d.heat.active30 == 21);
   // Contract example line stays under the 1024 byte limit.
   CHECK(heatMsg(sampleHeatD(), sampleHeatT()).size() < 1024);
   // only d, only t
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 182) + "\"}");
-  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.days[100] == 3);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 182) + "\"}");
-  CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[100] == 1);
-  CHECK(!v.d.heat.start.valid());  // no start -> no month labels, no error
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 30) + "\"}");
+  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.n == 30 && v.d.heat.days[20] == 3);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 30) + "\"}");
+  CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[20] == 1);
+  CHECK(!v.d.heat.start.valid());  // no start -> no weekday header, no error
+
+  // The layout follows the string length, not a fixed 30.
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"0123\",\"t\":\"A-BC\"}");
+  CHECK(r.ok && v.d.heat.n == 4 && v.d.heat.days[3] == 3 && v.d.heat.trend[1] == UNKNOWN && v.d.heat.trend[3] == 2);
+  CHECK(v.d.heat.days[4] == UNKNOWN);  // beyond n: unknown
+  CHECK(weekdayMon0(v.d.heat.start) == 0 && v.d.heat.rows() == 1);  // 2026-10-26 is a Monday
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-28\",\"d\":\"5\"}");
+  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5);
+  // Worst case for rows: starts on a Sunday, 35 days -> exactly 6 rows (the screen has 6).
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"d\":\"" + rep('2', 35) + "\"}");
+  CHECK(r.ok && v.d.heat.n == 35 && weekdayMon0(v.d.heat.start) == 6 && v.d.heat.rows() == 6);
+  // An old host sending 182 days: only the last 35 are kept and start moves forward by 147 days.
+  std::string d182 = rep('-', 147) + "01234501234501234501234501234501234";  // 147 + 35 = 182
+  CHECK(d182.size() == 182);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\",\"d\":\"" + d182 + "\",\"t\":\"" + d182 + "\"}");
+  CHECK(r.ok && v.d.heat.n == 35);
+  CHECK(v.d.heat.days[0] == 0 && v.d.heat.days[5] == 5 && v.d.heat.days[34] == 4);
+  Ymd moved = addDays(parseYmd("2026-04-30"), 147);
+  CHECK(v.d.heat.start.m == moved.m && v.d.heat.start.d == moved.d);  // 2026-09-24
+  CHECK(v.d.heat.trend[0] == decodeTrend('0'));
 
   // mouse
   r = feed(v, MOUSE);
@@ -447,10 +476,11 @@ static void test_v2_errors() {
   EXPECT_ERR("{\"v\":2,\"type\":\"models\"}", "missing_field m");
   EXPECT_ERR("{\"v\":2,\"type\":\"models\",\"m\":[\"x\"]}", "bad_field m");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\"}", "missing_field d");
-  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 181) + "\"}"), "bad_field d");
-  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 183) + "\"}"), "bad_field d");
-  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('7', 182) + "\"}"), "bad_field d");
-  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('!', 182) + "\"}"), "bad_field t");
+  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"\"}", "bad_field d");
+  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"t\":\"\"}", "bad_field t");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 30) + "\",\"t\":\"" + rep('A', 29) + "\"}"), "bad_field t");  // lengths differ
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('7', 30) + "\"}"), "bad_field d");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('!', 30) + "\"}"), "bad_field t");
   EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":" + std::string("12") + "}"), "bad_field d");
   EXPECT_ERR("{\"v\":2,\"type\":\"mouse\",\"st\":\"weird\"}", "bad_field st");
   EXPECT_ERR("{\"v\":2,\"type\":\"dash\",\"st\":5}", "bad_field st");
@@ -514,10 +544,10 @@ static void test_signature() {
   CHECK(changed("{\"v\":2,\"type\":\"mouse\",\"st\":\"off\"}"));
   {
     std::string d = sampleHeatD();
-    d[170] = d[170] == '2' ? '3' : '2';  // one heat cell
+    d[20] = d[20] == '2' ? '3' : '2';  // one heat cell
     CHECK(changed(heatMsg(d, sampleHeatT())));
     std::string t = sampleHeatT();
-    t[181] = t[181] == 'B' ? 'C' : 'B';  // one trend point
+    t[29] = t[29] == 'B' ? 'C' : 'B';  // one trend point
     CHECK(changed(heatMsg(sampleHeatD(), t)));
     std::string d2 = sampleHeatD();
     d2[3] = '1';  // an unknown day becomes known
@@ -548,7 +578,7 @@ static void test_signature() {
   CHECK(x.signature() != y.signature());
   // The model stays small (it is copied on the stack by the scheduler).
   printf("  sizeof(Dash)=%zu sizeof(Heat)=%zu\n", sizeof(Dash), sizeof(Heat));
-  CHECK(sizeof(Dash) < 1500);
+  CHECK(sizeof(Dash) < 1000);
 }
 
 int main() {

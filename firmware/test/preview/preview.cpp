@@ -52,21 +52,32 @@ static bool writePpm(const PlaneCanvas& c, const std::string& path, int scale) {
 // ---------------------------------------------------------------------
 // Example data
 // ---------------------------------------------------------------------
-static std::string heatD() {  // 160 unknown days, then 22 days with activity
-  return std::string(160, '-') + "0012345431205423551234";
+static std::string heatD() {  // 30 days: 8 unknown, then 22 days with activity
+  return "--------0012345431205423551234";
 }
 static std::string heatT() {
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   // heights 0..63 for the 22 known days, with one unknown day inside to show the line break
   int h[22] = {2, 5, 14, 30, 41, 55, 36, 22, 9, 4, 18, 33, 50, 63, 47, 28, 12, 20, 44, 58, 39, 52};
-  std::string s(160, '-');
+  std::string s(8, '-');
   for (int i = 0; i < 22; i++) s += (i == 8) ? '-' : alpha[h[i]];
   return s;
 }
 static std::string heatMsg(const char* st = "ok") {
   return std::string("{\"v\":2,\"type\":\"heat\",\"st\":\"") + st +
-         "\",\"start\":\"2026-04-30\",\"end\":\"2026-10-28\",\"d\":\"" + heatD() + "\",\"t\":\"" + heatT() +
+         "\",\"start\":\"2026-09-29\",\"end\":\"2026-10-28\",\"d\":\"" + heatD() + "\",\"t\":\"" + heatT() +
          "\",\"peak\":\"1.19B\",\"active30\":21}";
+}
+// 35 days starting on a Sunday: the calendar needs all 6 rows.
+static std::string heat35Msg() {
+  std::string d, t;
+  const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (int i = 0; i < 35; i++) {
+    d += (char)('1' + i % 5);
+    t += alpha[(i * 7 + 5) % 64];
+  }
+  return "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-20\",\"d\":\"" + d + "\",\"t\":\"" + t +
+         "\",\"peak\":\"1.30B\",\"active30\":35}";
 }
 
 static std::string dashMsg(const char* st = "ok") {
@@ -172,7 +183,7 @@ int main(int argc, char** argv) {
                  "{\"l\":\"G/C\",\"left\":72,\"rst\":\"4h44m\"},{\"l\":\"Fl\",\"left\":1,\"rst\":\"1m\"}]},"
                  "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5"
                  "1,038.66\"}]}",
-                 modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":100,\"at\":\"19:39\"")},
+                 modelsMsg(), heat35Msg(), mouseMsg("\"st\":\"ok\",\"pct\":100,\"at\":\"19:39\"")},
                 true, true});
 
   // Optional 3rd argument: a file of real protocol lines (e.g. `epaper_host.py --dry-run-v2` output);

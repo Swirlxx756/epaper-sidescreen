@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from tm_source import TmSnapshot
 
 MAX_LINE = 1024
-HEAT_DAYS = 182
+HEAT_DAYS = 30
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 MODEL_NAME_MAX = 18  # 固件显示上限；超过的部分固件也会截断，主机先截可省字节
 

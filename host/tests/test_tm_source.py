@@ -62,7 +62,7 @@ class SnapshotTests(unittest.TestCase):
         claude = provider(self.snap, "claude")  # dev-b 的 ok 读数（09:09:50）比 dev-a（09:09:00）新；unavailable 被忽略
         self.assertTrue(claude.ok)
         self.assertEqual(claude.plan, "Max 5x")
-        self.assertEqual(items(claude), [("5h", 60), ("Wk", 63)])  # Fable 周窗口是第 3 项，放不下
+        self.assertEqual(items(claude), [("5h", 60), ("Wk", 63), ("Fab", 94)])
         codex = provider(self.snap, "codex")      # dev-a 更新（09:09:40 vs 09:05:00）
         self.assertEqual(items(codex), [("5h", 53), ("Wk", 93)])
         self.assertEqual(codex.items[0].resets_at, datetime(2026, 10, 28, 11, 56, tzinfo=timezone.utc))
@@ -70,8 +70,7 @@ class SnapshotTests(unittest.TestCase):
     def test_antigravity_groups_keep_the_scarcer_window_and_shorten_names(self):
         p = provider(self.snap, "antigravity")
         # Gemini 5h 100% / 周 96.8% -> 留周 97；Claude/GPT 5h 71.7% / 周 63.6% -> 留周 64；单独的 Argon 组 0
-        # 三组只放得下两组：留剩余最少的 G/C 和 Arg，顺序不变
-        self.assertEqual(items(p), [("G/C", 64), ("Arg", 0)])
+        self.assertEqual(items(p), [("Gem", 97), ("G/C", 64), ("Arg", 0)])
         self.assertTrue(all(len(i.l) <= 4 for i in p.items))
 
     def test_antigravity_tie_prefers_the_five_hour_window(self):
@@ -84,11 +83,11 @@ class SnapshotTests(unittest.TestCase):
         item = provider(build_snapshot(self.raw, NOW), "antigravity").items[0]
         self.assertEqual((item.l, item.left, item.resets_at.hour), ("Gem", 90, 12))
 
-    def test_at_most_two_items_per_provider(self):
+    def test_at_most_three_items_per_provider(self):
         dev = self.raw["devices"]["dev-a"]
         ag = next(x for x in dev["limits"]["providers"] if x["provider"] == "antigravity")
         ag["windows"] += [{"kind": "weekly", "label": "Other Thing weekly", "usedPercent": 1}]
-        self.assertEqual(len(provider(build_snapshot(self.raw, NOW), "antigravity").items), 2)
+        self.assertEqual(len(provider(build_snapshot(self.raw, NOW), "antigravity").items), 3)
 
     def test_deepseek_balance_and_plan_abbreviation(self):
         p = provider(self.snap, "deepseek")
@@ -144,7 +143,7 @@ class SnapshotTests(unittest.TestCase):
             {"kind": "weekly", "label": "Fable", "usedPercent": -3}]
         dev["limits"]["providers"][0]["updatedAt"] = "2026-10-28T09:10:00.000Z"  # 比 dev-b 新
         self.assertEqual(items(provider(build_snapshot(self.raw, NOW), "claude")),
-                         [("5h", 59), ("Wk", 0)])
+                         [("5h", 59), ("Wk", 0), ("Fab", 100)])
 
 
 class TmSourceTests(unittest.TestCase):

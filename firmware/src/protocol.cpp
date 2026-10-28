@@ -199,29 +199,40 @@ static bool parseHeat(JsonObjectConst o, Heat& h, HandleResult& r) {
 
   JsonVariantConst dv = o["d"], tv = o["t"];
   if (dv.isNull() && tv.isNull()) return fail(r, "missing_field", "d");
+  // d / t length decides the layout (1..HEAT_MAX days; the last char is today).
+  // Longer strings (e.g. an old 182-day host): keep only the last HEAT_MAX.
+  size_t dLen = 0, tLen = 0;
+  const char* ds = nullptr;
+  const char* ts = nullptr;
   if (!dv.isNull()) {
-    const char* s = dv.is<const char*>() ? dv.as<const char*>() : nullptr;
-    if (!s || strlen(s) != (size_t)HEAT_DAYS) return fail(r, "bad_field", "d");
-    for (int i = 0; i < HEAT_DAYS; i++) {
-      uint8_t c = decodeHeat(s[i]);
+    ds = dv.is<const char*>() ? dv.as<const char*>() : nullptr;
+    if (!ds || (dLen = strlen(ds)) == 0) return fail(r, "bad_field", "d");
+  }
+  if (!tv.isNull()) {
+    ts = tv.is<const char*>() ? tv.as<const char*>() : nullptr;
+    if (!ts || (tLen = strlen(ts)) == 0) return fail(r, "bad_field", "t");
+  }
+  if (ds && ts && dLen != tLen) return fail(r, "bad_field", "t");  // same days in both
+  size_t len = ds ? dLen : tLen;
+  size_t skip = len > (size_t)HEAT_MAX ? len - HEAT_MAX : 0;
+  h.n = (uint8_t)(len - skip);
+  if (ds) {
+    for (size_t i = 0; i < len; i++) {
+      uint8_t c = decodeHeat(ds[i]);
       if (c == BAD_CHAR) return fail(r, "bad_field", "d");
-      h.days[i] = c;
+      if (i >= skip) h.days[i - skip] = c;
     }
     h.hasDays = true;
   }
-  if (!tv.isNull()) {
-    const char* s = tv.is<const char*>() ? tv.as<const char*>() : nullptr;
-    if (!s || strlen(s) != (size_t)HEAT_DAYS) return fail(r, "bad_field", "t");
-    for (int i = 0; i < HEAT_DAYS; i++) {
-      uint8_t c = decodeTrend(s[i]);
+  if (ts) {
+    for (size_t i = 0; i < len; i++) {
+      uint8_t c = decodeTrend(ts[i]);
       if (c == BAD_CHAR) return fail(r, "bad_field", "t");
-      h.trend[i] = c;
+      if (i >= skip) h.trend[i - skip] = c;
     }
     h.hasTrend = true;
   }
-  h.start = parseYmd(o["start"].is<const char*>() ? o["start"].as<const char*>() : "");
-  h.end = parseYmd(o["end"].is<const char*>() ? o["end"].as<const char*>() : "");
-  if (!h.end.valid()) h.end = addDays(h.start, HEAT_DAYS - 1);
+  h.start = addDays(parseYmd(o["start"].is<const char*>() ? o["start"].as<const char*>() : ""), (int)skip);
   getStr(o["peak"], h.peak, sizeof(h.peak));
   JsonVariantConst av = o["active30"];
   h.active30 = av.is<double>() ? (int16_t)constrain((int)lround(av.as<double>()), 0, 999) : -1;

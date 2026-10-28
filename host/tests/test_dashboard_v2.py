@@ -95,11 +95,13 @@ class QuotaTests(unittest.TestCase):
     def test_exact_message(self):
         self.assertEqual(dv.build_quota(snapshot(), NOW), {"v": 2, "type": "quota", "st": "ok", "p": [
             {"n": "Claude", "plan": "Max 5x", "i": [
-                {"l": "5h", "left": 60, "rst": "1h57m"}, {"l": "Wk", "left": 63, "rst": "5d8h"}]},
+                {"l": "5h", "left": 60, "rst": "1h57m"}, {"l": "Wk", "left": 63, "rst": "5d8h"},
+                {"l": "Fab", "left": 94, "rst": "5d8h"}]},
             {"n": "Codex", "plan": "Plus", "i": [
                 {"l": "5h", "left": 53, "rst": "2h46m"}, {"l": "Wk", "left": 93, "rst": "6d21h"}]},
             {"n": "Antigrav", "plan": "Pro", "i": [
-                {"l": "G/C", "left": 64, "rst": "1d21h"}, {"l": "Arg", "left": 0, "rst": "1d20h"}]},
+                {"l": "Gem", "left": 97, "rst": "1d21h"}, {"l": "G/C", "left": 64, "rst": "1d21h"},
+                {"l": "Arg", "left": 0, "rst": "1d20h"}]},
             {"n": "DeepSeek", "plan": "PAYG", "bal": "¥38.66"}]})
 
     def test_reset_time_passed_means_unknown_not_full(self):
@@ -154,21 +156,21 @@ class HeatTests(unittest.TestCase):
 
     def test_range_and_lengths(self):
         m = self.msg
-        self.assertEqual((m["start"], m["end"]), ("2026-04-30", "2026-10-28"))
-        self.assertEqual((len(m["d"]), len(m["t"])), (182, 182))
+        self.assertEqual((m["start"], m["end"]), ("2026-09-29", "2026-10-28"))
+        self.assertEqual((len(m["d"]), len(m["t"])), (30, 30))
         self.assertEqual((m["peak"], m["active30"]), ("1.13B", 6))
 
     def test_density_levels_unknown_and_zero_days(self):
         d = self.msg["d"]
         # 10-20 起有记录；10-24..26 所有设备都已在记录却没数据 = 真 0；10-20 之前没记录 = 未知
-        self.assertEqual(d[:173], "-" * 173)
-        self.assertEqual(d[173:], "112300035")   # 10-20..10-28：ceil(v/peak*5)
+        self.assertEqual(d[:21], "-" * 21)
+        self.assertEqual(d[21:], "112300035")   # 10-20..10-28：ceil(v/peak*5)
         self.assertEqual(set(d), set("-01235"))
 
     def test_trend_heights_are_base64_chars_relative_to_peak(self):
         t = self.msg["t"]
-        self.assertEqual(t[:173], "-" * 173)
-        self.assertEqual(t[173:], "GLRcAAAc/")    # 100M->6, 200M->11, 300M->17, 500M->28, 0->0, 1.13B->63
+        self.assertEqual(t[:21], "-" * 21)
+        self.assertEqual(t[21:], "GLRcAAAc/")    # 100M->6, 200M->11, 300M->17, 500M->28, 0->0, 1.13B->63
 
     def test_boundaries_exactly_on_a_level_edge(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-10-22",
@@ -178,28 +180,28 @@ class HeatTests(unittest.TestCase):
         # 10-22..28：边界值 200/400 落在下一档之前（0.2、0.4 属于 1、2 档），10-28 没记录但各设备都已在记录 = 0
         self.assertEqual(d[-7:], "1122350")
 
-    def test_window_is_182_days_ending_today(self):
-        snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-04-30",
-                                    daily={"2026-04-30": 5, "2026-10-28": 10})
+    def test_window_is_30_days_ending_today(self):
+        snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-09-29",
+                                    daily={"2026-09-29": 5, "2026-10-28": 10})
         m = dv.build_heat(snap, NOW)
         self.assertEqual((m["d"][0], m["d"][-1]), ("3", "5"))
-        self.assertEqual(m["d"][1:-1], "0" * 180)
+        self.assertEqual(m["d"][1:-1], "0" * 28)
         # 前一天的数据落在窗口外
-        snap.daily["2026-04-29"] = 999
+        snap.daily["2026-09-28"] = 999
         self.assertEqual(dv.build_heat(snap, NOW)["peak"], "10")
 
     def test_all_unknown_and_na(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc))
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"], m["t"], m["active30"]), ("-" * 182, "-" * 182, 0))
+        self.assertEqual((m["d"], m["t"], m["active30"]), ("-" * 30, "-" * 30, 0))
         self.assertNotIn("peak", m)
         self.assertEqual(dv.build_heat(None, NOW), {"v": 2, "type": "heat", "st": "na",
-                                                   "start": "2026-04-30", "end": "2026-10-28"})
+                                                   "start": "2026-09-29", "end": "2026-10-28"})
 
     def test_all_zero_known_days(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-01-01")
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"], m["t"], m["peak"]), ("0" * 182, "A" * 182, "0"))
+        self.assertEqual((m["d"], m["t"], m["peak"]), ("0" * 30, "A" * 30, "0"))
 
 
 class MouseTests(unittest.TestCase):

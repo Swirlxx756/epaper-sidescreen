@@ -16,9 +16,10 @@
 
 namespace dash {
 
-constexpr int HEAT_DAYS = 182;
-constexpr int HEAT_COLS = 26;
-constexpr int HEAT_ROWS = 7;
+// Heat / trend: the host sends the last 30 days; the firmware lays out by the
+// string length it gets and keeps at most the last HEAT_MAX days (35 days fit
+// a 6-row, Monday-first calendar whatever weekday the range starts on).
+constexpr int HEAT_MAX = 35;
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
 constexpr int MAX_PROVIDERS = 4;
@@ -154,6 +155,13 @@ inline Ymd addDays(const Ymd& a, int n) {
 }
 
 // "YYYY-MM-DD" -> Ymd; anything else (or an impossible date) -> invalid.
+// Weekday, Monday = 0 .. Sunday = 6 (1970-01-01 was a Thursday).
+inline int weekdayMon0(const Ymd& a) {
+  if (!a.valid()) return 0;
+  int w = (int)((daysFromCivil(a.y, a.m, a.d) + 3) % 7);
+  return w < 0 ? w + 7 : w;
+}
+
 inline Ymd parseYmd(const char* s) {
   Ymd r;
   if (!s || strlen(s) != 10 || s[4] != '-' || s[7] != '-') return r;
@@ -220,15 +228,19 @@ struct Heat {
   St st = ST_OK;
   bool hasDays = false;   // `d` received
   bool hasTrend = false;  // `t` received
-  Ymd start, end;
+  uint8_t n = 0;          // number of days (1..HEAT_MAX); the last one is today
+  Ymd start;              // date of day 0
   char peak[12] = "";
   int16_t active30 = -1;
-  uint8_t days[HEAT_DAYS];   // 0..5 or UNKNOWN
-  uint8_t trend[HEAT_DAYS];  // 0..63 or UNKNOWN
+  uint8_t days[HEAT_MAX];   // 0..5 or UNKNOWN
+  uint8_t trend[HEAT_MAX];  // 0..63 or UNKNOWN
   Heat() {
     memset(days, UNKNOWN, sizeof(days));
     memset(trend, UNKNOWN, sizeof(trend));
   }
+  // Calendar slot of day i (Monday-first, 7 columns): row = slot / 7, col = slot % 7.
+  int slot(int i) const { return weekdayMon0(start) + i; }
+  int rows() const { return n == 0 ? 0 : (slot(n - 1) / 7) + 1; }
 };
 
 struct Mouse {
@@ -303,12 +315,11 @@ inline uint64_t Dash::signature() const {
   }
 
   f.blk(heat.got, heat.st);
-  f.byte(heat.hasDays); f.byte(heat.hasTrend);
+  f.byte(heat.hasDays); f.byte(heat.hasTrend); f.byte(heat.n);
   f.num(heat.start.y); f.byte(heat.start.m); f.byte(heat.start.d);
-  f.num(heat.end.y); f.byte(heat.end.m); f.byte(heat.end.d);
   f.str(heat.peak); f.num(heat.active30);
-  f.bytes(heat.days, HEAT_DAYS);
-  f.bytes(heat.trend, HEAT_DAYS);
+  f.bytes(heat.days, HEAT_MAX);
+  f.bytes(heat.trend, HEAT_MAX);
 
   f.blk(mouse.got, mouse.st);
   f.num(mouse.pct); f.byte(mouse.chg); f.str(mouse.at);

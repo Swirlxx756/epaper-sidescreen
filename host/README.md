@@ -215,7 +215,7 @@ JSON 一行一条打印在 stdout（顺序 `dash`、`mouse`、`quota`、`models`
 | `dash` | 总量、今日、顶栏时间 | 所有设备 `allTime` / `today` 相加。某台设备的「今天」已过期（没同步、跨天了），不计入今日 |
 | `quota` | Claude、Codex、Antigrav、DeepSeek 的剩余额度和重置倒计时 | 每家取各设备里 `status=ok` 且 `updatedAt` 最新的一条。Antigravity 按模型组分，5 小时和周窗口只留剩得更少的。重置时间已过但还没有新读数，显示 `--`，不会假设变回 100% |
 | `models` | 前 5 个模型和占比 | 所有设备 `allTime.models` 相加 |
-| `heat` | 最近 182 天热图和趋势 | 所有设备 `history.daily` 按日期相加。所有设备都开始记录之后没有记录的日子算 0，之前没有记录的日子是未知（屏幕上画斜线） |
+| `heat` | 最近 30 天热图和趋势 | 所有设备 `history.daily` 按日期相加。所有设备都开始记录之后没有记录的日子算 0，之前没有记录的日子是未知（屏幕上画空心格） |
 | `mouse` | 鼠标电量 | `mouse_rapoo.py`。模块不存在或出错时发 `"st":"na"` |
 
 数据新鲜度：设备 `updatedAt` 距今 15 分钟内正常，15 分钟到 2 小时显示 `STALE`，超过 2 小时或读不到显示 `--`。鼠标是 10 分钟 / 1 小时。
