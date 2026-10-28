@@ -89,6 +89,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 | `port` | `null` | 串口号，例如 `"COM5"`；走 WiFi 写 `"tcp://192.168.1.50"`（端口默认 7330）。`null` 表示自动探测串口 |
 | `transport` | `"serial"` | 只给图形界面用：`"serial"` 或 `"wifi"`，界面里切换时自动保存 |
 | `wifi_addr` | `null` | 只给图形界面用：上次连过的板子地址，例如 `"192.168.1.50"`，自动保存 |
+| `ota_token` | `null` | 板子的配对码，WiFi 升级固件用。USB 连上时图形界面自动保存，命令行用 `--pair` |
 | `baud` | `115200` | 波特率，必须和固件一致 |
 | `interval` | `10` | 采样发送间隔（秒），不是屏幕刷新间隔 |
 | `handshake_timeout` | `120` | 初始协议响应诊断期限；once 等 ping OK 上限（秒） |
@@ -289,6 +290,22 @@ python epaper_host.py --port tcp://192.168.1.50   用 WiFi 推送（端口默认
   也可以把 `config.json` 里的 `port` 写成 `"tcp://192.168.1.50"`。
 - 板子同一时间只服务一个 TCP 客户端，新连接会把旧的踢掉。所以图形界面和命令行不要同时连同一块板子。
 - 断线（板子断电、路由器重启）后，程序按 `reconnect_interval` 自动重连，和串口一样。
+
+### 用 WiFi 升级固件（固件 1.3.1 起）
+
+先用 USB 连一次上位机：图形界面连上 v2 板子后会自动向板子要配对码，存进 `config.json` 的 `ota_token`（不进日志）。之后：
+
+- 图形界面：用 WiFi 连上板子，点「升级固件…」，选 `firmware/.pio/build/waveshare_esp32_42tri/firmware.bin`，确认。期间状态行显示进度，屏幕不刷新，大约 1 分钟；完成后板子自动重启，重连后日志里会显示新的固件版本。没有配对码、或不是 WiFi 连接时按钮是灰的。
+- 命令行：
+
+```bat
+python epaper_host.py --port COM5 --pair                         用 USB 要配对码，存进配置（只打印板子 id）
+python epaper_host.py --ota firmware.bin --port tcp://192.168.1.50   用 WiFi 升级；不写 --port 时用配置里的 tcp:// port 或 wifi_addr
+```
+
+  退出码：0 已写入，板子在重启；1 参数 / 配置 / 文件不对（没发任何东西）；2 板子拒绝、传输中断或没有回应（日志里有原因）。
+- 新固件起不来时，板子会自动回到旧固件。配对码不对时（例如板子恢复过出厂），用 USB 再连一次就会重新配对。
+- 板子同一时间只服务一个客户端：命令行升级会把图形界面的连接踢掉。
 
 ### 搜不到板子时
 

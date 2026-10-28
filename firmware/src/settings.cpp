@@ -11,6 +11,7 @@ namespace settings {
 
 static const char* NS_WIFI = "wifi";
 static const char* NS_SNAP = "snap";
+static const char* NS_OTA = "ota";
 // Index = Kind (KIND_NONE unused).
 static const char* const SNAP_KEY[KIND_COUNT] = {nullptr, "dash", "quota", "models", "heat", "mouse"};
 
@@ -65,6 +66,25 @@ void clearWifi() {
   }
 }
 
+bool otaToken(char* out, bool create) {
+  out[0] = '\0';
+  Preferences p;
+  if (p.begin(NS_OTA, true)) {  // read-only; fails on a never-written namespace
+    size_t n = p.isKey("token") ? p.getString("token", out, 17) : 0;
+    p.end();
+    if (n == 17 && out[0]) return true;  // getString counts the terminator
+    out[0] = '\0';
+  }
+  if (!create) return false;
+  char tok[17];
+  for (int i = 0; i < 2; i++) snprintf(tok + i * 8, 9, "%08lx", (unsigned long)esp_random());
+  if (!p.begin(NS_OTA, false)) return false;
+  bool ok = p.putString("token", tok) == 16;
+  p.end();
+  if (ok) memcpy(out, tok, sizeof(tok));
+  return ok;
+}
+
 const char* snapLine(Kind k) { return (k > KIND_NONE && k < KIND_COUNT) ? lines[k] : ""; }
 
 void snapPut(Kind k, const char* line, size_t len) {
@@ -99,9 +119,11 @@ void service(uint32_t now) {
 void resetAll(uint32_t now) {
   clearWifi();
   Preferences p;
-  if (p.begin(NS_SNAP, false)) {
-    p.clear();
-    p.end();
+  for (const char* ns : {NS_SNAP, NS_OTA}) {
+    if (p.begin(ns, false)) {
+      p.clear();
+      p.end();
+    }
   }
   memset(lines, 0, sizeof(lines));
   memset(lineDirty, 0, sizeof(lineDirty));

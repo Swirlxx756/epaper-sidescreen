@@ -46,6 +46,10 @@ void sendLine(const char* line) {
   if (cli && cli.connected()) cli.println(line);
 }
 
+void dropClient() {
+  if (cli) cli.stop();
+}
+
 static const char* stateName(State s) {
   switch (s) {
     case WST_CONNECTING: return "connecting";
@@ -93,7 +97,10 @@ void connect(const char* ssid, const char* pass) {
 }
 
 static void closeSockets() {
-  if (cli) cli.stop();
+  if (cli) {
+    cli.stop();
+    if (hd.onClientGone) hd.onClientGone();
+  }
   lineLen = 0;
   lineTooLong = false;
   if (listening) {
@@ -196,6 +203,19 @@ static bool validUtf8(const String& s) {
   return true;
 }
 
+void printPair(Print& out, const char* token) {
+  JsonDocument d;
+  d["type"] = "pair";
+  d["token"] = token;
+  char id[7];
+  deviceId(id);
+  d["id"] = (const char*)id;
+  String s;
+  serializeJson(d, s);
+  out.print("WIFI ");
+  out.println(s);
+}
+
 struct Found {
   String ssid;
   int rssi;
@@ -263,7 +283,10 @@ bool printScan(Print& out) {
 static void pollTcp() {
   WiFiClient c = server.accept();
   if (c) {
-    if (cli) cli.stop();  // the newest client wins; the old one gets nothing
+    if (cli) {
+      cli.stop();  // the newest client wins; the old one gets nothing
+      if (hd.onClientGone) hd.onClientGone();
+    }
     cli = c;
     cli.setNoDelay(true);
     lineLen = 0;
@@ -274,10 +297,19 @@ static void pollTcp() {
   if (!cli) return;
   if (!cli.connected() && cli.available() <= 0) {
     cli.stop();
+    if (hd.onClientGone) hd.onClientGone();
     return;
   }
   // Same framing as the serial side: '\r' ignored, 1024-byte limit, rest of an oversized line dropped.
   while (cli && cli.available() > 0) {
+    size_t raw = hd.rawWant ? hd.rawWant() : 0;
+    if (raw > 0) {  // firmware image bytes: no framing
+      static uint8_t chunk[1460];
+      int n = cli.read(chunk, raw < sizeof(chunk) ? raw : sizeof(chunk));
+      if (n <= 0) break;
+      hd.onRaw(chunk, (size_t)n);
+      continue;
+    }
     int ch = cli.read();
     if (ch < 0) break;
     if (ch == '\r') continue;

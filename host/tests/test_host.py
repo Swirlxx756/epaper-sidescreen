@@ -52,8 +52,8 @@ class FakeSerial:
         self.closed += 1
 
 
-def eventually(predicate):
-    deadline = time.monotonic() + 1
+def eventually(predicate, timeout=1.0):
+    deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() >= deadline:
             raise AssertionError("reader did not reach expected state")

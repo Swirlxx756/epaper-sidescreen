@@ -142,3 +142,36 @@ WIFI {"type":"status","st":"connected","ssid":"Home-2.4G","ip":"192.168.1.50","r
 - 命名空间 `snap`：最近一次收到的 5 条 v2 消息原文（`dash` / `quota` / `models` / `heat` / `mouse` 各一条）。
   - 内容有变化、且距上次写入至少 10 分钟时才写，减少闪存磨损；断电最多丢最近 10 分钟的变化。
   - 开机时如果有保存的消息，先把它们重放进界面，开机画面直接画这份仪表盘（右上角显示离线），不再先画 waiting for host。之后按正常的 180 秒规则刷新。
+
+## WiFi 升级固件（固件 1.3.1 起）
+
+只在 TCP 连接上做；USB 串口照旧用 esptool 刷。
+
+### 配对码
+
+- `{"v":2,"type":"pair"}`（**只接受 USB 串口**，TCP 上回 `ERR usb_only`）：回一行 `WIFI {"type":"pair","token":"<16 位十六进制>","id":"a1b2c3"}`，再回 `OK`。
+- 配对码第一次被要的时候由板子随机生成，存在 NVS 命名空间 `ota`（键 `token`），之后不变；`reset_settings` / 长按 BOOT 恢复出厂会清掉它，下次再要时换一个新的。
+- 上位机把它存在 `host/config.json` 顶层的 `ota_token`。配对码不进日志。
+
+### 升级流程
+
+1. 上位机发 `{"v":2,"type":"ota_begin","size":<字节数>,"md5":"<32 位小写十六进制>","token":"<配对码>"}`。
+   - 解析错误：`ERR missing_field size|md5|token`、`ERR bad_field size|md5|token`（`size` 是 1–16777215 的整数，`md5` 32 位十六进制，`token` 1–32 字节）。
+   - 从 USB 串口发来：`ERR tcp_only`。
+   - 配对码不对或板子还没生成过：`ERR ota_token`；比 OTA 分区大：`ERR ota_too_big`；闪存准备失败：`ERR ota_begin`。
+2. 板子回 `OK` 之后，这条 TCP 连接上紧接着的 `size` 个字节都是固件原文（`.pio/build/<env>/firmware.bin`），不再按行解析。上位机在这期间不能发别的消息。
+3. 收满 `size` 字节后，板子校验 MD5 并写好启动分区，回一行：
+   - `OK`：已写入；板子接着发 `DIAG ota done, rebooting`，约 0.5 秒后断开并重启。
+   - `ERR ota_md5`（校验不对）/ `ERR ota_write`（写闪存失败）/ `ERR ota_end`（其他）：板子不切换固件，回到按行收消息。
+4. 中途断开、新客户端连上、或者 10 秒收不到数据：放弃本次升级（超时时先回 `ERR ota_timeout`），旧固件不受影响。
+5. 升级期间不刷新屏幕；数据照常在升级完成后的下一轮推送。
+
+### 自动回滚
+
+- 通过 WiFi 刷入的新固件第一次启动后处于"待确认"状态。有 TCP 客户端连上，或者收到第一条有效消息，它才被确认。
+- 确认之前如果板子重启（新固件起不来、死机重启、按复位、断电），引导程序自动回到上一个固件。
+- 用 USB 刷的固件不需要确认。
+
+### 版本
+
+- 每个新 TCP 客户端在 `READY` 之后都会收到 `DIAG fw version=<版本> test_pattern=<0|1>`，上位机可以据此确认升级后的版本。

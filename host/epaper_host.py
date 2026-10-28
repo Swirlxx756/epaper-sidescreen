@@ -12,6 +12,8 @@ Hub file; see docs/dashboard-v2-protocol.md. v1 firmware keeps the v1 stats path
   python epaper_host.py --port COM5     # fixed port
   python epaper_host.py --port tcp://192.168.1.50   # over WiFi (firmware 1.3.0+)
   python epaper_host.py --discover      # find boards on the LAN (UDP 7331)
+  python epaper_host.py --port COM5 --pair            # USB: fetch the board's OTA pairing code into config
+  python epaper_host.py --ota firmware.bin            # WiFi: upgrade the firmware (firmware 1.3.1+)
   python epaper_host.py --dry-run --once
   python epaper_host.py --dry-run-v2    # print the five v2 messages, no serial
   python epaper_host.py --list-ports
@@ -19,6 +21,8 @@ Hub file; see docs/dashboard-v2-protocol.md. v1 firmware keeps the v1 stats path
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -52,6 +56,7 @@ DEFAULT_CONFIG = {
     "port": None,              # null = auto-detect; "COM5", or "tcp://192.168.1.50[:7330]" over WiFi
     "transport": "serial",     # GUI only: "serial" | "wifi"
     "wifi_addr": None,         # GUI only: last used board address, e.g. "192.168.1.50"
+    "ota_token": None,         # board pairing code for WiFi firmware upgrades (--pair / GUI over USB)
     "handshake_timeout": 120,   # diagnostic deadline; no reset on silence
     "response_timeout": 180,   # silence warning interval during operation
     "reconnect_interval": 10,  # I/O failures only
@@ -627,6 +632,17 @@ def diag_kind(line: str) -> str:
     return "info"
 
 
+def parse_fw_version(line: str) -> str | None:
+    """'DIAG fw version=1.3.1 test_pattern=0' -> '1.3.1'; any other line -> None."""
+    parts = line.split()
+    if parts[:2] != ["DIAG", "fw"]:
+        return None
+    for part in parts[2:]:
+        if part.startswith("version=") and len(part) > 8:
+            return part[8:]
+    return None
+
+
 def describe_port(p) -> str:
     vid = f"{p.vid:04X}" if p.vid is not None else "----"
     pid = f"{p.pid:04X}" if p.pid is not None else "----"
@@ -670,6 +686,32 @@ def parse_tcp_port(port: str) -> tuple[str, int]:
     return parts.hostname, tcp_port
 
 
+OTA_PARTITION_SIZE = 0x140000   # bytes; the board answers ERR ota_too_big above this
+ESP32_IMAGE_MAGIC = 0xE9         # first byte of every ESP32 app image (firmware.bin)
+OTA_CHUNK = 4096
+
+
+def check_firmware_image(image: bytes) -> str:
+    """"" when `image` looks like an ESP32 app image that fits the OTA slot, else "bad_image" / "too_big"."""
+    if not image or image[0] != ESP32_IMAGE_MAGIC:
+        return "bad_image"
+    if len(image) > OTA_PARTITION_SIZE:
+        return "too_big"
+    return ""
+
+
+def read_firmware(path) -> tuple[bytes | None, str]:
+    """Read and check a firmware file: (image, "") or (None, "unreadable" | "bad_image" | "too_big")."""
+    try:
+        with open(path, "rb") as f:
+            image = f.read(OTA_PARTITION_SIZE + 1)   # never load a huge wrong file whole
+    except OSError as e:
+        log.warning("cannot read firmware file %s: %s", path, e)
+        return None, "unreadable"
+    err = check_firmware_image(image)
+    return (None, err) if err else (image, "")
+
+
 @dataclass
 class CommandResult:
     """Outcome of Link.command(): the board's OK/ERR plus any WIFI lines seen while waiting."""
@@ -677,9 +719,11 @@ class CommandResult:
     err: str = ""                       # "" when ok; else the ERR reason, "timeout" or "disconnected"
     wifi_scan: list | None = None       # nets from a `WIFI scan` line printed before the OK
     wifi_status: dict | None = None     # last `WIFI status` line seen during the wait
+    pair: dict | None = None            # `WIFI pair` line ({"token","id"}) seen during the wait; never log it
 
     def as_dict(self) -> dict:
-        return {"ok": self.ok, "err": self.err, "scan": self.wifi_scan, "status": self.wifi_status}
+        return {"ok": self.ok, "err": self.err, "scan": self.wifi_scan, "status": self.wifi_status,
+                "pair": self.pair}
 
 
 class Link:
@@ -697,8 +741,11 @@ class Link:
         self.on_wifi = None                    # optional callback(kind, data) from the reader thread
         self.on_diag = None                    # optional callback(kind, line) from the reader thread, see diag_kind()
         self.display_fault: str | None = None  # firmware's display-fault DIAG line on this connection
+        self.pair_info: dict | None = None     # last `WIFI {"type":"pair",...}` line: token + board id
+        self.fw_version: str | None = None     # from `DIAG fw version=...` on this connection (TCP, 1.3.1+)
         self._wifi_status_seq = 0
         self._wifi_scan_seq = 0
+        self._pair_seq = 0
         self.baud = baud
         self.handshake_timeout = handshake_timeout
         self.response_timeout = response_timeout
@@ -711,6 +758,7 @@ class Link:
         self.last_response = None
         self.ok_count = 0
         self.err_count = 0
+        self.sent_count = 0       # lines written on this connection; each gets exactly one OK/ERR
         self._next_warning = 0.0
         self.ready_proto = None   # "v1"/"v2" from the firmware's READY line, if seen
         self.proto = None         # negotiated: "v1"/"v2"; None = not decided yet
@@ -745,7 +793,13 @@ class Link:
         try:
             if tcp:
                 url_host = f"[{addr_host}]" if ":" in addr_host else addr_host
-                s = serial.serial_for_url(f"socket://{url_host}:{addr_port}", timeout=0.5, write_timeout=2)
+                s = serial.serial_for_url(f"socket://{url_host}:{addr_port}", timeout=0.5, write_timeout=2,
+                                          do_not_open=True)
+                # pyserial's socket open() ends with reset_input_buffer(), which throws away READY / DIAG fw
+                # if the board was quick to send them; keep them.
+                s.reset_input_buffer = lambda: None
+                s.open()
+                del s.reset_input_buffer
             else:
                 s = serial.Serial()
                 s.port, s.baudrate, s.timeout, s.write_timeout = port, self.baud, 0.5, 2
@@ -770,13 +824,14 @@ class Link:
         with self._state:
             self.opened_at = time.monotonic()
             self.last_response = None
-            self.ok_count = self.err_count = 0
+            self.ok_count = self.err_count = self.sent_count = 0
             self._next_warning = self.opened_at + self.handshake_timeout
             self.ready_proto = self.proto = None
             self.last_err = ""
             self._next_probe = 0.0
             self.wifi_status = self.wifi_scan = None   # per connection: ask the board again
             self.display_fault = None                  # a faulted board repeats it on every TCP connect
+            self.fw_version = None                     # likewise sent after READY on every TCP connect
         if tcp:
             log.info("tcp connection opened: %s; protocol response pending; display unverified", port)
         else:
@@ -818,6 +873,10 @@ class Link:
 
     def _diag_line(self, line: str) -> None:
         kind = diag_kind(line)
+        version = parse_fw_version(line)
+        if version:
+            with self._state:
+                self.fw_version = version
         if kind == "fault":
             with self._state:
                 self.display_fault = line
@@ -834,14 +893,28 @@ class Link:
                 log.warning("diag listener failed: %s", e)
 
     def _wifi_line(self, payload: str) -> None:
-        """`WIFI {json}`: type "status" -> wifi_status, type "scan" -> wifi_scan. Never raises."""
+        """`WIFI {json}`: type "status" -> wifi_status, "scan" -> wifi_scan, "pair" -> pair_info. Never raises."""
         try:
             data = json.loads(payload)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
             kind = data.get("type")
         except ValueError as e:
-            log.warning("bad WIFI line from board (%s): %.80s", e, payload)
+            # a garbled pair line still carries the pairing code: don't echo it
+            log.warning("bad WIFI line from board (%s): %.80s", e, "(pair line hidden)" if "token" in payload else payload)
+            return
+        if kind == "pair":
+            token, board_id = data.get("token"), data.get("id")
+            if not isinstance(token, str) or not token:
+                log.warning("bad WIFI pair line from board (no token)")
+                return
+            data = {"type": "pair", "token": token, "id": board_id if isinstance(board_id, str) else ""}
+            with self._state:
+                self.pair_info = data
+                self._pair_seq += 1
+                self._state.notify_all()
+            log.info("board pairing code received (id %s)", data["id"] or "?")
+            self._notify_wifi(kind, data)
             return
         if kind == "status":
             with self._state:
@@ -862,6 +935,9 @@ class Link:
         else:
             log.warning("unknown WIFI line type from board: %.80s", payload)
             return
+        self._notify_wifi(kind, data)
+
+    def _notify_wifi(self, kind: str, data: dict) -> None:
         callback = self.on_wifi
         if callback is not None:
             try:
@@ -935,7 +1011,7 @@ class Link:
         message is never logged: wifi_set carries the WiFi password."""
         with self._state:
             ack0, ok0 = self.ok_count + self.err_count, self.ok_count
-            scan0, status0 = self._wifi_scan_seq, self._wifi_status_seq
+            scan0, status0, pair0 = self._wifi_scan_seq, self._wifi_status_seq, self._pair_seq
         if not self.send(msg):
             return CommandResult(False, "disconnected")
         with self._state:
@@ -949,7 +1025,76 @@ class Link:
                 ok, err = False, "disconnected" if self._failed.is_set() else "timeout"
             scan = list(self.wifi_scan) if self._wifi_scan_seq != scan0 and self.wifi_scan is not None else None
             status = dict(self.wifi_status) if self._wifi_status_seq != status0 and self.wifi_status is not None else None
-        return CommandResult(ok, err, scan, status)
+            pair = dict(self.pair_info) if self._pair_seq != pair0 and self.pair_info is not None else None
+        return CommandResult(ok, err, scan, status, pair)
+
+    def ota(self, image: bytes, token: str, progress=None, begin_timeout=20.0, end_timeout=60.0) -> CommandResult:
+        """Upgrade the firmware over WiFi (docs/dashboard-v2-protocol.md, "WiFi 升级固件"): ota_begin, then the
+        raw image bytes on the same connection, then the board's final OK / ERR. Same threading rule as
+        command(). `progress(sent, total)` is called after each chunk. The token is never logged.
+
+        Local errors (nothing sent): tcp_only, bad_image, too_big, no_token. A begin or final reply that
+        never comes, or an ERR before the whole image went out, marks the connection failed (reconnect)."""
+        if self.transport != "tcp":
+            return CommandResult(False, "tcp_only")
+        bad = check_firmware_image(image)
+        if bad:
+            return CommandResult(False, bad)
+        if not token:
+            return CommandResult(False, "no_token")
+        total, md5 = len(image), hashlib.md5(image).hexdigest()
+        # A late reply to an earlier line (e.g. the connect ping) must not pass for the begin / final reply.
+        with self._state:
+            self._state.wait_for(lambda: self.ok_count + self.err_count >= self.sent_count
+                                 or self._failed.is_set(), V2_ACK_WAIT)
+        # begin_timeout covers the board erasing the OTA slot before it says OK
+        res = self.command({"v": 2, "type": "ota_begin", "size": total, "md5": md5, "token": token}, begin_timeout)
+        if not res.ok:
+            if res.err == "timeout":
+                self._failed.set()
+            return res
+        log.info("firmware upload started: %d bytes, md5 %s", total, md5)
+        with self._state:
+            ack0, ok0 = self.ok_count + self.err_count, self.ok_count
+        s, sent = self.ser, 0
+        old_timeout = getattr(s, "write_timeout", None)
+        try:
+            if old_timeout is not None:
+                s.write_timeout = 10      # the board may pause reading while it writes flash
+            while sent < total:
+                if not self.connected:
+                    break
+                if self.ack_count > ack0:  # the board gave up early (ERR ota_timeout etc.)
+                    break
+                chunk = image[sent:sent + OTA_CHUNK]
+                if s.write(chunk) != len(chunk):
+                    raise OSError("short write")
+                sent += len(chunk)
+                if progress is not None:
+                    progress(sent, total)
+        except (serial.SerialException, OSError) as e:
+            log.warning("firmware upload interrupted after %d of %d bytes: %s", sent, total, e)
+            self._failed.set()
+        finally:
+            if old_timeout is not None:
+                with contextlib.suppress(Exception):
+                    s.write_timeout = old_timeout
+        with self._state:
+            self._state.wait_for(
+                lambda: self.ok_count + self.err_count > ack0 or self._failed.is_set(), end_timeout)
+            if self.ok_count + self.err_count > ack0:
+                ok = self.ok_count > ok0
+                err = "" if ok else (self.last_err[3:].strip() or "error")
+            else:
+                ok, err = False, "disconnected" if self._failed.is_set() else "timeout"
+        if ok:
+            log.info("firmware upload done; board is rebooting")
+        else:
+            log.warning("firmware upload failed: %s (board keeps its old firmware)", err)
+            # unknown board state, or image bytes still in flight that the board would read as lines
+            if err == "timeout" or sent < total:
+                self._failed.set()
+        return CommandResult(ok, err)
 
     def negotiate(self, probe_timeout=3.0, retry=15.0) -> str | None:
         """Decide v1/v2 for this connection. None = undecided (no reply yet, or the v2 probe went
@@ -1005,6 +1150,8 @@ class Link:
             # write_timeout bounds this operation; avoid an unbounded flush().
             if self.ser.write(data) != len(data):
                 raise OSError("short serial write")
+            with self._state:
+                self.sent_count += 1
             return True
         except (serial.SerialException, OSError) as e:
             log.warning("%s write failed, reconnect scheduled: %s", self.transport, e)
@@ -1033,18 +1180,53 @@ class Link:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+def default_config_path() -> Path:
+    # PyInstaller --onefile unpacks to a temp dir; look next to the exe instead.
+    base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
+    return base.with_name("config.json")
+
+
 def load_config(path: Path | None) -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if path is None:
-        # PyInstaller --onefile unpacks to a temp dir; look next to the exe instead.
-        base = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
-        path = base.with_name("config.json")
+        path = default_config_path()
         if not path.exists():
             return cfg
     with open(path, encoding="utf-8") as f:
         cfg.update({k: v for k, v in json.load(f).items() if not k.startswith("_")})
     log.debug("loaded config %s", path)
     return cfg
+
+
+SECRET_KEYS = ("pass", "password", "wifi_pass", "wifi_password")   # WiFi passwords never go into the config file
+
+
+def save_config(path: Path, updates: dict | None = None, *, v2: dict | None = None) -> None:
+    """Update config.json: `updates` sets top-level keys, `v2` keys under the `v2` object; everything else
+    is kept as is. A missing file is created; an unreadable one (broken JSON) raises ValueError instead of
+    being overwritten. Written to a temp file and swapped in, so a concurrent reader never sees half a file."""
+    path = Path(path)
+    updates = dict(updates or {})
+    if any(k in SECRET_KEYS for k in (*updates, *(v2 or {}))):
+        raise ValueError("passwords must not be saved in the config file")
+    data: dict = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            raise ValueError(f"{path.name} cannot be parsed, not saved: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError(f"{path.name} is not a JSON object, not saved")
+    data.update(updates)
+    if v2 is not None:
+        section = data.get("v2")
+        if not isinstance(section, dict):
+            section = {}
+        section.update(v2)
+        data["v2"] = section
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def cmd_list_ports() -> int:
@@ -1071,6 +1253,71 @@ def cmd_discover(timeout: float = 1.5) -> int:
     return 0 if boards else 1
 
 
+def cmd_pair(port: str | None, baud: int, config_path: Path) -> int:
+    """USB serial: ask the board for its OTA pairing code and save it as ota_token. Prints the board id only."""
+    if is_tcp_port(port):
+        log.error("--pair works over USB serial only (use --port COMx)")
+        return 1
+    link = Link(port, baud)
+    try:
+        if not link.connect() or not link.wait_response(5.0, after_ok=0):   # ping OK first: no mix-up
+            log.error("no response from the board on %s", port or "(auto-detected port)")
+            return 2
+        res = link.command({"v": 2, "type": "pair"}, 5.0)
+    finally:
+        link.close()
+    if not res.ok or not res.pair:
+        log.error("pairing failed: %s", res.err or "no pairing code in the reply (firmware older than 1.3.1?)")
+        return 2
+    try:
+        save_config(config_path, {"ota_token": res.pair["token"]})
+    except (OSError, ValueError) as e:
+        log.error("cannot save the pairing code: %s", e)
+        return 1
+    print(f"Paired with board {res.pair['id'] or '?'}; pairing code saved to {config_path}.")
+    return 0
+
+
+def cmd_ota(path: Path, port: str | None, baud: int, cfg: dict) -> int:
+    """WiFi: upload a firmware image (firmware.bin) to the board. 0 = written, the board reboots into it."""
+    if not is_tcp_port(port):
+        addr = cfg.get("wifi_addr")
+        if not addr:
+            log.error("--ota needs a WiFi board: --port tcp://<IP> (or wifi_addr / a tcp:// port in the config)")
+            return 1
+        port = addr if is_tcp_port(addr) else f"tcp://{addr}"
+    token = cfg.get("ota_token")
+    if not token:
+        log.error("no ota_token in the config: run --pair once with the board on USB")
+        return 1
+    image, err = read_firmware(path)
+    if err:
+        log.error("%s: %s", path, {"bad_image": "not an ESP32 firmware image",
+                                   "too_big": f"larger than the OTA slot ({OTA_PARTITION_SIZE} bytes)"}.get(err, err))
+        return 1
+    link = Link(port, baud)
+    shown = [-1]
+
+    def progress(sent, total):
+        pct = sent * 100 // total
+        if pct // 10 != shown[0] // 10 or sent == total:
+            shown[0] = pct
+            print(f"upload {pct}% ({sent}/{total} bytes)", flush=True)
+
+    try:
+        if not link.connect() or not link.wait_handshake(10.0):
+            log.error("no response from the board at %s", port)
+            return 2
+        res = link.ota(image, token, progress)
+    finally:
+        link.close()
+    if not res.ok:
+        log.error("firmware upgrade failed: %s", res.err)
+        return 2
+    print("Firmware written; the board is rebooting (it rolls back by itself if the new firmware fails to start).")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ESP32 e-paper side screen host")
     ap.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect), or tcp://HOST[:7330] for a WiFi board")
@@ -1088,6 +1335,11 @@ def main(argv=None) -> int:
     ap.add_argument("--list-ports", action="store_true", help="list serial ports and exit")
     ap.add_argument("--discover", action="store_true",
                     help="find WiFi boards on the LAN (UDP broadcast), print them and exit")
+    ap.add_argument("--pair", action="store_true",
+                    help="USB serial only: fetch the board's pairing code into the config (ota_token) and exit")
+    ap.add_argument("--ota", type=Path, metavar="FIRMWARE_BIN",
+                    help="upgrade the board's firmware over WiFi (--port tcp://IP or the config's port / wifi_addr; "
+                         "needs ota_token from --pair) and exit")
     ap.add_argument("--log", type=Path, help="also write the log to this file")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     args = ap.parse_args(argv)
@@ -1121,6 +1373,14 @@ def main(argv=None) -> int:
         return 1
     port = args.port or cfg["port"]
     interval = max(1.0, float(args.interval or cfg["interval"]))
+
+    if args.pair or args.ota:
+        if serial is None:
+            log.error("pyserial is not installed: pip install -r requirements.txt")
+            return 1
+        if args.pair:
+            return cmd_pair(port, baud, args.config or default_config_path())
+        return cmd_ota(args.ota, port, baud, cfg)
 
     if args.dry_run_v2:
         return cmd_dry_run_v2(cfg, args.primary)

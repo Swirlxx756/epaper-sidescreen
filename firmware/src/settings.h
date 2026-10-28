@@ -3,7 +3,8 @@
 //   namespace "wifi": ssid, pass
 //   namespace "snap": raw text of the last accepted dash / quota / models /
 //                     heat / mouse line (one key each)
-// Nothing here prints; the password is never logged.
+//   namespace "ota":  token (WiFi firmware upgrade pairing code, 16 hex)
+// Nothing here prints; the password and the token are never logged.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -29,7 +30,11 @@ void snapPut(Kind k, const char* line, size_t len);
 // Call from loop(): writes the changed lines when SnapFlushPolicy says so.
 void service(uint32_t now);
 
-// Factory reset: wipes both namespaces and the RAM copies.
+// Pairing code for WiFi upgrades into `out` (17 bytes). `create`: make and
+// save a random one if none exists. False (out = "") if none / not saved.
+bool otaToken(char* out, bool create);
+
+// Factory reset: wipes all namespaces and the RAM copies.
 void resetAll(uint32_t now);
 
 }  // namespace settings

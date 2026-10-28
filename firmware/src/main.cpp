@@ -12,6 +12,7 @@
 #include "ui.h"
 #if ENABLE_WIFI
 #include "net.h"
+#include "ota.h"
 #include "settings.h"
 #endif
 
@@ -22,6 +23,8 @@ static bool faultReported = false;
 static char readyLine[96];  // "READY <name> <proto> <panel> <w>x<h>", sent on boot and to each TCP client
 static char faultLine[160];  // last "DIAG epd fault ..." line, replayed to each new TCP client
 static const char STOPPED_LINE[] = "DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry";
+static uint32_t rebootAtMs = 0;  // != 0: a new firmware was written, restart at this millis()
+static char fwLine[64];          // "DIAG fw version=... test_pattern=N", also sent to each TCP client
 
 // Diagnostic line: USB serial always, and the TCP client if one is connected
 // (a board on a charger has no USB host, so faults must reach the WiFi host too).
@@ -60,7 +63,48 @@ static void resetSettings(bool announce) {
   if (announce) diag("DIAG settings cleared");
 }
 
+// A firmware written over WiFi stays "pending verify" until the host can
+// reach it again (TCP client) or a valid message arrives; see ota.h.
+static void confirmFirmware() {
+  static bool done = false;
+  if (done) return;
+  done = true;
+  if (ota::confirm()) diag("DIAG ota confirmed (new firmware kept)");
+}
+
+// Same length and every byte equal, without stopping at the first difference.
+static bool tokenEquals(const char* a, const char* b) {
+  size_t n = strlen(a);
+  if (n == 0 || n != strlen(b)) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// ota_begin: TCP only, pairing code required. On OK the next r.otaSize bytes
+// of this connection are the image (net raw mode -> onOtaRaw).
+static void runOtaBegin(Transport t, const HandleResult& r, Print& out) {
+  if (t != TR_TCP) {
+    out.println("ERR tcp_only");
+    return;
+  }
+  char tok[17];
+  if (!settings::otaToken(tok, false) || !tokenEquals(tok, r.token)) {
+    out.println("ERR ota_token");
+    return;
+  }
+  switch (ota::begin(r.otaSize, r.md5, millis())) {
+    case ota::BEGIN_OK: out.println("OK"); break;
+    case ota::BEGIN_TOO_BIG: out.println("ERR ota_too_big"); break;
+    default: out.println("ERR ota_begin"); break;
+  }
+}
+
 static void runCommand(Transport t, const HandleResult& r, Print& out) {
+  if (r.cmd == CMD_OTA_BEGIN) {
+    runOtaBegin(t, r, out);
+    return;
+  }
   if (t != TR_SERIAL) {  // provisioning is USB-only: nobody on the network may change WiFi settings
     out.println("ERR usb_only");
     return;
@@ -93,6 +137,16 @@ static void runCommand(Transport t, const HandleResult& r, Print& out) {
       resetSettings(false);
       out.println("OK");
       break;
+    case CMD_PAIR: {
+      char tok[17];
+      if (!settings::otaToken(tok, true)) {
+        out.println("ERR nvs_write");
+        break;
+      }
+      net::printPair(out, tok);
+      out.println("OK");
+      break;
+    }
     default:
       out.println("ERR unknown_type");
       break;
@@ -113,7 +167,8 @@ static void handleInput(Transport t, const char* line, size_t len, bool tooLong)
   if (r.cmd != CMD_NONE) {
 #if ENABLE_WIFI
     runCommand(t, r, out);
-    memset(r.pass, 0, sizeof(r.pass));  // do not leave the password on the stack longer than needed
+    memset(r.pass, 0, sizeof(r.pass));  // do not leave the password / pairing code on the stack longer than needed
+    memset(r.token, 0, sizeof(r.token));
 #else
     out.println("ERR unsupported");  // this build has no WiFi / NVS
 #endif
@@ -121,6 +176,7 @@ static void handleInput(Transport t, const char* line, size_t len, bool tooLong)
   }
 #if ENABLE_WIFI
   if (r.kind != KIND_NONE) settings::snapPut(r.kind, line, len);  // goes to NVS later, rate limited
+  confirmFirmware();
 #endif
   if (r.forceFull) sched.forceFull = true;
   lastMsgMs = millis();
@@ -163,11 +219,40 @@ static void pollSerial() {
 static void onNetStatus() { net::printStatus(Serial); }  // unsolicited, USB only
 static void onTcpLine(const char* line, size_t len, bool tooLong) { handleInput(TR_TCP, line, len, tooLong); }
 
-// A host that connects after the fault still has to learn about it.
+// After READY: the firmware version (so the host can check an upgrade), and a
+// standing fault (a host that connects after it still has to learn about it).
 static void onTcpClient() {
+  confirmFirmware();
+  net::client().println(fwLine);
   if (!ui::faulted()) return;
   if (faultLine[0]) net::client().println(faultLine);
   net::client().println(STOPPED_LINE);
+}
+
+static void onTcpClientGone() { ota::abort(); }  // half an image is useless; the running firmware is untouched
+static size_t otaWant() { return ota::want(); }
+
+static void onOtaRaw(const uint8_t* data, size_t len) {
+  Print& out = net::client();
+  switch (ota::write(data, len, millis())) {
+    case ota::FEED_MORE: return;
+    case ota::FEED_OK:
+      out.println("OK");
+      diag("DIAG ota done, rebooting");
+      rebootAtMs = millis() + OTA_REBOOT_DELAY_MS;
+      if (rebootAtMs == 0) rebootAtMs = 1;
+      return;
+    case ota::FEED_MD5: out.println("ERR ota_md5"); break;
+    case ota::FEED_WRITE: out.println("ERR ota_write"); break;
+    default: out.println("ERR ota_end"); break;
+  }
+}
+
+// No image bytes for OTA_IDLE_MS: give up, back to lines.
+static void pollOtaTimeout() {
+  if (!ota::idle(millis(), OTA_IDLE_MS)) return;
+  ota::abort();
+  net::sendLine("ERR ota_timeout");
 }
 
 // BOOT button (GPIO0) held RESET_HOLD_MS at runtime = factory reset. Only read
@@ -197,6 +282,7 @@ static void pollAll() {
   pollSerial();
 #if ENABLE_WIFI
   net::poll();
+  pollOtaTimeout();
   pollResetButton();
 #endif
 }
@@ -217,6 +303,9 @@ static void refreshIfNeeded() {
     diag(STOPPED_LINE);
     faultReported = true;
   }
+#if ENABLE_WIFI
+  if (ota::active() || rebootAtMs) return;  // no 23 s refresh in the middle of an upgrade
+#endif
 
   // Renders a snapshot of `view`; data arriving during the refresh (busy
   // callback) stays pending and only the newest is shown on the next pass.
@@ -251,7 +340,10 @@ void setup() {
   ui::begin(pollAll, diag);
 #if EPD_PANEL == PANEL_WS42_TRI
   // Tells the production build (test_pattern=0) from the calibration build.
-  Serial.printf("DIAG fw version=%s test_pattern=%d\n", FW_VERSION, EPD_TRI_TEST_PATTERN);
+  snprintf(fwLine, sizeof(fwLine), "DIAG fw version=%s test_pattern=%d", FW_VERSION, EPD_TRI_TEST_PATTERN);
+  Serial.println(fwLine);
+#else
+  snprintf(fwLine, sizeof(fwLine), "DIAG fw version=%s test_pattern=0", FW_VERSION);
 #endif
   snprintf(readyLine, sizeof(readyLine), "READY %s %s %s %dx%d", FW_NAME, FW_PROTO, ui::panelName(), ui::width(),
            ui::height());
@@ -260,11 +352,14 @@ void setup() {
 #if ENABLE_WIFI
   // WiFi starts after READY (the host waits for it). The first status line is
   // printed here; later changes are reported by net::poll().
-  net::Handlers h;
+  net::Handlers h{};
   h.onStatus = onNetStatus;
   h.onLine = onTcpLine;
   h.ready = readyLine;
   h.onClient = onTcpClient;
+  h.onClientGone = onTcpClientGone;
+  h.rawWant = otaWant;
+  h.onRaw = onOtaRaw;
   net::begin(h);
   char ssid[PROTO_SSID_MAX + 1], pass[PROTO_PASS_MAX + 1];
   if (settings::loadWifi(ssid, pass)) net::connect(ssid, pass);
@@ -282,6 +377,11 @@ void loop() {
   pollAll();
 #if ENABLE_WIFI
   settings::service(millis());
+  if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {  // after the OK / DIAG lines went out
+    net::dropClient();
+    delay(100);
+    ESP.restart();
+  }
 #endif
   refreshIfNeeded();
   delay(5);

@@ -290,6 +290,27 @@ static bool parseWifiSet(JsonObjectConst o, HandleResult& r) {
   return false;
 }
 
+static bool parseOtaBegin(JsonObjectConst o, HandleResult& r) {
+  JsonVariantConst s = o["size"];
+  if (s.isNull()) return fail(r, "missing_field", "size");
+  if (!s.is<uint32_t>() || s.as<uint32_t>() == 0 || s.as<uint32_t>() > PROTO_OTA_SIZE_MAX)
+    return fail(r, "bad_field", "size");
+  char md5[33];
+  if (!getWifiStr(o["md5"], "md5", 32, 32, true, md5, r)) return false;
+  for (int i = 0; i < 32; i++) {
+    char c = md5[i];
+    if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return fail(r, "bad_field", "md5");
+    md5[i] = c;
+  }
+  char token[PROTO_TOKEN_MAX + 1];
+  if (!getWifiStr(o["token"], "token", 1, PROTO_TOKEN_MAX, true, token, r)) return false;
+  r.otaSize = s.as<uint32_t>();
+  memcpy(r.md5, md5, sizeof(r.md5));
+  memcpy(r.token, token, sizeof(r.token));
+  return true;
+}
+
 // ---------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------
@@ -383,6 +404,14 @@ HandleResult handleLine(ViewState& view, const char* line, size_t len) {
               : strcmp(type, "wifi_status") == 0 ? CMD_WIFI_STATUS
               : strcmp(type, "wifi_clear") == 0  ? CMD_WIFI_CLEAR
                                                  : CMD_RESET_SETTINGS;
+    }
+  } else if (strcmp(type, "pair") == 0 || strcmp(type, "ota_begin") == 0) {
+    if (ver != 2) return fail(r, "bad_version"), r;
+    if (strcmp(type, "ota_begin") == 0) {
+      if (!parseOtaBegin(root, r)) return r;
+      r.cmd = CMD_OTA_BEGIN;
+    } else {
+      r.cmd = CMD_PAIR;
     }
   } else {
     fail(r, "unknown_type");

@@ -362,6 +362,7 @@ bash test/preview/run.sh        # 可加参数放大，如 bash test/preview/run
 - 配网：用 USB 串口发 `wifi_scan`、`wifi_set`、`wifi_status`、`wifi_clear`、`reset_settings`。从 TCP 发这些命令回 `ERR usb_only`。SSID 和密码存在 NVS 的 `wifi` 命名空间，下次开机自动连。密码不会打印。
 - 状态：WiFi 状态变化时，固件在 USB 串口主动发一行 `WIFI {"type":"status",...}`；开机在 `READY` 之后也发一次。连不上（密码错、找不到）20 秒后记为 `failed`，之后每 30 秒重试；已连上的掉线会自动重连。
 - 断电保存：最近一次收到的 `dash` / `quota` / `models` / `heat` / `mouse` 原文存在 NVS 的 `snap` 命名空间。内容有变化且距上次写入满 10 分钟才写（保护闪存）；板子从没存过时第一次不等。开机先把存的几行重放一遍，开机画面直接是上次的仪表盘（显示离线）。
-- 恢复出厂：发 `reset_settings`，或开机后按住 BOOT 键（GPIO0）5 秒，串口打印 `DIAG settings cleared`。同时清掉 WiFi 和保存的最后一屏。
+- 恢复出厂：发 `reset_settings`，或开机后按住 BOOT 键（GPIO0）5 秒，串口打印 `DIAG settings cleared`。同时清掉 WiFi、保存的最后一屏和 WiFi 升级的配对码。
+- WiFi 升级固件（1.3.1 起，`ota.cpp`）：USB 发 `pair` 拿配对码（第一次要时随机生成，存在 NVS 的 `ota` 命名空间）；TCP 上 `ota_begin` 带对配对码后，接下来的字节直接写进另一个 OTA 分区，收满校验 MD5 再切启动分区、重启。升级期间不刷新屏幕；断开、换客户端或 10 秒没数据就放弃，旧固件不动。新固件第一次启动处于"待确认"，有 TCP 客户端连上或收到有效消息才确认（`verifyRollbackLater()` 返回 true，确认时调 `esp_ota_mark_app_valid_cancel_rollback()`）；确认前重启会自动回到旧固件。每个新 TCP 客户端在 `READY` 后收到 `DIAG fw version=...`。
 - 刷新墨水屏的 23 秒里，串口、TCP、UDP 照常应答（忙等回调里会调 `pollAll()`）。唯一会卡住的是 `wifi_scan`（2–4 秒）；NVS 只在主循环里写，不在回调里写。
-- 测试：`test_dash` 里有命令解析、`kind`、写入节奏的检查；WiFi 本身（`net.cpp`）只能上板验证，电脑上没有测试。
+- 测试：`test_dash` 里有命令解析（含 `pair` / `ota_begin`）、`kind`、写入节奏的检查；WiFi 和升级本身（`net.cpp`、`ota.cpp`）只能上板验证，电脑上没有测试。

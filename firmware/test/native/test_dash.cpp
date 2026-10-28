@@ -969,6 +969,44 @@ static void test_commands() {
   CHECK(!r.ok && strcmp(r.err, "bad_field pass") == 0 && r.ssid[0] == '\0' && r.pass[0] == '\0');
   CHECK(strstr(r.err, "ppp") == nullptr);  // the password is never in an error text
 
+  // pair / ota_begin
+  r = feed(v, "{\"v\":2,\"type\":\"pair\"}");
+  CHECK(r.ok && r.cmd == CMD_PAIR);
+  r = feed(v, "{\"v\":1,\"type\":\"pair\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_version") == 0);
+  const std::string MD5U = "0123456789ABCDEF0123456789abcdef";
+  r = feed(v, "{\"v\":2,\"type\":\"ota_begin\",\"size\":889953,\"md5\":\"" + MD5U + "\",\"token\":\"a1b2c3d4e5f60718\"}");
+  CHECK(r.ok && r.cmd == CMD_OTA_BEGIN && r.otaSize == 889953);
+  CHECK_STR(r.md5, "0123456789abcdef0123456789abcdef");  // lowercased for Update.setMD5
+  CHECK_STR(r.token, "a1b2c3d4e5f60718");
+  r = feed(v, "{\"v\":2,\"type\":\"ota_begin\",\"size\":16777215,\"md5\":\"" + MD5U + "\",\"token\":\"" + rep('t', 32) + "\"}");
+  CHECK(r.ok && r.otaSize == 16777215 && strlen(r.token) == 32);
+  const std::string M = "\"md5\":\"" + MD5U + "\"";
+  struct {
+    std::string line;
+    const char* err;
+  } badOta[] = {
+      {"{\"v\":1,\"type\":\"ota_begin\",\"size\":5," + M + ",\"token\":\"t\"}", "bad_version"},
+      {"{\"v\":2,\"type\":\"ota_begin\"," + M + ",\"token\":\"t\"}", "missing_field size"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":0," + M + ",\"token\":\"t\"}", "bad_field size"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":-5," + M + ",\"token\":\"t\"}", "bad_field size"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":1.5," + M + ",\"token\":\"t\"}", "bad_field size"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":\"5\"," + M + ",\"token\":\"t\"}", "bad_field size"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":16777216," + M + ",\"token\":\"t\"}", "bad_field size"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":5,\"token\":\"t\"}", "missing_field md5"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":5,\"md5\":\"abc\",\"token\":\"t\"}", "bad_field md5"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":5,\"md5\":\"" + rep('g', 32) + "\",\"token\":\"t\"}", "bad_field md5"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":5," + M + "}", "missing_field token"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":5," + M + ",\"token\":\"\"}", "bad_field token"},
+      {"{\"v\":2,\"type\":\"ota_begin\",\"size\":5," + M + ",\"token\":\"" + rep('t', 33) + "\"}", "bad_field token"},
+  };
+  for (auto& b : badOta) {
+    r = feed(v, b.line);
+    CHECK(!r.ok && r.cmd == CMD_NONE && strcmp(r.err, b.err) == 0);
+    if (strcmp(r.err, b.err) != 0) printf("    got \"%s\" for %s\n", r.err, b.line.c_str());
+    CHECK(r.otaSize == 0 && r.md5[0] == '\0' && r.token[0] == '\0');
+  }
+
   // commands never touch the view
   CHECK(std::string(v.signature().c_str()) == before);
 

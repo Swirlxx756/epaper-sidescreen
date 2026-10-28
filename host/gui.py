@@ -16,9 +16,7 @@
 """
 from __future__ import annotations
 
-import json
 import logging
-import os
 import queue
 import sys
 import threading
@@ -56,35 +54,10 @@ def default_config_path() -> Path:
     return base.with_name("config.json")
 
 
-SECRET_KEYS = ("pass", "password", "wifi_pass", "wifi_password")   # WiFi 密码绝不写进配置文件
-
-
-def save_config(path: Path, updates: dict | None = None, *, v2: dict | None = None) -> None:
-    """更新 config.json：`updates` 改顶层键，`v2` 改 `v2` 对象下的键，其余内容原样保留。文件不存在就新建；
-    已有文件读不懂（JSON 坏了）时抛 ValueError，不去覆盖用户的文件。先写临时文件再替换，
-    命令行版同时读配置时不会读到半截。"""
-    path = Path(path)
-    updates = dict(updates or {})
-    if any(k in SECRET_KEYS for k in (*updates, *(v2 or {}))):
-        raise ValueError("密码不能写进配置文件")
-    data: dict = {}
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            raise ValueError(f"{path.name} 无法解析，未保存：{e}") from e
-        if not isinstance(data, dict):
-            raise ValueError(f"{path.name} 顶层不是对象，未保存")
-    data.update(updates)
-    if v2 is not None:
-        section = data.get("v2")
-        if not isinstance(section, dict):
-            section = {}
-        section.update(v2)
-        data["v2"] = section
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+# 实现在 epaper_host（命令行 --pair 也要写配置）：`updates` 改顶层键，`v2` 改 `v2` 下的键，其余原样保留；
+# JSON 坏了抛 ValueError、不覆盖；WiFi 密码（SECRET_KEYS）绝不写进配置文件。ota_token 是配对码，可以存。
+SECRET_KEYS = host.SECRET_KEYS
+save_config = host.save_config
 
 
 def save_v2_config(path: Path, **updates) -> None:
@@ -232,6 +205,27 @@ def cmd_error_text(err: str) -> str:
     return CMD_ERR_CN.get(err, f"板子返回错误：{err}")
 
 
+OTA_ERR_CN = {
+    "ota_token": "配对码不对：用 USB 线连一次上位机，会自动重新配对",
+    "no_token": "还没和板子配对：用 USB 线连一次上位机，会自动配对",
+    "ota_too_big": "固件太大",
+    "too_big": "固件太大",
+    "ota_md5": "校验失败，没有写入，板子仍是旧固件",
+    "ota_timeout": "传输中断，板子仍是旧固件",
+    "disconnected": "传输中断，板子仍是旧固件",
+    "timeout": "板子没有回应（超时），重连后看日志里的固件版本",
+    "bad_image": "这不是 ESP32 固件文件",
+    "unreadable": "读不了这个文件",
+    "tcp_only": "只能在 WiFi 连接下升级",
+    "not_connected": "没有连接到板子",
+    "stopped": "已断开连接，升级没有进行",
+}
+
+
+def ota_error_text(err: str) -> str:
+    return "升级失败：" + OTA_ERR_CN.get(err, f"板子返回错误 {err}，板子仍是旧固件")
+
+
 def signal_text(rssi) -> str:
     if not isinstance(rssi, (int, float)) or isinstance(rssi, bool):
         return "--"
@@ -323,14 +317,19 @@ class HostWorker(threading.Thread):
       ("status", state, text)   state = connecting | v2 | v1 | error
       ("msg", kind, msg, ts)    一条消息已发出
       ("link", transport, proto) 连接形态变了：transport = serial | tcp（没连上时 None），proto = v1 | v2 | None
-      ("wifi", kind, data)      板子在 USB 串口上发来 `WIFI {json}`：kind = status | scan
-      ("cmd", tag, result)      request_command 的结果：{"ok","err","scan","status"}
+      ("wifi", kind, data)      板子在 USB 串口上发来 `WIFI {json}`：kind = status | scan | pair
+      ("cmd", tag, result)      request_command 的结果：{"ok","err","scan","status","pair"}；
+                                USB v2 会话开始时自动发的两条：tag = auto_status（wifi_status）、auto_pair（pair，
+                                result["pair"] 里是配对码 {"token","id"}）
       ("fault", line | None)    本次连接上板子报的屏幕驱动故障（DIAG 行），变化时才发
       ("refreshed", ts)         板子报告一次整屏刷新完成（DIAG epd refresh done）
+      ("fw", version | None)    本次连接上板子报的固件版本（WiFi 连接 READY 后的 DIAG fw 行），变化时才发
+      ("ota", "progress", sent, total)  request_ota 传输进度（约每 5% 一次）
+      ("ota", "done", result)   request_ota 的结果：{"ok","err",...}；ok 时板子随后断开并重启
       ("done",)               线程结束（串口和鼠标读取都已关闭）
-    request_options / request_reset / request_command 只记下请求并唤醒循环，真正的修改在工作线程里、
-    两次推送之间做，所以不会和正在进行的 push_v2 抢 pusher / link 状态；一条命令最多占用
-    它自己的 timeout（扫描约 10 秒）。命令内容（含 WiFi 密码）不写日志。
+    request_options / request_reset / request_command / request_ota 只记下请求并唤醒循环，真正的修改在
+    工作线程里、两次推送之间做，所以不会和正在进行的 push_v2 抢 pusher / link 状态；一条命令最多占用
+    它自己的 timeout（扫描约 10 秒），升级固件约 1 分钟，期间不推送数据。命令内容（含 WiFi 密码、配对码）不写日志。
     """
 
     def __init__(self, cfg: dict, port: str | None, events: queue.Queue, *, link_factory=host.Link,
@@ -354,6 +353,8 @@ class HostWorker(threading.Thread):
         self._status: tuple[str, str] | None = None
         self._link_info: tuple | None = None
         self._fault: str | None = None
+        self._fw: str | None = None
+        self._ota: tuple | None = None      # (固件 bytes 或文件路径, 配对码)
 
     # -- 界面线程调用 ------------------------------------------------------
     def request_options(self, **opts) -> None:
@@ -370,6 +371,12 @@ class HostWorker(threading.Thread):
         """让工作线程在两次推送之间发一条命令并等它的 OK / ERR；结果以 ("cmd", tag, result) 回来。"""
         with self._lock:
             self._commands.append((tag, msg, min(max(float(timeout), 0.5), COMMAND_MAX_S)))
+        self._wake.set()
+
+    def request_ota(self, image, token: str) -> None:
+        """让工作线程在两次推送之间升级固件（image 是固件 bytes 或 .bin 路径）；进度和结果以 ("ota", ...) 回来。"""
+        with self._lock:
+            self._ota = (image, token)
         self._wake.set()
 
     def stop(self) -> None:
@@ -419,9 +426,55 @@ class HostWorker(threading.Thread):
             self.events.put(("cmd", tag, result.as_dict()))
 
     def _probe_wifi(self, link) -> None:
-        """USB 串口连上并确认是 v2 后问一次板子的 WiFi 状态（开机那一行状态我们多半没赶上）。"""
+        """USB 串口连上并确认是 v2 后问一次板子的 WiFi 状态（开机那一行状态我们多半没赶上），
+        再要一次配对码（WiFi 升级固件要用；旧固件回 ERR unknown_type，由界面忽略）。"""
         result = link.command({"v": 2, "type": "wifi_status"}, WIFI_PROBE_S)
         self.events.put(("cmd", "auto_status", result.as_dict()))
+        result = link.command({"v": 2, "type": "pair"}, WIFI_PROBE_S)
+        self.events.put(("cmd", "auto_pair", result.as_dict()))
+
+    def _emit_fw(self, version: str | None) -> None:
+        if self._fw != version:
+            self._fw = version
+            self.events.put(("fw", version))
+
+    def _run_ota(self, link) -> bool:
+        """有升级请求就做（阻塞到结束）。返回 True = 已写入、板子在重启，调用方别马上重连。"""
+        with self._lock:
+            req, self._ota = self._ota, None
+        if req is None:
+            return False
+        image, token = req
+        if self._stop_evt.is_set():
+            result = host.CommandResult(False, "stopped")
+        elif not link.connected:
+            result = host.CommandResult(False, "not_connected")
+        else:
+            if not isinstance(image, (bytes, bytearray)):
+                image, err = host.read_firmware(image)
+                if err:
+                    self.events.put(("ota", "done", host.CommandResult(False, err).as_dict()))
+                    return False
+            log.info("开始升级固件（%d 字节），期间暂停推送", len(image))
+            last = [-1]
+
+            def progress(sent, total):
+                pct = sent * 100 // total
+                if pct // 5 != last[0] // 5 or sent == total:     # 约每 5% 报一次
+                    last[0] = pct
+                    self.events.put(("ota", "progress", sent, total))
+            try:
+                result = link.ota(bytes(image), token, progress)
+            except Exception as e:  # noqa: BLE001 - 异常文字不带配对码，只报类型
+                result = host.CommandResult(False, type(e).__name__)
+        self.events.put(("ota", "done", result.as_dict()))
+        if not result.ok:
+            return False
+        deadline = time.monotonic() + 3.0        # 板子约 0.5 秒后自己断开；等一下，别抢在重启前重连
+        while link.connected and time.monotonic() < deadline and not self._stop_evt.is_set():
+            time.sleep(0.05)
+        link.close()
+        return True
 
     def _apply_pending(self, pusher: host.V2Pusher) -> None:
         with self._lock:
@@ -449,15 +502,19 @@ class HostWorker(threading.Thread):
             link.on_diag = self._on_diag
             tcp = host.is_tcp_port(self.port)
             retry = max(5.0, float(cfg["reconnect_interval"]))
-            next_retry, session, probed = 0.0, None, False
+            next_retry, session, probed, rebooting = 0.0, None, False, False
             self._emit_status("connecting", "连接中…")
             while not self._stop_evt.is_set():
                 t0 = time.monotonic()
                 self._wake.clear()          # 先清再处理：处理期间新来的请求会让下面的 wait 立刻返回
                 self._apply_pending(pusher)
                 self._run_commands(link)
+                if self._run_ota(link):
+                    next_retry = time.monotonic() + retry   # 板子重启要几秒，过一会儿再连
+                    rebooting = True
                 if not link.connected and t0 >= next_retry:
                     self._emit_status("connecting", "连接中…")
+                    rebooting = False
                     link.connect()
                     next_retry = time.monotonic() + retry
                     if link.connected:
@@ -465,8 +522,12 @@ class HostWorker(threading.Thread):
                 if not link.connected:
                     self._emit_link(None, None)
                     self._emit_fault(None)
-                    self._emit_status("error", f"无法连接 {self.port}，稍后重试（详见日志）" if tcp
-                                      else f"无法打开串口 {self.port or '(自动检测)'}，稍后重试（详见日志）")
+                    self._emit_fw(None)
+                    if rebooting:
+                        self._emit_status("connecting", "板子重启中，稍后自动重连…")
+                    else:
+                        self._emit_status("error", f"无法连接 {self.port}，稍后重试（详见日志）" if tcp
+                                          else f"无法打开串口 {self.port or '(自动检测)'}，稍后重试（详见日志）")
                 else:
                     if session != link.opened_at:
                         session, probed = link.opened_at, False
@@ -475,6 +536,7 @@ class HostWorker(threading.Thread):
                     self._emit_link(getattr(link, "transport", "serial"), proto)
                     # link.connect() 清掉旧连接的故障，所以这里读到的只属于本次连接
                     self._emit_fault(getattr(link, "display_fault", None))
+                    self._emit_fw(getattr(link, "fw_version", None))
                     if proto == "v2":
                         self._emit_status("v2", "已连接 v2")
                         if not probed and not tcp:
@@ -495,6 +557,10 @@ class HostWorker(threading.Thread):
                 leftover, self._commands = self._commands, []
             for tag, _msg, _timeout in leftover:
                 self.events.put(("cmd", tag, host.CommandResult(False, "stopped").as_dict()))
+            with self._lock:
+                ota, self._ota = self._ota, None
+            if ota is not None:
+                self.events.put(("ota", "done", host.CommandResult(False, "stopped").as_dict()))
             for closer in (pusher and pusher.close, link and link.close):
                 if closer is not None:
                     try:
@@ -708,7 +774,8 @@ class WifiDialog:
 
 class App:
     def __init__(self, root, cfg: dict | None = None, config_path: Path | None = None,
-                 ports_fn=list_serial_ports, worker_factory=HostWorker, discover_fn=discovery.discover):
+                 ports_fn=list_serial_ports, worker_factory=HostWorker, discover_fn=discovery.discover,
+                 file_dialog=None):
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
@@ -717,6 +784,10 @@ class App:
         self._ports_fn = ports_fn
         self._worker_factory = worker_factory
         self._discover_fn = discover_fn
+        self._file_dialog = file_dialog          # (**askopenfilename 参数) -> 路径或 ""；测试里替换掉
+        self.ota_running = False
+        self.fw_version: str | None = None       # 本次连接上板子报的固件版本
+        self._pair_hint_shown = False
         self.worker: HostWorker | None = None
         self.wifi_dialog: WifiDialog | None = None
         self.link_info: tuple = (None, None)     # (transport, proto) of the live connection
@@ -808,7 +879,9 @@ class App:
         self.wifi_btn.grid(row=3, column=3, padx=(8, 0), pady=(4, 0))
         self.screen_var = tk.StringVar()
         self.screen_label = ttk.Label(conn, textvariable=self.screen_var)
-        self.screen_label.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.screen_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.ota_btn = ttk.Button(conn, text="升级固件…", command=self.start_ota)
+        self.ota_btn.grid(row=4, column=3, padx=(8, 0), pady=(4, 0))
         conn.columnconfigure(1, weight=1)
 
         sets = ttk.LabelFrame(outer, text="显示设置", padding=8)
@@ -995,8 +1068,72 @@ class App:
         self._update_screen_ui()
         self.wifi_var.set("板子 WiFi：" + self.wifi_text())
         self.wifi_btn.configure(state="normal" if self.can_provision() else "disabled")
+        self.ota_btn.configure(state="normal" if self.can_ota() else "disabled")
         if self.wifi_dialog is not None:
             self.wifi_dialog.set_connected(self.can_provision())
+
+    # -- 升级固件（WiFi） ------------------------------------------------------
+    def can_ota(self) -> bool:
+        return (self.worker is not None and self.link_info == ("tcp", "v2")
+                and bool(self.cfg.get("ota_token")) and not self.ota_running)
+
+    def _ask_firmware_file(self) -> str:
+        build = Path(__file__).resolve().parents[1] / "firmware" / ".pio" / "build" / "waveshare_esp32_42tri"
+        kwargs = {"title": "选择固件文件", "filetypes": [("固件", "*.bin"), ("所有文件", "*.*")],
+                  "initialdir": str(build) if build.is_dir() else None, "parent": self.root}
+        if self._file_dialog is not None:
+            return self._file_dialog(**kwargs) or ""
+        from tkinter import filedialog
+        return filedialog.askopenfilename(**{k: v for k, v in kwargs.items() if v is not None}) or ""
+
+    def start_ota(self) -> None:
+        if not self.can_ota():
+            return
+        path = self._ask_firmware_file()
+        if not path:
+            return
+        image, err = host.read_firmware(path)
+        if err:
+            self._set_status("error", ota_error_text(err))
+            log.warning("%s：%s", Path(path).name, ota_error_text(err))
+            return
+        if not self.ask_yes_no("升级固件", f"把 {Path(path).name}（{len(image) // 1024} KB）写入板子？\n\n"
+                               "升级期间屏幕不刷新，大约 1 分钟；完成后板子自动重启。"
+                               "如果新固件起不来，板子会自动回到旧固件。"):
+            return
+        self.ota_running = True
+        self.worker.request_ota(image, self.cfg["ota_token"])
+        self._set_status("connecting", "升级固件中 0%")
+        log.info("准备升级固件：%s", Path(path).name)
+        self._update_wifi_ui()
+
+    def _on_ota(self, ev: tuple) -> None:
+        if ev[1] == "progress":
+            sent, total = ev[2], ev[3]
+            self._set_status("connecting", f"升级固件中 {sent * 100 // max(1, total)}%")
+            return
+        res = ev[2]
+        self.ota_running = False
+        if res.get("ok"):
+            self._set_status("connecting", "升级完成，板子正在重启…")
+            log.info("升级完成，板子正在重启…（重连后会显示新的固件版本）")
+        else:
+            text = ota_error_text(res.get("err", ""))
+            self._set_status("error", text)
+            log.warning("%s", text)
+        self._update_wifi_ui()
+
+    def _on_auto_pair(self, res: dict) -> None:
+        """连上 USB 后自动要的一次配对码：存进配置（只在变了时写），配对码不进日志。"""
+        token = (res.get("pair") or {}).get("token") if res.get("ok") else None
+        if token:
+            if self.cfg.get("ota_token") != token:
+                self.cfg["ota_token"] = token
+                self._save_top(ota_token=token)
+                log.info("已和板子配对，之后可以通过 WiFi 升级固件")
+        elif res.get("err") not in ("stopped", "not_connected"):
+            log.info("板子没有给配对码（%s），这块固件不支持 WiFi 升级", res.get("err") or "无回复")
+        self._update_wifi_ui()
 
     def open_wifi_dialog(self) -> None:
         if not self.can_provision():
@@ -1142,6 +1279,9 @@ class App:
                 self.link_info = (ev[1], ev[2])
                 if ev[1] is None:
                     self.wifi_status, self.wifi_note = None, ""
+                elif self.link_info == ("tcp", "v2") and not self.cfg.get("ota_token") and not self._pair_hint_shown:
+                    self._pair_hint_shown = True
+                    log.info("还没和板子配对：用 USB 线连一次上位机后，就能通过 WiFi 升级固件")
                 self._update_wifi_ui()
             elif ev[0] == "wifi":
                 if ev[1] == "status":
@@ -1152,6 +1292,8 @@ class App:
             elif ev[0] == "cmd":
                 if ev[1] == "auto_status":
                     self._on_auto_status(ev[2])
+                elif ev[1] == "auto_pair":
+                    self._on_auto_pair(ev[2])
                 elif self.wifi_dialog is not None:
                     self.wifi_dialog.handle(ev)
             elif ev[0] == "fault":
@@ -1160,6 +1302,12 @@ class App:
             elif ev[0] == "refreshed":
                 self.last_refresh = ev[1]
                 self._update_screen_ui()
+            elif ev[0] == "fw":
+                self.fw_version = ev[1]
+                if ev[1]:
+                    log.info("板子固件版本 %s", ev[1])
+            elif ev[0] == "ota":
+                self._on_ota(ev)
             elif ev[0] == "found":
                 self._on_found(ev[1])
             elif ev[0] == "found_error":
@@ -1167,7 +1315,8 @@ class App:
             elif ev[0] == "done":
                 self.worker = None
                 self.link_info, self.wifi_status, self.wifi_note = (None, None), None, ""
-                self.display_fault = self.last_refresh = None
+                self.display_fault = self.last_refresh = self.fw_version = None
+                self.ota_running = False
                 self.conn_btn.configure(state="normal", text="连接")
                 self._lock_inputs(False)
                 self._show_transport()

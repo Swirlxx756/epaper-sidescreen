@@ -83,6 +83,8 @@
 #define WIFI_RETRY_MS        30000UL    // after "failed", try again this often
 #define SNAP_FLUSH_MIN_MS    600000UL   // min gap between two NVS snapshot writes (flash wear)
 #define RESET_HOLD_MS        5000UL     // BOOT (GPIO0) held this long at runtime = reset_settings
+#define OTA_IDLE_MS          10000UL    // WiFi upgrade: give up after this long without image bytes
+#define OTA_REBOOT_DELAY_MS  500UL      // after the final OK, before restarting into the new firmware
 #define BOOT_BUTTON_PIN      0
 
 // =====================================================================
@@ -160,4 +162,5 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 //   1.3.0  WiFi transport (TCP 7330 + UDP discovery 7331), USB provisioning,
 //          NVS persistence of WiFi credentials and the last dashboard
 //   1.3.1  DIAG lines (display faults, refresh done) also go to the TCP client
+//          + firmware upgrade over WiFi (pair / ota_begin, rollback until confirmed)
 #define FW_VERSION "1.3.1"

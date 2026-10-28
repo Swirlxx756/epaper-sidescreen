@@ -18,7 +18,7 @@ import dashboard_v2 as dv
 import epaper_host as host
 import gui
 from test_dashboard_v2 import NOW, FakeMouse, FakeTm, V2Serial, reading, snapshot
-from test_wifi import FAULT_LINES, REFRESH_LINE, SECRET, FakeBoard, WifiSerial
+from test_wifi import FAULT_LINES, FW_LINE, OTA_TOKEN, REFRESH_LINE, SECRET, FakeBoard, WifiSerial, fw_image
 
 READY_V2 = b"READY epaper-sidescreen v2 GDEY042T81 400x300\n"
 READY_V1 = b"READY epaper-sidescreen v1 WS42TRI 400x300\n"
@@ -90,6 +90,11 @@ class SaveConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui.save_config(self.path, {"transport": "wifi"})
         self.assertEqual(self.path.read_text(encoding="utf-8"), "[1, 2]")
+
+    def test_ota_token_is_a_normal_top_level_key(self):
+        self.assertNotIn("ota_token", gui.SECRET_KEYS)
+        gui.save_config(self.path, {"ota_token": OTA_TOKEN})
+        self.assertEqual(host.load_config(self.path)["ota_token"], OTA_TOKEN)
 
     def test_password_keys_are_refused(self):
         for key in gui.SECRET_KEYS:
@@ -461,8 +466,75 @@ class WorkerWifiTests(unittest.TestCase):
         events = drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5, timeout=10)
         self.assertIn(("status", "v2", "已连接 v2"), events)
         self.assertIn(("link", "tcp", "v2"), events)
+        # "msg" 在发出时就报，假板子读到最后一行可能稍晚一点
+        self.assertTrue(wait_for(lambda: len([m for m in board.received if m["type"] in dv.KINDS]) >= 5, 3))
         self.assertEqual([m["type"] for m in board.received if m["type"] in dv.KINDS], list(dv.KINDS))
         self.assertFalse(any(m["type"] == "wifi_status" for m in board.received))
+
+    def test_serial_v2_auto_pairs_once_without_logging_the_token(self):
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        old = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, old)
+        self.start()
+        res, seen = self.cmd_event("auto_pair")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["pair"], {"type": "pair", "token": OTA_TOKEN, "id": "a1b2c3"})
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+        time.sleep(1.2)     # another tick: no second pair
+        self.assertEqual(sum(m.get("type") == "pair" for m in self.ser.writes), 1)
+        self.assertNotIn(OTA_TOKEN, stream.getvalue())
+
+    def test_tcp_ota_reports_progress_and_nothing_else_is_sent_during_transfer(self):
+        board = FakeBoard(ready=READY_V2 + FW_LINE)
+        self.addCleanup(board.close)
+        self.start(port=board.url, real_serial=True)
+        events = drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5 and ("fw", "1.3.1") in ev,
+                             timeout=10)
+        self.assertIn(("fw", "1.3.1"), events)
+        image = fw_image(200000)
+        self.w.request_ota(image, OTA_TOKEN)
+        events = drain_until(self.events, lambda ev: any(e[:2] == ("ota", "done") for e in ev), timeout=15)
+        done = next(e[2] for e in events if e[:2] == ("ota", "done"))
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(board.image, image)
+        self.assertEqual(board.junk, 0)
+        types = [m["type"] for m in board.received]
+        self.assertEqual(types[-1], "ota_begin")          # 传输期间没有推送、ping 或命令
+        progress = [e[2:] for e in events if e[:2] == ("ota", "progress")]
+        self.assertEqual(progress[-1], (200000, 200000))
+        self.assertLessEqual(len(progress), 22)            # 约每 5% 一次
+        self.assertGreaterEqual(len(progress), 10)
+        rest = drain_until(self.events, lambda ev: ("status", "connecting", "板子重启中，稍后自动重连…") in ev, timeout=5)
+        self.assertIn(("fw", None), rest)
+        self.assertIn(("status", "connecting", "板子重启中，稍后自动重连…"), rest)
+
+    def test_ota_with_bad_file_or_no_connection(self):
+        board = FakeBoard()
+        self.addCleanup(board.close)
+        self.start(port=board.url, real_serial=True)
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5, timeout=10)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        junk = Path(d.name) / "notes.bin"
+        junk.write_bytes(b"not firmware")
+        self.w.request_ota(str(junk), OTA_TOKEN)
+        events = drain_until(self.events, lambda ev: any(e[:2] == ("ota", "done") for e in ev))
+        self.assertEqual(next(e[2] for e in events if e[:2] == ("ota", "done"))["err"], "bad_image")
+        self.assertFalse(any(m["type"] == "ota_begin" for m in board.received))
+
+    def test_ota_on_usb_serial_is_refused(self):
+        self.start()
+        self.cmd_event("auto_pair")
+        self.w.request_ota(fw_image(), OTA_TOKEN)
+        events = drain_until(self.events, lambda ev: any(e[:2] == ("ota", "done") for e in ev))
+        self.assertEqual(next(e[2] for e in events if e[:2] == ("ota", "done"))["err"], "tcp_only")
+        self.assertFalse(any(m.get("type") == "ota_begin" for m in self.ser.writes))
 
     def test_tcp_unreachable_reports_connect_error(self):
         import socket
@@ -496,6 +568,7 @@ class FakeWorker:
     def __init__(self, cfg, port, events, options=None, **_kw):
         self.cfg, self.port, self.events, self.options = cfg, port, events, options
         self.commands: list = []
+        self.otas: list = []
         self.started = False
         FakeWorker.instances.append(self)
 
@@ -516,6 +589,9 @@ class FakeWorker:
 
     def request_reset(self):
         pass
+
+    def request_ota(self, image, token):
+        self.otas.append((image, token))
 
 
 BOARD = {"name": "epaper-sidescreen", "id": "a1b2c3", "ip": "192.168.1.50", "port": 7330, "fw": "1.3.0", "busy": False}
@@ -545,10 +621,11 @@ class AppTests(unittest.TestCase):
         elif not hasattr(self, "app"):
             self.root.destroy()
 
-    def make(self, **cfg_extra):
+    def make(self, file_dialog=None, **cfg_extra):
         cfg = dict(host.DEFAULT_CONFIG, **cfg_extra)
         self.app = gui.App(self.root, cfg=cfg, config_path=self.path, ports_fn=lambda: [],
-                           worker_factory=FakeWorker, discover_fn=lambda: list(self.boards))
+                           worker_factory=FakeWorker, discover_fn=lambda: list(self.boards),
+                           file_dialog=file_dialog)
         self.root.update()
         return self.app
 
@@ -724,6 +801,130 @@ class AppTests(unittest.TestCase):
         self.pump(lambda: app.worker is None)
         self.assertEqual(app.screen_var.get(), "屏幕：—")
         self.assertIsNone(app.last_refresh)
+
+    # -- 升级固件 -------------------------------------------------------------
+    def ota_app(self, **kw):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.bin = Path(d.name) / "firmware.bin"
+        self.bin.write_bytes(fw_image(30000))
+        self.dialog_calls = []
+        self.pick = str(self.bin)
+        app = self.make(file_dialog=lambda **k: self.dialog_calls.append(k) or self.pick,
+                        transport="wifi", wifi_addr="192.168.1.50", **{"ota_token": OTA_TOKEN, **kw})
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        return app, FakeWorker.instances[0]
+
+    def test_ota_button_enabled_only_over_wifi_v2_with_token(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50", ota_token=OTA_TOKEN)
+        self.assertEqual(str(app.ota_btn.cget("state")), "disabled")         # 没连接
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        self.assertEqual(str(app.ota_btn.cget("state")), "normal")
+        self.feed(("link", "tcp", "v1"))
+        self.assertEqual(str(app.ota_btn.cget("state")), "disabled")
+        self.feed(("link", "serial", "v2"))
+        self.assertEqual(str(app.ota_btn.cget("state")), "disabled")         # USB 时用 esptool
+        self.feed(("link", "tcp", "v2"))
+        app.cfg["ota_token"] = None
+        app._update_wifi_ui()
+        self.assertEqual(str(app.ota_btn.cget("state")), "disabled")         # 没配对
+        self.assertEqual(app.ota_btn.grid_info()["row"], 4)
+        self.assertEqual(app.screen_label.grid_info()["columnspan"], 3)
+
+    def test_no_token_logs_a_pairing_hint_once(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50")
+        app.toggle_connection()
+        with self.assertLogs(gui.log, level="INFO") as logs:
+            self.feed(("link", "tcp", "v2"), ("link", None, None), ("link", "tcp", "v2"))
+        self.assertEqual(sum("还没和板子配对" in line for line in logs.output), 1)
+
+    def test_auto_pair_saves_token_only_when_it_changes(self):
+        self.path.write_text(json.dumps({"port": "COM9", "v2": {"mouse": True}}), encoding="utf-8")
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        res = {"ok": True, "err": "", "scan": None, "status": None,
+               "pair": {"type": "pair", "token": OTA_TOKEN, "id": "a1b2c3"}}
+        with self.assertLogs(gui.log, level="INFO") as logs:
+            self.feed(("link", "serial", "v2"), ("cmd", "auto_pair", res))
+        self.assertIn("已和板子配对", " ".join(logs.output))
+        self.assertNotIn(OTA_TOKEN, " ".join(logs.output))
+        self.assertEqual(self.read(), {"port": "COM9", "v2": {"mouse": True}, "ota_token": OTA_TOKEN})
+        self.assertEqual(app.cfg["ota_token"], OTA_TOKEN)
+        mtime = self.path.stat().st_mtime_ns
+        with self.assertNoLogs(gui.log, level="INFO"):
+            self.feed(("cmd", "auto_pair", res))                           # 同一个码：不写、不提示
+        self.assertEqual(self.path.stat().st_mtime_ns, mtime)
+
+    def test_auto_pair_on_old_firmware_is_ignored(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        with self.assertLogs(gui.log, level="INFO") as logs:
+            self.feed(("link", "serial", "v2"),
+                      ("cmd", "auto_pair", {"ok": False, "err": "unknown_type", "scan": None, "status": None, "pair": None}))
+        self.assertEqual([r.levelno for r in logs.records], [logging.INFO])
+        self.assertFalse(self.path.exists())
+        self.assertNotIn("固件不支持", app.wifi_var.get())                    # WiFi 本身照常
+
+    def test_ota_flow_progress_and_done(self):
+        app, worker = self.ota_app()
+        with patch.object(app, "ask_yes_no", return_value=True) as ask:
+            app.start_ota()
+        self.assertIn("大约 1 分钟", ask.call_args[0][1])
+        self.assertIn("自动回到旧固件", ask.call_args[0][1])
+        self.assertEqual(worker.otas, [(fw_image(30000), OTA_TOKEN)])
+        self.assertEqual(self.dialog_calls[0]["filetypes"][0][1], "*.bin")
+        self.assertEqual(str(app.ota_btn.cget("state")), "disabled")
+        self.assertEqual(app.status_var.get(), "升级固件中 0%")
+        self.feed(("ota", "progress", 13500, 30000))
+        self.assertEqual(app.status_var.get(), "升级固件中 45%")
+        with self.assertLogs(gui.log, level="INFO") as logs:
+            self.feed(("ota", "done", {"ok": True, "err": ""}))
+            self.feed(("link", None, None), ("fw", None), ("link", "tcp", "v2"), ("fw", "1.3.2"))
+        self.assertIn("升级完成，板子正在重启", " ".join(logs.output))
+        self.assertIn("板子固件版本 1.3.2", " ".join(logs.output))
+        self.assertEqual(app.fw_version, "1.3.2")
+        self.assertEqual(str(app.ota_btn.cget("state")), "normal")
+
+    def test_ota_error_texts(self):
+        app, worker = self.ota_app()
+        for err, text in (("ota_token", "用 USB 线连一次上位机"), ("ota_too_big", "固件太大"),
+                          ("ota_md5", "校验失败，没有写入，板子仍是旧固件"), ("ota_timeout", "传输中断，板子仍是旧固件"),
+                          ("disconnected", "传输中断"), ("bad_image", "这不是 ESP32 固件文件"),
+                          ("tcp_only", "只能在 WiFi 连接下升级"), ("ota_write", "ota_write")):
+            with self.subTest(err=err):
+                app.ota_running = True
+                self.feed(("ota", "done", {"ok": False, "err": err}))
+                self.assertIn(text, app.status_var.get())
+                self.assertEqual(app.dot.cget("fg"), gui.STATE_STYLE["error"][0])
+                self.assertFalse(app.ota_running)
+
+    def test_ota_cancel_bad_file_and_declined_confirm_send_nothing(self):
+        app, worker = self.ota_app()
+        self.pick = ""                                                       # 取消选择
+        app.start_ota()
+        junk = self.bin.with_name("notes.bin")
+        junk.write_bytes(b"\x00not firmware")
+        self.pick = str(junk)
+        with patch.object(app, "ask_yes_no", return_value=True) as ask:
+            app.start_ota()
+        ask.assert_not_called()
+        self.assertIn("这不是 ESP32 固件文件", app.status_var.get())
+        self.pick = str(self.bin)
+        with patch.object(app, "ask_yes_no", return_value=False):
+            app.start_ota()
+        self.assertEqual(worker.otas, [])
+        self.assertFalse(app.ota_running)
+
+    def test_disconnect_resets_ota_state(self):
+        app, worker = self.ota_app()
+        with patch.object(app, "ask_yes_no", return_value=True):
+            app.start_ota()
+        app.toggle_connection()
+        self.pump(lambda: app.worker is None)
+        self.assertFalse(app.ota_running)
+        self.assertEqual(str(app.ota_btn.cget("state")), "disabled")
 
     def open_dialog(self):
         app = self.make(port="COM_TEST")

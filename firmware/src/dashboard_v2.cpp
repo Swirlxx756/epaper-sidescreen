@@ -495,11 +495,14 @@ void drawModels(Painter& p, const Models& m) {
     p.placeholder(COL_R0, MODELS_TITLE + 6, COL_R1 - COL_R0 + 1, 50, m.got ? "--" : "NO DATA", false);
     return;
   }
+  // Token column ends where the widest share ("100%") begins, plus a gap, so
+  // a single model at 100% does not run into its token count.
+  const int tokR = COL_R1 - p.width(F_R8, "100%") - 5;
   for (int i = 0; i < m.n; i++) {
     const ModelRow& r = m.m[i];
     int b = MODELS_FIRST + i * MODELS_PITCH;
     p.text(F_R8, COL_R0, b, orDash(r.name));
-    p.right(F_B8, COL_R1 - 24, b, orDash(r.tok));
+    p.right(F_B8, tokR, b, orDash(r.tok));
     char pct[8];
     if (r.pct >= 0) snprintf(pct, sizeof(pct), "%d%%", r.pct);
     else snprintf(pct, sizeof(pct), "--");
