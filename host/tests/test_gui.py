@@ -1308,5 +1308,148 @@ class AppPreviewTests(AppTestBase):
         self.assertEqual(app.summary.get(heads[0], heads[1]), "【Token】")
 
 
+class FakeReg:
+    """winreg 的替身：一个 dict 当 Run 键。"""
+    HKEY_CURRENT_USER = "HKCU"
+    REG_SZ = 1
+
+    def __init__(self, fail=False):
+        self.values: dict[str, str] = {}
+        self.fail = fail
+
+    class _Key:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def OpenKey(self, root, path):
+        return self._Key()
+
+    def CreateKey(self, root, path):
+        if self.fail:
+            raise PermissionError("denied")
+        return self._Key()
+
+    def QueryValueEx(self, key, name):
+        if name not in self.values:
+            raise FileNotFoundError(name)
+        return self.values[name], self.REG_SZ
+
+    def SetValueEx(self, key, name, _r, _t, value):
+        self.values[name] = value
+
+    def DeleteValue(self, key, name):
+        if name not in self.values:
+            raise FileNotFoundError(name)
+        del self.values[name]
+
+
+class AutostartTests(unittest.TestCase):
+    def test_command_uses_pythonw_and_tray_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            py = Path(d) / "python.exe"
+            py.write_bytes(b"")
+            (Path(d) / "pythonw.exe").write_bytes(b"")
+            cmd = gui.autostart_command(py, Path(r"C:\x\host\gui.py"))
+        self.assertEqual(cmd, f'"{Path(d) / "pythonw.exe"}" "C:\\x\\host\\gui.py" --tray')
+        # 没有 pythonw.exe 时照用原来的解释器
+        self.assertTrue(gui.autostart_command(Path(r"C:\nope\python.exe"), Path("g.py")).startswith('"C:\\nope\\python.exe"'))
+
+    def test_registry_value_on_and_off(self):
+        reg = FakeReg()
+        a = gui.RegistryAutostart(reg, command_fn=lambda: "CMD")
+        self.assertFalse(a.enabled())
+        a.set(True)
+        self.assertEqual(reg.values, {gui.AUTOSTART_NAME: "CMD"})
+        self.assertTrue(a.enabled())
+        a.set(False)
+        a.set(False)          # 已经没有了也不报错
+        self.assertFalse(a.enabled())
+
+
+class FakeTray:
+    instances: list = []
+
+    def __init__(self, events):
+        self.events = events
+        self.titles, self.notes, self.stopped = [], [], False
+        FakeTray.instances.append(self)
+
+    def set_title(self, text):
+        self.titles.append(text)
+
+    def notify(self, text):
+        self.notes.append(text)
+
+    def stop(self):
+        self.stopped = True
+
+
+class AppTrayTests(AppTestBase):
+    def make_tray(self, autostart=None, start_hidden=False, tray_factory=FakeTray):
+        FakeTray.instances = []
+        self.app = gui.App(self.root, cfg=dict(host.DEFAULT_CONFIG), config_path=self.path, ports_fn=lambda: [],
+                           worker_factory=FakeWorker, discover_fn=lambda: [], renderer=None,
+                           tray_factory=tray_factory, autostart=autostart, start_hidden=start_hidden)
+        self.root.update()
+        return self.app
+
+    def test_window_close_hides_to_tray_and_keeps_worker(self):
+        self.root.deiconify()
+        app = self.make_tray()
+        tray = FakeTray.instances[0]
+        app.on_window_close()
+        self.root.update()
+        self.assertEqual(self.root.state(), "withdrawn")
+        self.assertFalse(app._closing)              # 只是藏起来，轮询和推送照常
+        self.assertEqual(len(tray.notes), 1)
+        app.on_window_close()                       # 提示只出一次
+        self.assertEqual(len(tray.notes), 1)
+        self.feed(("tray", "show"))
+        self.assertEqual(self.root.state(), "normal")
+        self.closed = True
+        app.events.put(("tray", "quit"))
+        app._drain_events()
+        self.assertTrue(app._closing)
+        self.assertTrue(tray.stopped)
+
+    def test_status_goes_to_tray_tooltip_and_start_hidden(self):
+        self.root.deiconify()
+        app = self.make_tray(start_hidden=True)
+        self.assertEqual(self.root.state(), "withdrawn")
+        app._set_status("v2", "已连接")
+        self.assertEqual(FakeTray.instances[0].titles[-1], "墨水屏副屏 · 已连接")
+
+    def test_without_tray_close_quits_as_before(self):
+        def broken(_events):
+            raise ImportError("no pystray")
+        with self.assertLogs(gui.log, "WARNING"):
+            app = self.make_tray(tray_factory=broken)
+        self.assertIsNone(app.tray)
+        self.closed = True
+        app.on_window_close()
+        self.assertTrue(app._closing)
+
+    def test_autostart_checkbox_writes_and_reverts_on_error(self):
+        reg = FakeReg()
+        app = self.make_tray(autostart=gui.RegistryAutostart(reg, command_fn=lambda: "CMD"))
+        self.assertFalse(app.autostart_var.get())
+        app.autostart_var.set(True)
+        app.on_autostart()
+        self.assertIn(gui.AUTOSTART_NAME, reg.values)
+        reg.fail = True
+        app.autostart_var.set(False)
+        with self.assertLogs(gui.log, "ERROR"):
+            app.on_autostart()
+        self.assertTrue(app.autostart_var.get())     # 失败：勾选框退回去
+        self.assertIn(gui.AUTOSTART_NAME, reg.values)
+
+    def test_no_autostart_backend_no_checkbox(self):
+        app = self.make_tray()
+        self.assertFalse(hasattr(app, "autostart_var"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,9 @@ epaper_render.exe 画（firmware/test/preview/build.sh），所以和真屏不�
 
   py -3.14 host/gui.py      # 带控制台
   pyw -3.14 host/gui.py     # 无控制台
+  pyw -3.14 host/gui.py --tray   # 不弹窗口，直接在托盘里运行（开机自启用的就是这个）
+
+关窗口 = 收进托盘，继续推送；托盘图标右键「退出」才真正退出。同一时间只能开一个。
 
 只支持 v2 固件；板子是 v1 固件时只显示状态，不推送（v1 统计请用 epaper_host.py）。
 文件分三层，前两层不依赖 tkinter，可无界面测试：
@@ -904,10 +907,106 @@ class WifiDialog:
         self.top.destroy()
 
 
+# ---------------------------------------------------------------------------
+# 托盘图标和开机自启（main() 里接上；测试里不传，窗口行为照旧）
+# ---------------------------------------------------------------------------
+TRAY_TITLE = "墨水屏副屏"
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "EpaperSidescreenHost"
+SINGLE_INSTANCE_MUTEX = "Local\\EpaperSidescreenHostGui"
+
+
+def autostart_command(python: str | Path | None = None, script: Path | None = None) -> str:
+    """登录时运行的命令：用无控制台的 pythonw 跑本文件，--tray 直接进托盘。"""
+    exe = Path(python or sys.executable)
+    if exe.name.lower() == "python.exe" and exe.with_name("pythonw.exe").exists():
+        exe = exe.with_name("pythonw.exe")
+    return f'"{exe}" "{script or Path(__file__).resolve()}" --tray'
+
+
+class RegistryAutostart:
+    """当前用户 Run 键下的一个值：有这个值 = 登录后自动启动。只动当前用户，不要管理员权限。"""
+
+    def __init__(self, reg=None, name: str = AUTOSTART_NAME, command_fn=autostart_command):
+        if reg is None:
+            import winreg as reg
+        self._reg, self.name, self._command_fn = reg, name, command_fn
+
+    def enabled(self) -> bool:
+        try:
+            with self._reg.OpenKey(self._reg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+                self._reg.QueryValueEx(k, self.name)
+            return True
+        except OSError:
+            return False
+
+    def set(self, on: bool) -> None:
+        with self._reg.CreateKey(self._reg.HKEY_CURRENT_USER, AUTOSTART_KEY) as k:
+            if on:
+                self._reg.SetValueEx(k, self.name, 0, self._reg.REG_SZ, self._command_fn())
+            else:
+                try:
+                    self._reg.DeleteValue(k, self.name)
+                except FileNotFoundError:
+                    pass
+
+
+def tray_image(size: int = 64):
+    """托盘图标：黑框白底的小屏幕，顶上一条红、下面两行黑字。"""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    u = size / 64
+    d.rectangle([2 * u, 8 * u, 62 * u, 56 * u], fill="white", outline="black", width=max(1, round(5 * u)))
+    d.rectangle([12 * u, 18 * u, 52 * u, 27 * u], fill=(200, 30, 30))
+    d.rectangle([12 * u, 33 * u, 44 * u, 38 * u], fill="black")
+    d.rectangle([12 * u, 43 * u, 36 * u, 48 * u], fill="black")
+    return img
+
+
+class Tray:
+    """pystray 托盘图标，跑在自己的线程里。菜单只往窗口的事件队列放 ("tray", "show" / "quit")，
+    tkinter 只在窗口线程里动。左键单击 = 显示窗口。"""
+
+    def __init__(self, events: queue.Queue):
+        import pystray
+        menu = pystray.Menu(
+            pystray.MenuItem("显示窗口", lambda icon, item: events.put(("tray", "show")), default=True),
+            pystray.MenuItem("退出", lambda icon, item: events.put(("tray", "quit"))))
+        self.icon = pystray.Icon("epaper-sidescreen", tray_image(), TRAY_TITLE, menu)
+        self.icon.run_detached()
+
+    def set_title(self, text: str) -> None:
+        self.icon.title = text[:127]   # Windows 托盘提示最多 128 字符
+
+    def notify(self, text: str) -> None:
+        try:
+            self.icon.notify(text, TRAY_TITLE)
+        except Exception:  # noqa: BLE001 - 通知只是提示，失败不影响运行
+            pass
+
+    def stop(self) -> None:
+        self.icon.stop()
+
+
+def acquire_single_instance(name: str = SINGLE_INSTANCE_MUTEX):
+    """Windows 命名互斥量：第一个实例拿到句柄（要一直留着）；已经有实例在跑时返回 None。非 Windows 不限制。"""
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    except (ImportError, OSError, AttributeError):
+        return True
+    handle = k32.CreateMutexW(None, False, name)
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        k32.CloseHandle(handle)
+        return None
+    return handle
+
+
 class App:
     def __init__(self, root, cfg: dict | None = None, config_path: Path | None = None,
                  ports_fn=list_serial_ports, worker_factory=HostWorker, discover_fn=discovery.discover,
-                 file_dialog=None, renderer="auto"):
+                 file_dialog=None, renderer="auto", tray_factory=None, autostart=None, start_hidden=False):
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
@@ -917,6 +1016,9 @@ class App:
         self._worker_factory = worker_factory
         self._discover_fn = discover_fn
         self._file_dialog = file_dialog          # (**askopenfilename 参数) -> 路径或 ""；测试里替换掉
+        self.autostart = autostart               # RegistryAutostart 或测试替身；None = 不显示开机自启
+        self.tray = None                         # 有托盘时关窗口 = 收进托盘
+        self._tray_hint_shown = False
         # 预览渲染器命令："auto" = 找编好的 epaper_render；None = 没有（显示编译提示）；测试里传假渲染器
         self.renderer_note = ""
         if renderer == "auto":
@@ -978,7 +1080,14 @@ class App:
         root.update_idletasks()
         if root.winfo_reqheight() > root.winfo_screenheight() - SCREEN_MARGIN:
             self._fit_window()             # 矮屏幕：一开始就把窗口限制在屏幕里
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        if tray_factory is not None:
+            try:
+                self.tray = tray_factory(self.events)
+            except Exception as e:  # noqa: BLE001 - 没有 pystray / Pillow 等：关窗口就是退出
+                log.warning("托盘图标不可用，关闭窗口会直接退出：%s", e)
+        if start_hidden and self.tray is not None:
+            root.withdraw()
         self.refresh_ports(initial=True)
         self._refresh_addr_values()
         self._show_transport()
@@ -1077,6 +1186,10 @@ class App:
         ttk.Checkbutton(sets, text="读取鼠标电量（下次连接生效）", variable=self.mouse_var,
                         command=self.on_mouse).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.calendar_var = tk.BooleanVar(value=bool(self.opts["calendar"]))
+        if self.autostart is not None:
+            self.autostart_var = tk.BooleanVar(value=self.autostart.enabled())
+            ttk.Checkbutton(sets, text="开机自启（登录后在托盘里运行）", variable=self.autostart_var,
+                            command=self.on_autostart).grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
         ttk.Checkbutton(sets, text="活动显示为日历", variable=self.calendar_var,
                         command=self.on_calendar).grid(row=1, column=3, columnspan=2, sticky="w", padx=(20, 0),
                                                        pady=(6, 0))
@@ -1406,6 +1519,8 @@ class App:
         color, default = STATE_STYLE[state]
         self.dot.configure(fg=color)
         self.status_var.set(text or default)
+        if self.tray is not None:
+            self.tray.set_title(f"{TRAY_TITLE} · {text or default}")
 
     # -- 显示设置 ----------------------------------------------------------
     def _weeks(self) -> int | None:
@@ -1434,6 +1549,16 @@ class App:
         if self.worker is not None:
             self.worker.request_options(primary=primary)
         self._save(primary=primary)
+
+    def on_autostart(self) -> None:
+        on = bool(self.autostart_var.get())
+        try:
+            self.autostart.set(on)
+        except OSError as e:
+            log.error("设置开机自启失败: %s", e)
+            self.autostart_var.set(not on)
+            return
+        log.info("已%s开机自启", "打开" if on else "关闭")
 
     def on_calendar(self) -> None:
         calendar = bool(self.calendar_var.get())
@@ -1527,6 +1652,12 @@ class App:
                     log.info("板子固件版本 %s", ev[1])
             elif ev[0] == "ota":
                 self._on_ota(ev)
+            elif ev[0] == "tray":
+                if ev[1] == "show":
+                    self.show_window()
+                elif ev[1] == "quit":
+                    self.on_close()
+                    return
             elif ev[0] == "preview":
                 self._on_preview(ev[1], ev[2])
             elif ev[0] == "found":
@@ -1667,7 +1798,22 @@ class App:
         x, y = (root.winfo_x(), root.winfo_y()) if mapped else ((sw - w) // 2, (sh - h) // 3)
         root.geometry(f"{w}x{h}+{max(0, min(x, sw - w))}+{max(0, min(y, sh - h))}")
 
-    # -- 关闭 --------------------------------------------------------------
+    # -- 托盘 / 关闭 -------------------------------------------------------
+    def show_window(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def on_window_close(self) -> None:
+        """窗口的 ×：有托盘就收进托盘（连接和推送照常），没有托盘就退出。"""
+        if self.tray is None:
+            self.on_close()
+            return
+        self.root.withdraw()
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self.tray.notify("还在托盘里运行，继续给屏幕推送。右键托盘图标可以退出。")
+
     def on_close(self) -> None:
         self._closing = True
         for job in (self._spin_job, self._preview_job):
@@ -1683,18 +1829,36 @@ class App:
             self.worker.stop()
             self.worker.join(CLOSE_JOIN_S)
         detach_log_handler(self.log_handler)
+        if self.tray is not None:
+            self.tray.stop()
         self.root.destroy()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
     import tkinter as tk
+    ap = argparse.ArgumentParser(description="墨水屏副屏上位机（窗口 + 托盘）")
+    ap.add_argument("--tray", action="store_true", help="启动时不显示窗口，只在托盘里运行")
+    args = ap.parse_args(argv)
+    instance = acquire_single_instance()
+    if instance is None:   # 已经有一个在跑（多半在托盘里）：两个会抢同一块板子
+        if not args.tray:
+            from tkinter import messagebox
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showinfo(TRAY_TITLE, "上位机已经在运行了，请点任务栏托盘里的图标打开窗口。", parent=r)
+            r.destroy()
+        return 0
     try:  # 高分屏下不糊
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:  # noqa: BLE001 - 非 Windows 或旧系统
         pass
     root = tk.Tk()
-    app = App(root)
+    autostart = None
+    if sys.platform == "win32":
+        autostart = RegistryAutostart()
+    app = App(root, tray_factory=Tray, autostart=autostart, start_hidden=args.tray)
     root.after(300, app.auto_connect)  # 打开即按保存的方式（串口 / WiFi）自动连接
     root.mainloop()
     return 0

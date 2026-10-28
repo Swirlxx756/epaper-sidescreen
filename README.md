@@ -49,7 +49,7 @@ PlatformIO 如果不在 PATH 里，用 `~/.platformio/penv/Scripts/pio.exe`。
 
 ## 运行电脑端程序
 
-小窗口（推荐，打开后自动连接）：
+小窗口（推荐，打开后自动连接；关窗口收进托盘，右键托盘图标「退出」才退出；「显示设置」里可勾开机自启）：
 
 ```bat
 pyw -3.14 host\gui.py
