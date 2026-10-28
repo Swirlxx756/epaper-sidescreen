@@ -665,19 +665,19 @@ static void test_geometry() {
   printf("heat geometry\n");
   // Calendar: 7 columns, 5 rows in 188 x 130: the width limits (188 / 7 = 26), squares of 22 px with a 4 px gap.
   HeatGeom g = heatGeom(7, 5, 188, 130);
-  CHECK(g.pitch == 26 && g.side == 22 && g.spread);
+  CHECK(g.pitch == 26 && g.side == 21 && g.spread);
   CHECK(heatCellX(g, 0, 7, 188) == 0);
   CHECK(heatCellX(g, 6, 7, 188) + g.side <= 188);  // the last column stays inside
   CHECK(heatCellX(g, 6, 7, 188) + g.side >= 188 - 8);  // and nearly reaches the right edge
   CHECK(heatCellY(g, 4) + g.side <= 130);
   // Fewer rows keep the same square cells.
   g = heatGeom(7, 2, 188, 130);
-  CHECK(g.pitch == 26 && g.side == 22);
+  CHECK(g.pitch == 26 && g.side == 21);
   g = heatGeom(7, 1, 188, 130);
-  CHECK(g.pitch == 26 && g.side == 22);
+  CHECK(g.pitch == 26 && g.side == 21);
   // Many rows (an unusual window): the height limits, left aligned, still square.
   g = heatGeom(7, 8, 188, 130);
-  CHECK(g.pitch == 16 && g.side == 12 && !g.spread && heatCellX(g, 1, 7, 188) == 16);
+  CHECK(g.pitch == 16 && g.side == 11 && !g.spread && heatCellX(g, 1, 7, 188) == 16);
   // Cells never overlap and stay inside, for every row count the calendar can show.
   bool ok = true;
   for (int rows = 1; rows <= 8; rows++) {
@@ -690,7 +690,7 @@ static void test_geometry() {
   CHECK(ok);
   // Small cells (older layouts, 15 columns of 12 px) keep the narrow gap.
   g = heatGeom(15, 7, 188, 84);
-  CHECK(g.pitch == 12 && g.side == 10);
+  CHECK(g.pitch == 12 && g.side == 9);
 }
 
 struct Canvas {  // records the colour of every pixel; a guard border must stay untouched

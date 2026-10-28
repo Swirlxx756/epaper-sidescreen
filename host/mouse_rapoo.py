@@ -25,8 +25,9 @@ USAGE_PAGE = 0xFF00
 USAGE = 0x02
 
 DEFAULT_REPORT_ID = 0x07
-DEFAULT_OFFSET = 13
+DEFAULT_OFFSET = 8   # 0x30 = 48 %, matched against TrafficMonitor on 2026-10-28
 RETRY_INTERVAL = 5.0
+PROBE_BYTES = (8, 13, 14)  # candidate battery bytes printed by --probe
 
 
 @dataclass(frozen=True)
@@ -376,13 +377,12 @@ def probe(seconds: float, backend=None, out=print) -> dict:
 
     def on_report(data: bytes, t: float) -> None:
         count[0] += 1
-        b13 = data[13] if len(data) > 13 else None
-        b14 = data[14] if len(data) > 14 else None
-        for idx, v in ((13, b13), (14, b14)):
+        vals = {idx: (data[idx] if len(data) > idx else None) for idx in PROBE_BYTES}
+        for idx, v in vals.items():
             if v is not None:
                 seen.setdefault(idx, []).append(v)
         out(f"{time.strftime('%H:%M:%S', time.localtime(t))} len={len(data)} "
-            f"{data.hex(' ')}  b13={b13} b14={b14}")
+            f"{data.hex(' ')}  " + " ".join(f"b{i}={v}" for i, v in vals.items()))
 
     mouse = RapooMouse(backend=backend, on_report=on_report)
     out(f"listening for {seconds:.0f}s (read-only)...")
@@ -396,7 +396,7 @@ def probe(seconds: float, backend=None, out=print) -> dict:
     finally:
         mouse.stop()
     out(f"reports: {count[0]}")
-    for idx in (13, 14):
+    for idx in PROBE_BYTES:
         vals = seen.get(idx)
         if vals:
             out(f"byte {idx}: min={min(vals)} max={max(vals)} distinct={sorted(set(vals))}")

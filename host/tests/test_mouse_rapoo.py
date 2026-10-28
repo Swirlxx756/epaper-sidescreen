@@ -76,6 +76,7 @@ def wait_for(cond, timeout=2.0):
 class ParseReportTests(unittest.TestCase):
     def test_real_report(self):
         self.assertEqual(m.parse_report(REPORT, 0x07, 13), 0x44)
+        self.assertEqual(m.parse_report(REPORT, 0x07, m.DEFAULT_OFFSET), 48)  # byte 8 = 0x30
         self.assertEqual(m.parse_report(REPORT, 0x07, 14), 0x46)
 
     def test_wrong_report_id(self):
@@ -109,7 +110,7 @@ class RapooMouseTests(unittest.TestCase):
         be.rx.put(REPORT)
         self.assertTrue(wait_for(lambda: mouse.snapshot().status == "ok"))
         snap = mouse.snapshot()
-        self.assertEqual(snap.pct, 68)
+        self.assertEqual(snap.pct, 48)
         self.assertIsNone(snap.charging)
         self.assertEqual(snap.observed_at, 1000.0)
 
@@ -138,7 +139,7 @@ class RapooMouseTests(unittest.TestCase):
         bad[13] = 200
         be.rx.put(bytes(bad))
         be.rx.put(REPORT)  # sentinel: processed after the ignored ones
-        self.assertTrue(wait_for(lambda: mouse.snapshot().pct == 68))
+        self.assertTrue(wait_for(lambda: mouse.snapshot().pct == 48))
 
     def test_timeout_becomes_off_keeps_last(self):
         be = FakeBackend()
@@ -151,7 +152,7 @@ class RapooMouseTests(unittest.TestCase):
         clock.t += 0.5
         snap = mouse.snapshot()
         self.assertEqual(snap.status, "off")
-        self.assertEqual(snap.pct, 68)
+        self.assertEqual(snap.pct, 48)
         self.assertEqual(snap.observed_at, 1000.0)
 
     def test_unplug_na_then_recover(self):

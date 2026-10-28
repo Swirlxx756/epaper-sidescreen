@@ -3,7 +3,9 @@ import contextlib
 import copy
 import io
 import json
+import re
 import sys
+import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -627,8 +629,18 @@ class PushV2Tests(LinkTestCase):
 
 
 class MainV2Tests(unittest.TestCase):
+    def setUp(self):
+        # main() 用真实时钟：把夹具的 updatedAt 改成现在，数据才不会随时间变成 stale / na
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        text = FIXTURE.read_text(encoding="utf-8")
+        text = re.sub(r'"updatedAt": "[^"]+"', f'"updatedAt": "{stamp}"', text)
+        self.tm_file = Path(tmp.name) / "hub-devices.json"
+        self.tm_file.write_text(text, encoding="utf-8")
+
     def cfg(self, **v2):
-        return dict(host.DEFAULT_CONFIG, v2={"tm_file": str(FIXTURE), **v2})
+        return dict(host.DEFAULT_CONFIG, v2={"tm_file": str(self.tm_file), **v2})
 
     def run_main(self, args, ser, cfg, ticks=3):
         count = []

@@ -289,6 +289,9 @@ inline HeatGeom heatGeom(int cols, int rows, int width, int height) {
   if (g.pitch < 1) g.pitch = 1;
   int gap = g.pitch >= 16 ? 4 : 2;  // big calendar cells get a wider gap
   g.side = g.pitch > gap + 1 ? g.pitch - gap : g.pitch;
+  // Odd edge: the dashed outline of an unknown day then alternates evenly from
+  // corner to corner (an even edge gets two neighbouring dots in the middle).
+  if (g.side > 3 && (g.side & 1) == 0) g.side--;
   return g;
 }
 inline int heatCellX(const HeatGeom& g, int col, int cols, int width) {

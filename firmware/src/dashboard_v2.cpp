@@ -149,17 +149,16 @@ void drawMouseStatus(Painter& p, const Mouse& m, int xRight, int base) {
 }
 
 // Connection icon at the far right: online = solid dot in a ring; offline =
-// accent block (black on B/W) with a white cross.
+// accent cross (black on B/W) on white, 2 px strokes.
 void drawConnection(Painter& p, bool online) {
   const int cx = 387, cy = 11;
   if (online) {
     p.g.fillCircle(cx, cy, 3, BLACK);
     p.g.drawCircle(cx, cy, 6, BLACK);
   } else {
-    p.g.fillRect(cx - 8, cy - 8, 16, 16, p.style.tri ? p.style.accent : BLACK);
     for (int d = 0; d < 2; d++) {  // two 1 px diagonals side by side = 2 px strokes
-      p.g.drawLine(cx - 3 + d, cy - 4, cx + 3 + d, cy + 4, WHITE);
-      p.g.drawLine(cx - 3 + d, cy + 4, cx + 3 + d, cy - 4, WHITE);
+      p.g.drawLine(cx - 5 + d, cy - 5, cx + 4 + d, cy + 4, p.style.accent);
+      p.g.drawLine(cx - 5 + d, cy + 4, cx + 4 + d, cy - 5, p.style.accent);
     }
   }
 }
@@ -327,8 +326,8 @@ diffuse::Px heatTarget(uint8_t level) {
 // to right and top to bottom, oldest week on top, today in the last row; the
 // last 5 weeks are shown. Square cells as large as the column allows. Every cell
 // has a solid black outline; level 1..5 is error-diffused inside it in white +
-// red (light red to almost solid red); unknown = dashed outline with black
-// corners; today gets a second outline.
+// red (light red .. solid red at level 5); unknown = dashed outline with black
+// corners; today is marked by a small triangle under its cell.
 void drawHeatGrid(Painter& p, const Heat& h) {
   const int firstRow = h.firstRow(), rows = h.shownRows();
   const HeatGeom geom = heatGeom(HEAT_CAL_COLS, rows, COL_W, HEAT_H);
@@ -343,14 +342,16 @@ void drawHeatGrid(Painter& p, const Heat& h) {
       dither::dashedRect(p.g, x, y, side, side, BLACK);
     } else {
       p.g.drawRect(x, y, side, side, BLACK);
-      if (v > 0 && side > 2) {
+      if (v >= 5 && side > 2) {  // busiest level: solid red
+        p.g.fillRect(x + 1, y + 1, side - 2, side - 2, p.style.accent);
+      } else if (v > 0 && side > 2) {
         diffuse::Px t = heatTarget(v);
         diffuseFill(p, x + 1, y + 1, side - 2, side - 2, [&](int, int) { return t; }, false);
       }
     }
-    if (i == h.n - 1) {  // today: bold (2 px) outline
-      p.g.drawRect(x, y, side, side, BLACK);
-      if (side > 2) p.g.drawRect(x + 1, y + 1, side - 2, side - 2, BLACK);
+    if (i == h.n - 1) {  // today: small black triangle in the gap under the cell
+      int cx = x + side / 2, ty = y + side + 1;
+      p.g.fillTriangle(cx, ty, cx - 3, ty + 3, cx + 3, ty + 3, BLACK);
     }
   }
 }
