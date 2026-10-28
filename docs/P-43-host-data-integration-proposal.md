@@ -38,8 +38,8 @@ F. 最少信息明确为：Hub 类型（Node 或 Worker）、Hub 地址、密钥
 - [src/shared/history.js 固定版本](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/history.js)：historyPreview 默认取最后30个 daily 条目与12个 monthly 条目。日行是 date、tokens、cost 等。这是固定源码的字段佐证，本机版本仍需核对。
 - [src/shared/usage.js 固定版本](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/usage.js)：聚合含 periods.today/month/allTime、totalTokens、costUsd、models 和设备状态。aggregate.updatedAt 是聚合时间，不能证明采集源刚更新。
 - [src/shared/limits/core.js 固定版本](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/limits/core.js)：额度窗口归一化、usedPercent/remainingPercent/resetsAt 和过期判断。
-- [Antigravity 适配](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/providers/antigravity/limits.js)：窗口/池名称和重置来自账号返回值，不保证图中 Gemini 池名或周期在本机存在。
-- [DeepSeek 适配](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/providers/deepseek/limits.js)：balance.amount/currency，以及 credits 余额窗口；余额不是使用率。
+- [Antigravity 适配](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/providers/antigravity/limits.js)：2026-10-28 补核固定源码，确认 snapshot.windows 的 name→label、remainingFraction→usedPercent、resetTime→resetsAt；另有 pools 分支。图中 Gemini 池名或周期是否在本机存在仍待确认。
+- [DeepSeek 适配](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/src/shared/providers/deepseek/limits.js)：2026-10-28 补核固定源码，确认 balance.amount/currency，并生成 windows[] 中 metric='credits'、kind='billing'、label='Balance'、remaining、currency 的余额窗口；余额不推 usedPercent。
 - [README 固定版本](https://github.com/Javis603/token-monitor/blob/37a1354c253f7790acf499f38df404d473162067/README.md)：存在本地模式、嵌入式 Hub 和独立 Hub，不能从“桌面软件已安装”推出“HTTP 已可用”。
 
 正式实现只读用户已确认的 Hub，不调用 ingest、删除或设置写接口。POST /api/ingest 由原有生产设备负责。嵌入式进程可有内部接入方式，但不能由此假定本机设备已经接入。
@@ -55,10 +55,10 @@ F. 最少信息明确为：Hub 类型（Node 或 Worker）、Hub 地址、密钥
 ### TrafficMonitor
 
 核心固定提交：930f17533d6098989ebad62f210aa97d75ef174b。
-[include/PluginInterface.h](https://github.com/zhongyang219/TrafficMonitor/blob/930f17533d6098989ebad62f210aa97d75ef174b/include/PluginInterface.h)提供进程内 C++ 插件接口，如 DataRequired、GetItem、GetItemId、GetItemValueText。主程序 MonitorItem 无鼠标电量项，未证实通用插件数据导出或 HTTP 服务。不能从 Python 直接调用这些进程内对象当作远程接口。
+[include/PluginInterface.h](https://github.com/zhongyang219/TrafficMonitor/blob/930f17533d6098989ebad62f210aa97d75ef174b/include/PluginInterface.h)提供进程内 C++ 插件接口，如 DataRequired、GetItem、GetItemId、GetItemValueText。2026-10-28 补核该固定文件中的 ITrafficMonitor::MonitorItem 枚举：列出网速、CPU、内存、GPU、温度、磁盘、频率与流量项，未见鼠标电量项。未证实通用插件数据导出或 HTTP 服务。不能从 Python 直接调用这些进程内对象当作远程接口。
 
 插件开发指南未读，细节待确认；不能仅凭接口头文件断言所有插件行为。
-[作者插件仓库的系统电池实现](https://github.com/zhongyang219/TrafficMonitorPlugins/blob/eb7fc9e56f93fb69c99b185c6b8c395153d78bc6/Plugins/Battery/DataManager.cpp)处理系统电池状态，不可冒充鼠标电量。
+[作者插件仓库的系统电池实现](https://github.com/zhongyang219/TrafficMonitorPlugins/blob/eb7fc9e56f93fb69c99b185c6b8c395153d78bc6/Plugins/Battery/DataManager.cpp)：2026-10-28 补核固定源码，GetBatteryString 从 m_sysPowerStatus.BatteryLifePercent 生成百分比，IsCharging 使用其 BatteryFlag；处理系统电池状态，不可冒充鼠标电量。
 
 有第三方候选，但本机是否使用它未知：
 [PeripheralBatteryPlugin README](https://github.com/Ariazonaa/PeripheralBatteryPlugin/blob/36d1c6cb40ae591551b7a53bd557655273ebd543/README.md)声明支持 Logitech HID++ 接收器鼠标，部分电压型百分比为估算。
@@ -73,7 +73,7 @@ F. 最少信息明确为：Hub 类型（Node 或 Worker）、Hub 地址、密钥
 |host/epaper_host.py main、build_stats|创建 SystemCollector 和 token 线程；dry-run 仍真实采集|新版主流程不创建 SystemCollector；现有 dry-run 不能当纯离线检查|
 |SystemCollector|读取CPU、内存、磁盘、网速，可调用nvidia-smi|取消新版采集与显示，不只隐藏数值|
 |TokenCollector、TokscaleSource|运行usage/models/hourly CLI并缓存|复用后台隔离与缓存思路，新增HTTP适配器；不把CLI当HTTP|
-|Link、encode、find_port|115200、明确选口、单行编码上限、DTR/RTS为false|复用传输与异常处理；补能力协商和整帧提交|
+|Link、encode、find_port|115200、明确选口、单行编码上限；host/epaper_host.py:459–460 在打开串口前设置 s.dtr=False、s.rts=False，README也有说明|复用传输与异常处理；补能力协商和整帧提交|
 |host/dashboard_demo.py|固定示例入口|只允许未来离线布局验证，不能混入真实生产值|
 |firmware/src/main.cpp、model.h|v1只接受stats/ping/full_refresh；没有模型排行、图表、电量模型|新增字段模型与解析；现有session_pct/weekly_pct也未被parseStats消费|
 |firmware/src/ui.cpp、tri_planes.h|400×300像素绘图、英文字体、黑与红/黄双平面|由前端改布局；Bayer为新增目标，当前未实现|
@@ -93,8 +93,8 @@ F. 最少信息明确为：Hub 类型（Node 或 Worker）、Hub 地址、密钥
 |windows.id/label/kind|limitId优先；否则账号+kind+label组合，处理碰撞|不硬编码Gemini名称、Pro或Max 5x|
 |windows.usedPct/leftPct|usedPercent/remainingPercent；合法存在时可做100减法|null不取补数；矛盾/越界标invalid；余额不推百分比|
 |windows.resetsAt/boundaryKind|resetsAt及reset/expiry/mixed含义；按显示快照算倒计时|过边界标待更新，不自动填100% left；无时间--|
-|balance.amount/currency|DeepSeek balance.amount/currency；credits.remaining可作已验证兼容备选，不重复计|0是余额；CNY显示¥，USD显示US$；不凭余额推额度或重置|
-|models.id/tokens/sharePct|同allTime.models，token降序；占比=该模型token/同period总token|建议Top5；其余及未知单列；分母0占比--，不让Top5强凑100%|
+|balance.amount/currency|DeepSeek balance.amount/currency；兼容读取同一账号 windows[].remaining/currency，仅选择 metric='credits' 的 DeepSeek 余额窗口；与balance不重复计|0是余额；CNY显示¥，USD显示US$；余额不推usedPercent、额度或重置|
+|models[].id/tokens/sharePct（拟归一化数组）|上游 periods.allTime.models 是“模型名→token数”的对象映射；id取映射键，tokens取映射值，再转为本项目数组并按token降序；占比=该模型token/同period.totalTokens|建议Top5；totalTokens减全部模型映射值之和的非负差额单列未知，已知但未入Top5部分列其他；模型和超过总量时报口径异常；分母0占比--，不让Top5强凑100%|
 |activity.days/date/tokens|拟从stats.historyPreview.daily逐日归一化；未取得完整日数据前为partial|官方无heatmap字段；长周期来源待确认；缺日期不自动补0|
 |activity.activeDays|显示区间内tokens>0的已知日数；若覆盖不全标“已知活跃日”|不能把historyPreview.summary的累计活跃日直接当展示范围结果|
 |trend.days/peakTokens|同一份已知日行；峰值=max已知日tokens|缺日断线；全未知峰值--；真实全0峰值0|
