@@ -21,6 +21,6 @@
     "mouse": true,
     "primary": "today",
     "heat_rows": 7,
-    "heat_weeks": 15
+    "heat_weeks": 5
   }
 }

@@ -530,7 +530,7 @@ class PusherTests(unittest.TestCase):
         self.p.set_options(primary="weekly", heat_rows=6, heat_weeks=3)
         self.p.set_options(primary=None, heat_rows=True, heat_weeks=27)
         self.p.set_options(heat_weeks=False)
-        self.assertEqual((self.p.primary, self.p.heat_rows, self.p.heat_weeks), ("today", 7, 15))
+        self.assertEqual((self.p.primary, self.p.heat_rows, self.p.heat_weeks), ("today", 7, 5))
 
     def test_options_are_reloaded_every_ten_seconds_and_failures_keep_old_values(self):
         values = [("total", 5, 8)]
@@ -736,15 +736,15 @@ class MainV2Tests(unittest.TestCase):
     def test_v2_config_merges_over_defaults(self):
         self.assertEqual(host.v2_options({"v2": {"mouse": False}}),
                          {"enabled": True, "tm_file": None, "mouse": False, "primary": "today",
-                          "heat_rows": 7, "heat_weeks": 15})
+                          "heat_rows": 7, "heat_weeks": 5})
         self.assertEqual(host.v2_options({}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": None}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": {"primary": "TOTAL", "heat_rows": 7}})["primary"], "total")
         bad = host.v2_options({"v2": {"primary": "week", "heat_rows": 6, "heat_weeks": 3}})
-        self.assertEqual((bad["primary"], bad["heat_rows"], bad["heat_weeks"]), ("today", 7, 15))
+        self.assertEqual((bad["primary"], bad["heat_rows"], bad["heat_weeks"]), ("today", 7, 5))
         for weeks in (4, 26):
             self.assertEqual(host.v2_options({"v2": {"heat_weeks": weeks}})["heat_weeks"], weeks)
-        self.assertEqual(host.v2_options({"v2": {"heat_weeks": 27}})["heat_weeks"], 15)
+        self.assertEqual(host.v2_options({"v2": {"heat_weeks": 27}})["heat_weeks"], 5)
 
     def test_primary_and_heat_rows_from_config_and_cli(self):
         for args, cfg_v2, main_l, scope, rows in (

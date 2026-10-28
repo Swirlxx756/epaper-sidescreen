@@ -367,10 +367,10 @@ static void test_v2() {
   CHECK(v.d.models.m[0].name[strlen(v.d.models.m[0].name) - 1] == '~');
   CHECK(v.d.models.m[1].pct == -1);
 
-  // heat: 15 weeks, rows = 7, Monday first
+  // heat: the sample is 15 weeks = 101 days starting on a Monday; the calendar shows the last 5 weeks.
   r = feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
   CHECK(r.ok && v.d.heat.got && v.d.heat.hasDays && v.d.heat.hasTrend);
-  CHECK(v.d.heat.n == 101 && v.d.heat.rows == 7);
+  CHECK(v.d.heat.n == 101);
   CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[59] == UNKNOWN);
   CHECK(v.d.heat.days[60] == 0 && v.d.heat.days[61] == 1 && v.d.heat.days[65] == 5 && v.d.heat.days[66] == 0);
   CHECK(v.d.heat.trend[59] == UNKNOWN && v.d.heat.trend[60] == 0 && v.d.heat.trend[61] == 3);
@@ -378,81 +378,83 @@ static void test_v2() {
   CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 7 && v.d.heat.start.d == 20);
   CHECK_STR(v.d.heat.peak, "1.19B");
   CHECK(v.d.heat.active == 41);
-  // GitHub style, weekday aligned: 2026-07-20 is a Monday, so day 0 is column 0 row 0;
-  // a column is filled top to bottom, then the next one.
+  // Horizontal calendar, 7 columns Monday..Sunday, one row per week, left to right, top to bottom.
   CHECK(weekdayMon0(v.d.heat.start) == 0);
   CHECK(v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
-  CHECK(v.d.heat.col(6) == 0 && v.d.heat.row(6) == 6);
-  CHECK(v.d.heat.col(7) == 1 && v.d.heat.row(7) == 0);
-  // Today is 2026-10-28, a Wednesday: row 2 of the last column. 100 / 7 = 14 -> 15 columns.
-  CHECK(v.d.heat.col(100) == 14 && v.d.heat.row(100) == 2);
-  CHECK(v.d.heat.cols() == 15);
-  // Every day has its own cell.
+  CHECK(v.d.heat.col(6) == 6 && v.d.heat.row(6) == 0);
+  CHECK(v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1);
+  // Today is 2026-10-28, a Wednesday: column 2 of the last row. 100 / 7 = 14 -> 15 rows in total.
+  CHECK(v.d.heat.col(100) == 2 && v.d.heat.row(100) == 14);
+  CHECK(v.d.heat.totalRows() == 15);
+  // Only the last 5 weeks are shown: rows 10..14 -> shown rows 0..4, the first shown day is 70 (a Monday).
+  CHECK(v.d.heat.firstRow() == 10 && v.d.heat.shownRows() == 5 && v.d.heat.firstDay() == 70);
+  CHECK(v.d.heat.row(70) - v.d.heat.firstRow() == 0 && v.d.heat.col(70) == 0);
+  CHECK(v.d.heat.row(100) - v.d.heat.firstRow() == 4);
+  // Every shown day has its own cell.
   {
-    static bool used[20][7];
+    bool used[5][7];
     memset(used, 0, sizeof(used));
     bool unique = true;
-    for (int i = 0; i < 101; i++) {
-      int c = v.d.heat.col(i), rr = v.d.heat.row(i);
-      if (c >= 20 || rr >= 7 || used[c][rr]) unique = false;
-      else used[c][rr] = true;
+    for (int i = v.d.heat.firstDay(); i < 101; i++) {
+      int c = v.d.heat.col(i), rr = v.d.heat.row(i) - v.d.heat.firstRow();
+      if (c >= 7 || rr < 0 || rr >= 5 || used[rr][c]) unique = false;
+      else used[rr][c] = true;
     }
     CHECK(unique);
   }
   // Old name active30 is still understood.
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 60) + "\",\"active30\":7}");
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 35) + "\",\"active30\":7}");
   CHECK(r.ok && v.d.heat.active == 7);
-  // The line stays under the 1024 byte limit (15 weeks plus a little reserve).
+  // The line stays under the 1024 byte limit, also for the longest tolerated window.
   CHECK(heatMsg(sampleHeatD(), sampleHeatT()).size() < 1024);
   CHECK(heatMsg(rep('3', 112), rep('B', 112)).size() < 1024);
-  // only d, only t; rows missing = 7, start missing = no weekday alignment (day 0 at row 0)
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 60) + "\"}");
-  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.n == 60 && v.d.heat.days[20] == 3);
-  CHECK(v.d.heat.rows == 7 && v.d.heat.active == -1);
-  CHECK(!v.d.heat.start.valid() && v.d.heat.row(0) == 0);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 60) + "\"}");
+  // only d, only t; start missing = no weekday shift (day 0 in the first column)
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 35) + "\"}");
+  CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.n == 35 && v.d.heat.days[20] == 3);
+  CHECK(v.d.heat.active == -1 && !v.d.heat.start.valid() && v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
+  CHECK(v.d.heat.totalRows() == 5);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 35) + "\"}");
   CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[20] == 1);
 
-  // The window length comes from the data length (whole weeks, first day a Monday):
-  // 99 days (14 weeks + Monday) .. 105 days (15 full weeks) -> 15 columns, 106+ -> 16.
-  for (int len : {99, 100, 101, 105}) {
-    r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"d\":\"" + rep('2', len) + "\"}");
-    CHECK(r.ok && v.d.heat.n == len && v.d.heat.cols() == 15);
+  // The window length comes from the data length. Default host: 5 weeks, 29..35 days, first day a Monday.
+  for (int len : {29, 30, 33, 35}) {
+    r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"d\":\"" + rep('2', len) + "\"}");
+    CHECK(r.ok && v.d.heat.n == len && v.d.heat.totalRows() == 5 && v.d.heat.firstRow() == 0 && v.d.heat.firstDay() == 0);
   }
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"d\":\"" + rep('2', 106) + "\"}");
-  CHECK(r.ok && v.d.heat.n == 106 && v.d.heat.cols() == 16);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"d\":\"" + rep('2', 14) + "\"}");  // 2 weeks
-  CHECK(r.ok && v.d.heat.n == 14 && v.d.heat.cols() == 2);
-  // A start that is not a Monday shifts day 0 down: Sunday start -> first column holds one day.
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-19\",\"d\":\"" + rep('2', 10) + "\"}");
-  CHECK(r.ok && weekdayMon0(v.d.heat.start) == 6 && v.d.heat.col(0) == 0 && v.d.heat.row(0) == 6);
-  CHECK(v.d.heat.col(1) == 1 && v.d.heat.row(1) == 0 && v.d.heat.cols() == 3);  // slots 6..15
-  // rows = 5: not weekday aligned, 5 per column (12 columns for 60 days)
-  r = feed(v, heatMsg(rep('1', 60), rep('A', 60), ",\"rows\":5"));
-  CHECK(r.ok && v.d.heat.rows == 5 && v.d.heat.col(4) == 0 && v.d.heat.row(4) == 4);
-  CHECK(v.d.heat.col(5) == 1 && v.d.heat.row(5) == 0 && v.d.heat.cols() == 12);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"rows\":3,\"d\":\"0123450\"}");
-  CHECK(r.ok && v.d.heat.row(0) == 0 && v.d.heat.col(3) == 1 && v.d.heat.cols() == 3);
-  // 8 days starting on a Monday
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234512\"}");
-  CHECK(r.ok && v.d.heat.n == 8 && v.d.heat.col(7) == 1 && v.d.heat.row(7) == 0 && v.d.heat.cols() == 2);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234567\"}");
-  CHECK(r.ok == false);  // '6' and '7' are not density levels
-  // Short and single-day strings
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"d\":\"" + rep('2', 28) + "\"}");  // exactly 4 weeks
+  CHECK(r.ok && v.d.heat.totalRows() == 4 && v.d.heat.shownRows() == 4);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"d\":\"" + rep('2', 36) + "\"}");  // 6th week: oldest row dropped
+  CHECK(r.ok && v.d.heat.totalRows() == 6 && v.d.heat.firstRow() == 1 && v.d.heat.shownRows() == 5 && v.d.heat.firstDay() == 7);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"01234512\"}");  // 8 days from a Monday: 2 rows
+  CHECK(r.ok && v.d.heat.n == 8 && v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1 && v.d.heat.totalRows() == 2);
+  // A start that is not a Monday shifts day 0 to its weekday: Sunday start -> column 6, then the next row.
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"d\":\"" + rep('2', 10) + "\"}");
+  CHECK(r.ok && weekdayMon0(v.d.heat.start) == 6 && v.d.heat.col(0) == 6 && v.d.heat.row(0) == 0);
+  CHECK(v.d.heat.col(1) == 0 && v.d.heat.row(1) == 1 && v.d.heat.totalRows() == 3);
+  // Short strings and a single day
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"0123\",\"t\":\"A-BC\"}");
   CHECK(r.ok && v.d.heat.n == 4 && v.d.heat.days[3] == 3 && v.d.heat.trend[1] == UNKNOWN && v.d.heat.trend[3] == 2);
-  CHECK(v.d.heat.days[4] == UNKNOWN && v.d.heat.cols() == 1);  // beyond n: unknown
+  CHECK(v.d.heat.days[4] == UNKNOWN && v.d.heat.totalRows() == 1);  // beyond n: unknown
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-28\",\"d\":\"5\"}");
-  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.cols() == 1);
-  // An old host sending 182 days: only the last 112 (16 weeks) are kept; start moves forward by 70 days.
+  CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.totalRows() == 1 && v.d.heat.col(0) == 2);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"01234567\"}");
+  CHECK(r.ok == false);  // '6' and '7' are not density levels
+  // The old `rows` field is ignored (any value, even a bad one, is accepted and changes nothing).
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"rows\":5,\"d\":\"" + rep('2', 35) + "\"}");
+  CHECK(r.ok && v.d.heat.totalRows() == 5 && v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"rows\":99,\"d\":\"" + rep('2', 35) + "\"}");
+  CHECK(r.ok && v.d.heat.totalRows() == 5);
+  // An old host sending 182 days: only the last 112 are kept (16 weeks, start moves forward by 70 days);
+  // the calendar still shows the last 5 weeks.
   std::string d182 = rep('-', 70) + rep('1', 56) + rep('3', 56);  // 70 + 112 = 182
   CHECK(d182.size() == 182);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\",\"d\":\"" + d182 + "\",\"t\":\"" + d182 + "\"}");
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-27\",\"d\":\"" + d182 + "\",\"t\":\"" + d182 + "\"}");
   CHECK(r.ok && v.d.heat.n == 112);
   CHECK(v.d.heat.days[0] == 1 && v.d.heat.days[55] == 1 && v.d.heat.days[56] == 3 && v.d.heat.days[111] == 3);
-  Ymd moved = addDays(parseYmd("2026-04-30"), 70);
+  Ymd moved = addDays(parseYmd("2026-04-27"), 70);
   CHECK(v.d.heat.start.m == moved.m && v.d.heat.start.d == moved.d);
   CHECK(v.d.heat.trend[56] == decodeTrend('3'));
+  CHECK(v.d.heat.totalRows() == 16 && v.d.heat.shownRows() == 5 && v.d.heat.firstDay() == 77);
 
   // mouse
   r = feed(v, MOUSE);
@@ -540,9 +542,6 @@ static void test_v2_errors() {
   EXPECT_ERR("{\"v\":2,\"type\":\"models\"}", "missing_field m");
   EXPECT_ERR("{\"v\":2,\"type\":\"models\",\"m\":[\"x\"]}", "bad_field m");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\"}", "missing_field d");
-  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"0\",\"rows\":0}", "bad_field rows");
-  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"0\",\"rows\":8}", "bad_field rows");
-  EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"0\",\"rows\":\"5\"}", "bad_field rows");
   EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"a\",\"txt\":3}]}", "bad_field txt");
   EXPECT_ERR("{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"a\",\"txt\":[\"x\"]}]}", "bad_field txt");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"\"}", "bad_field d");
@@ -631,7 +630,10 @@ static void test_signature() {
     std::string pk = heatMsg(sampleHeatD(), sampleHeatT());
     pk.replace(pk.find("1.19B"), 5, "1.20B");  // peak label
     CHECK(changed(pk));
-    CHECK(changed(heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":5")));  // layout rows
+    std::string st = heatMsg(sampleHeatD(), sampleHeatT());
+    st.replace(st.find("2026-07-20"), 10, "2026-07-27");  // a different start date
+    CHECK(changed(st));
+    CHECK(!changed(heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":5")));  // rows is ignored
   }
   // online flag and screen mode matter too
   ViewState c = b;
@@ -661,30 +663,34 @@ static void test_signature() {
 // ---------------------------------------------------------------------
 static void test_geometry() {
   printf("heat geometry\n");
-  // 15 columns x 7 rows in 188 x 84: width limits (12.5 -> 12), cells are squares, grid spread over the width.
-  HeatGeom g = heatGeom(15, 7, 188, 84);
-  CHECK(g.pitch == 12 && g.side == 10 && g.spread);
-  CHECK(heatCellX(g, 0, 15, 188) == 0);
-  CHECK(heatCellX(g, 14, 15, 188) + g.side <= 188);  // last cell stays inside the column
-  CHECK(heatCellX(g, 14, 15, 188) + g.side >= 188 - 4);  // and nearly reaches the right edge (trend aligns)
-  CHECK(heatCellY(g, 6) + g.side <= 84);
-  // 16 columns, 12 columns (5 rows), 2 columns (rows limit: left aligned, still square)
-  g = heatGeom(16, 7, 188, 84);
-  CHECK(g.pitch == 11 && g.side == 9);
-  g = heatGeom(12, 5, 188, 84);
-  CHECK(g.pitch == 15 && g.side == 13 && g.spread);
-  g = heatGeom(2, 7, 188, 84);
-  CHECK(g.pitch == 12 && !g.spread && heatCellX(g, 1, 2, 188) == 12);
-  // Spacing is monotonic and cells never overlap (gap >= 1) for every plausible column count.
+  // Calendar: 7 columns, 5 rows in 188 x 130: the width limits (188 / 7 = 26), squares of 22 px with a 4 px gap.
+  HeatGeom g = heatGeom(7, 5, 188, 130);
+  CHECK(g.pitch == 26 && g.side == 22 && g.spread);
+  CHECK(heatCellX(g, 0, 7, 188) == 0);
+  CHECK(heatCellX(g, 6, 7, 188) + g.side <= 188);  // the last column stays inside
+  CHECK(heatCellX(g, 6, 7, 188) + g.side >= 188 - 8);  // and nearly reaches the right edge
+  CHECK(heatCellY(g, 4) + g.side <= 130);
+  // Fewer rows keep the same square cells.
+  g = heatGeom(7, 2, 188, 130);
+  CHECK(g.pitch == 26 && g.side == 22);
+  g = heatGeom(7, 1, 188, 130);
+  CHECK(g.pitch == 26 && g.side == 22);
+  // Many rows (an unusual window): the height limits, left aligned, still square.
+  g = heatGeom(7, 8, 188, 130);
+  CHECK(g.pitch == 16 && g.side == 12 && !g.spread && heatCellX(g, 1, 7, 188) == 16);
+  // Cells never overlap and stay inside, for every row count the calendar can show.
   bool ok = true;
-  for (int cols = 1; cols <= 40; cols++) {
-    HeatGeom q = heatGeom(cols, 7, 188, 84);
-    for (int c = 0; c + 1 < cols; c++)
-      if (heatCellX(q, c, cols, 188) + q.side >= heatCellX(q, c + 1, cols, 188) && q.pitch > 3) ok = false;
-    if (heatCellX(q, cols - 1, cols, 188) + q.side > 188) ok = false;
-    if (7 * q.pitch > 84 + 6) ok = false;
+  for (int rows = 1; rows <= 8; rows++) {
+    HeatGeom q = heatGeom(7, rows, 188, 130);
+    for (int c = 0; c + 1 < 7; c++)
+      if (heatCellX(q, c, 7, 188) + q.side >= heatCellX(q, c + 1, 7, 188)) ok = false;
+    if (heatCellX(q, 6, 7, 188) + q.side > 188) ok = false;
+    if (rows * q.pitch > 130 + 4) ok = false;
   }
   CHECK(ok);
+  // Small cells (older layouts, 15 columns of 12 px) keep the narrow gap.
+  g = heatGeom(15, 7, 188, 84);
+  CHECK(g.pitch == 12 && g.side == 10);
 }
 
 struct Canvas {  // records the colour of every pixel; a guard border must stay untouched
@@ -792,7 +798,7 @@ static void test_diffuse() {
 }
 
 static void test_dashed_and_trend() {
-  printf("dashed outline / split trend axis\n");
+  printf("dashed outline / trend smoothing\n");
   // Dashed outline: all four corners are black for every size, and it is a dashed (not solid) line.
   bool corners = true, dashed = true;
   for (int w = 3; w <= 16; w++)
@@ -817,49 +823,49 @@ static void test_dashed_and_trend() {
   }
   CHECK(dither::dashOn(0, 10) && dither::dashOn(9, 10) && !dither::dashOn(1, 10) && !dither::dashOn(10, 10));
 
-  // Split time axis: 101 days -> 15 knots on the left half (earlier 86 days averaged), 15 on the right half.
+  // Trend on the calendar's time axis: one value per shown day, unknown = 0, 3-day centred moving average.
   uint8_t t[HEAT_MAX];
   for (int i = 0; i < HEAT_MAX; i++) t[i] = UNKNOWN;
-  for (int i = 86; i < 101; i++) t[i] = (uint8_t)(i - 86 + 40);  // last 15 days: 40..54
-  float x[2 * TREND_RECENT], v[2 * TREND_RECENT];
-  int m = trendKnots(t, 101, 188, x, v);
-  CHECK(m == 30);
-  CHECK(x[0] == 0.0f);                                  // curve starts at the left edge
-  CHECK(x[15] == 94.0f);                                // the last 15 days start at the middle
-  CHECK(x[29] == 187.0f);                               // and end at the right edge
-  bool inc = true;
-  for (int i = 1; i < m; i++) inc = inc && x[i] > x[i - 1];
-  CHECK(inc);
-  CHECK(v[0] == 0.0f && v[14] == 0.0f);                 // unknown days count as 0
-  CHECK(v[15] == 40.0f && v[29] == 54.0f && v[20] == 45.0f);  // one knot per recent day
-  // Right half spacing is uniform (one knot per day): 93 px over 14 steps.
-  CHECK(x[16] - x[15] > 6.5f && x[16] - x[15] < 6.7f);
-  // Earlier days are averaged: 86 days -> buckets of 6 -> 15 knots.
-  for (int i = 0; i < 86; i++) t[i] = (uint8_t)(i < 43 ? 10 : 30);
-  m = trendKnots(t, 101, 188, x, v);
-  CHECK(m == 30 && v[0] == 10.0f && v[14] == 30.0f);
-  // Windows of 15 days or less: every day is a knot over the full width.
-  m = trendKnots(t, 10, 188, x, v);
-  CHECK(m == 10 && x[0] == 0.0f && x[9] == 187.0f);
-  m = trendKnots(t, 15, 188, x, v);
-  CHECK(m == 15 && x[14] == 187.0f);
-  m = trendKnots(t, 16, 188, x, v);  // 1 early day + 15 recent
-  CHECK(m == 16 && x[0] == 0.0f && x[1] == 94.0f && x[15] == 187.0f);
-  // The longest supported window (112 days) still yields at most 30 knots.
-  m = trendKnots(t, 112, 188, x, v);
-  CHECK(m >= 29 && m <= 30);
-  // Single day, empty input
-  m = trendKnots(t, 1, 188, x, v);
-  CHECK(m == 1);
-  CHECK(trendKnots(t, 0, 188, x, v) == 0);
-  // All-unknown input still gives a flat curve at 0 (the chart shows NO DATA before that)
-  for (int i = 0; i < HEAT_MAX; i++) t[i] = UNKNOWN;
-  m = trendKnots(t, 101, 188, x, v);
-  bool zero = m == 30;
-  for (int i = 0; i < m; i++) zero = zero && v[i] == 0.0f;
+  float out[HEAT_MAX];
+  CHECK(trendSmooth(t, 0, 0, out) == 0);
+  CHECK(trendSmooth(t, 5, 5, out) == 0);
+  // All unknown -> all 0
+  int m = trendSmooth(t, 0, 35, out);
+  bool zero = m == 35;
+  for (int i = 0; i < m; i++) zero = zero && out[i] == 0.0f;
   CHECK(zero);
+  // A single spike of 30 spreads over three days: 10 each (centre and both neighbours); edges use what is available.
+  t[10] = 30;
+  m = trendSmooth(t, 0, 35, out);
+  CHECK(m == 35 && out[9] == 10.0f && out[10] == 10.0f && out[11] == 10.0f);
+  CHECK(out[8] == 0.0f && out[12] == 0.0f && out[0] == 0.0f);
+  t[0] = 20;  // first day: only two days to average (itself and the next)
+  m = trendSmooth(t, 0, 35, out);
+  CHECK(out[0] == 10.0f && out[1] == (20.0f + 0 + 0) / 3.0f);
+  t[34] = 40;  // last day: itself and the previous one
+  m = trendSmooth(t, 0, 35, out);
+  CHECK(out[34] == 20.0f);
+  // The smoothed curve is never above the raw maximum and never below 0 (no overshoot from the averaging).
+  bool bounded = true;
+  for (int i = 0; i < m; i++) bounded = bounded && out[i] >= 0.0f && out[i] <= 40.0f;
+  CHECK(bounded);
+  // `from` selects the days shown (the same days as the calendar): the first days are ignored entirely.
+  m = trendSmooth(t, 7, 35, out);
+  CHECK(m == 28);
+  CHECK(out[3] == 10.0f);  // day 10 is now index 3
+  m = trendSmooth(t, 34, 35, out);
+  CHECK(m == 1 && out[0] == 40.0f);  // a single value: no neighbours left after `from`
+  // Full tolerated window
+  m = trendSmooth(t, 0, 112, out);
+  CHECK(m == 112);
+  // Flat input stays flat
+  for (int i = 0; i < 35; i++) t[i] = 25;
+  m = trendSmooth(t, 0, 35, out);
+  bool flat = true;
+  for (int i = 0; i < m; i++) flat = flat && out[i] == 25.0f;
+  CHECK(flat);
 
-  // White + red only (heat fill): no black pixels, every level; levels get darker (more red).
+  // White + red only (heat fill): no black pixels, every level; levels get denser (more red).
   using namespace diffuse;
   int prevRed = -1;
   bool nb = true, mono = true;

@@ -52,38 +52,30 @@ static bool writePpm(const PlaneCanvas& c, const std::string& path, int scale) {
 // ---------------------------------------------------------------------
 // Example data
 // ---------------------------------------------------------------------
-// 15 weeks: start 2026-07-20 (a Monday) .. 2026-10-28 = 101 days. First 60 unknown, then 41 days with activity.
-static std::string heatD() {
-  std::string s(60, '-');
-  const char* tail = "00123454312054235512340123245335421101234";  // 41 chars
-  s += tail;
-  return s;
-}
+// 5 weeks: start 2026-09-28 (a Monday) .. 2026-10-28 = 31 days. First 9 unknown, then 22 days with activity.
+static std::string heatD() { return std::string(9, '-') + "0012345431205423551234"; }
 static std::string heatT() {
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  // heights 0..63 for the 41 known days, with one unknown day inside to show the break
-  int h[41] = {2, 5, 14, 30, 41, 55, 36, 22, 9, 4, 18, 33, 50, 63, 47, 28, 12, 20, 44, 58, 39,
-               52, 31, 6, 3, 27, 45, 60, 49, 35, 17, 8, 24, 40, 56, 62, 46, 29, 38, 51, 57};
-  std::string s(60, '-');
-  for (int i = 0; i < 41; i++) s += (i == 12) ? '-' : alpha[h[i]];
+  int h[22] = {2, 5, 14, 30, 41, 55, 36, 22, 9, 4, 18, 33, 50, 63, 47, 28, 12, 20, 44, 58, 39, 52};
+  std::string s(9, '-');
+  for (int i = 0; i < 22; i++) s += (i == 8) ? '-' : alpha[h[i]];
   return s;
 }
-static std::string heatMsg(const char* st = "ok", int rows = 7) {
-  std::string d = heatD();  // with rows=5 the same window is just laid out in 5-row columns
+static std::string heatMsg(const char* st = "ok") {
   return std::string("{\"v\":2,\"type\":\"heat\",\"st\":\"") + st +
-         "\",\"start\":\"2026-07-20\",\"end\":\"2026-10-28\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + d +
-         "\",\"t\":\"" + heatT() + "\",\"peak\":\"1.41B\",\"active\":41}";
+         "\",\"start\":\"2026-09-28\",\"end\":\"2026-10-28\",\"d\":\"" + heatD() + "\",\"t\":\"" + heatT() +
+         "\",\"peak\":\"1.41B\",\"active\":21}";
 }
-// 101 days, all known, every level used.
-static std::string heatFullMsg(int rows, int days = 101) {
+// All days known, every level used. `days` > 35: the calendar shows only the last 5 weeks.
+static std::string heatFullMsg(int days = 35, const char* start = "2026-09-28") {
   std::string d, t;
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   for (int i = 0; i < days; i++) {
     d += (char)('0' + (i * 7 + i / 5) % 6);
     t += alpha[(i * 11 + 3) % 64];
   }
-  return "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + d + "\",\"t\":\"" +
-         t + "\",\"peak\":\"1.30B\",\"active\":" + std::to_string(days) + "}";
+  return std::string("{\"v\":2,\"type\":\"heat\",\"start\":\"") + start + "\",\"d\":\"" + d + "\",\"t\":\"" + t +
+         "\",\"peak\":\"1.30B\",\"active\":" + std::to_string(days) + "}";
 }
 
 static std::string dashMsg(const char* st = "ok", const char* tok = "1,430,736,150") {
@@ -99,7 +91,7 @@ static std::string quotaMsg(int claudeWk = 60, int codex5h = 53, const char* st 
            "{\"n\":\"Codex\",\"plan\":\"Plus\",\"i\":[{\"l\":\"5h\",\"left\":%d,\"rst\":\"1h55m\"},"
            "{\"l\":\"Wk\",\"left\":93,\"rst\":\"6d20h\"}]},"
            "{\"n\":\"Antigrav\",\"plan\":\"Pro\",\"i\":[{\"l\":\"5h\",\"left\":100,\"rst\":\"4h59m\"},"
-           "{\"l\":\"Wk\",\"left\":97,\"rst\":\"1d20h\"}],\"txt\":[{\"s\":\"C/G 72%%/64%%\"},{\"s\":\"4 Argon %d%%\",\"w\":%d}]},"
+           "{\"l\":\"Wk\",\"left\":97,\"rst\":\"1d20h\"}],\"txt\":[{\"s\":\"4 Argon %d%%\",\"w\":%d},{\"s\":\"C/G 72%%/64%%\"}]},"
            "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5"
            "38.66\"}]}",
            st, claudeWk, codex5h, argon, argon <= 10 ? 1 : 0);
@@ -143,6 +135,67 @@ static bool render(const ViewState& v, bool tri, const std::string& path, int sc
   return true;
 }
 
+// Self-check of the quota alert drawing (runs on every preview build): red only on alert, clean
+// solid bars (no dither in the used part), red text pixels solid.
+static int countRed(const PlaneCanvas& c, int x0, int y0, int x1, int y1) {
+  int n = 0;
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) n += c.planes.get(x, y) == TRI_COLOR;
+  return n;
+}
+static bool selfCheck() {
+  auto draw = [](std::vector<std::string> lines, PlaneCanvas& canvas) {
+    ViewState v;
+    for (const std::string& l : lines) feed(v, l);
+    v.online = true;
+    U8G2_FOR_ADAFRUIT_GFX u8g2;
+    canvas.fillScreen(0xFFFF);
+    u8g2.begin(canvas);
+    dashv2::draw(canvas, u8g2, v.d, v.online, dashv2::Style{GXEPD_RED, true});
+  };
+  bool ok = true;
+  // No alert: the left column (quota) has no red at all.
+  PlaneCanvas calm;
+  draw({dashMsg(), quotaMsg(60, 53, "ok", 50), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":68")}, calm);
+  if (countRed(calm, 0, 90, 199, 300) != 0) {
+    fprintf(stderr, "selfCheck: red in the quota block without an alert\n");
+    ok = false;
+  }
+  // The used part of a bar is plain white: the Codex 5h bar (53 % left) has only black outline / fill, no dither.
+  // Find the bar row by scanning for the long black top edge of a 66 px wide bar and check its inside.
+  // Bar x range: barX = 6 + 28 = 34 .. 99; inner right part (x 80..98) of the second item row must be white.
+  int whiteRows = 0;
+  for (int y = 90; y < 260; y++) {
+    // a bar row: pixel (34, y) black and (99, y) black (outline) and the inner right end white
+    if (calm.planes.get(34, y) == TRI_BLACK && calm.planes.get(99, y) == TRI_BLACK && calm.planes.get(95, y) == TRI_WHITE &&
+        calm.planes.get(90, y) == TRI_WHITE)
+      whiteRows++;
+  }
+  if (whiteRows < 4) {  // 4 bars with a white used part (Claude 83/60 are not... at least the 53 % and 60 % ones)
+    fprintf(stderr, "selfCheck: used part of the bars is not plain white (%d rows)\n", whiteRows);
+    ok = false;
+  }
+  // Alert: Claude Wk 8 % and Codex 5h 3 % bars, percentage text and the Argon text are red.
+  PlaneCanvas alarm;
+  draw({dashMsg(), quotaMsg(8, 3, "ok", 0), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":68")}, alarm);
+  int redBars = countRed(alarm, 34, 90, 100, 200);    // bar outlines + remaining parts
+  int redPct = countRed(alarm, 100, 90, 135, 200);    // percentage text
+  int redTxt = countRed(alarm, 6, 212, 70, 225);     // the "4 Argon 0%" segment
+  if (redBars < 100 || redPct < 15 || redTxt < 20) {
+    fprintf(stderr, "selfCheck: alert not red enough (bars %d, pct %d, txt %d)\n", redBars, redPct, redTxt);
+    ok = false;
+  }
+  // Red text is solid: the "4 Argon 0%" segment has no black pixels (it is not an inverted block).
+  int black = 0;
+  for (int y = 212; y < 225; y++)
+    for (int x = 6; x < 70; x++) black += alarm.planes.get(x, y) == TRI_BLACK;
+  if (black != 0) {
+    fprintf(stderr, "selfCheck: the red warn segment has %d black pixels\n", black);
+    ok = false;
+  }
+  return ok;
+}
+
 int main(int argc, char** argv) {
   // preview.exe [outDir] [scale] [lines-file ...]
   // Every lines-file (one protocol message per line, e.g. `epaper_host.py --dry-run-v2` output; lines that
@@ -155,10 +208,9 @@ int main(int argc, char** argv) {
   const char* okMouse = "\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"";
   sc.push_back({"normal", {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
   sc.push_back({"normal_bw", sc.back().lines, true, false});
-  sc.push_back({"rows5", {dashMsg(), quotaMsg(), modelsMsg("ok", "TOTAL"), heatMsg("ok", 5), mouseMsg(okMouse)}, true, true});
-  sc.push_back({"short_window", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(7, 30), mouseMsg(okMouse)}, true, true});
-  sc.push_back({"full_r7", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(7), mouseMsg(okMouse)}, true, true});
-  sc.push_back({"full_r5", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(5), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"full_5w", {dashMsg(), quotaMsg(), modelsMsg("ok", "TOTAL"), heatFullMsg(35), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"short_window", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(12), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"long_window", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(101, "2026-07-20"), mouseMsg(okMouse)}, true, true});
   sc.push_back({"alert",
                 {dashMsg(), quotaMsg(8, 3, "ok", 0), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":12,\"chg\":false,\"at\":\"19:39\"")},
                 false,  // offline icon too
@@ -199,7 +251,7 @@ int main(int argc, char** argv) {
                  "{\"l\":\"Wk\",\"left\":72,\"rst\":\"4h44m\"}],\"txt\":[{\"s\":\"C/G 72%/64%\"},{\"s\":\"4 Argon 0%\",\"w\":1},{\"s\":\"x\"}]},"
                  "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"\xC2\xA5"
                  "1,038.66\"}]}",
-                 modelsMsg(), heatFullMsg(7), mouseMsg("\"st\":\"ok\",\"pct\":100,\"at\":\"19:39\"")},
+                 modelsMsg(), heatFullMsg(35), mouseMsg("\"st\":\"ok\",\"pct\":100,\"at\":\"19:39\"")},
                 true, true});
 
   for (int i = 3; i < argc; i++) {
@@ -227,7 +279,7 @@ int main(int argc, char** argv) {
     sc.push_back({names.back().c_str(), lines, true, true});
   }
 
-  int fail = 0;
+  int fail = selfCheck() ? 0 : 1;
   for (const Scenario& s : sc) {
     ViewState v;
     for (const std::string& l : s.lines) feed(v, l);

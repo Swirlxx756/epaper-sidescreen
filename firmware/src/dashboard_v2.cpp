@@ -37,10 +37,10 @@ constexpr int QUOTA_TITLE = 85, QUOTA_TOP = 90, QUOTA_BOTTOM = 278, TIME_BASE = 
 
 // Right: ACTIVITY (+ mouse + connection) -> TREND -> MODELS
 constexpr int ACT_ROW = 15;
-constexpr int HEAT_Y = 24, HEAT_H = 84, SEP_R1 = 113;
-constexpr int TREND_TITLE = 125, CHART_X = COL_R0, CHART_W = COL_W, CHART_Y0 = 130, CHART_Y1 = 212, DATES_BASE = 224;
+constexpr int HEAT_Y = 22, HEAT_H = 130, SEP_R1 = 155;
+constexpr int TREND_TITLE = 167, CHART_X = COL_R0, CHART_W = COL_W, CHART_Y0 = 172, CHART_Y1 = 211, DATES_BASE = 224;
 constexpr int SEP_R2 = 229;
-// MODELS sits at the bottom (helvetica 8, 11 px rows) so TREND gets the height.
+// MODELS sits at the bottom (helvetica 8, 11 px rows) so the calendar and TREND get the height.
 constexpr int MODELS_TITLE = 241, MODELS_FIRST = 253, MODELS_PITCH = 11;
 
 const char* orDash(const char* s) { return (s && *s) ? s : "--"; }
@@ -198,17 +198,17 @@ void drawTokens(Painter& p, const Top& t) {
   p.right(F_B8, COL_L1, TOK_ROW3, alt);
 }
 
-// One quota bar: frame, remaining part solid (or accent when alerting), used
-// part 12.5 % dither. left < 0 -> frame only.
+// One quota bar: 1 px outline around the whole bar, remaining part solid, used
+// part plain white (no dithering). On alert the whole bar (outline and
+// remaining part) is accent. left < 0 -> outline only.
 void drawBar(Painter& p, int x, int y, int w, int h, int left, bool alert) {
-  // On alert the outline is accent too, so the bar is still visible at 0 %.
+  // The outline is accent too on alert, so the bar is still visible at 0 %.
   p.g.drawRect(x, y, w, h, alert ? p.style.accent : BLACK);
   if (left < 0) return;
   int iw = w - 2, ih = h - 2;
   int rem = (iw * left + 50) / 100;  // rounded
   if (left > 0 && rem == 0) rem = 1;
   if (rem > 0) p.g.fillRect(x + 1, y + 1, rem, ih, alert ? p.style.accent : BLACK);
-  if (rem < iw) dither::fillRect(p.g, x + 1 + rem, y + 1, iw - rem, ih, 1, BLACK);
 }
 
 // Quota rows have fixed heights that fit the fonts; whatever does not fit in
@@ -259,7 +259,7 @@ void drawQuota(Painter& p, const Quota& q) {
       char pct[8];
       if (it.left >= 0) snprintf(pct, sizeof(pct), "%d%%", it.left);
       else snprintf(pct, sizeof(pct), "--");
-      p.right(F_B8, pctR, b, pct);
+      p.right(F_B8, pctR, b, pct, alert ? p.style.accent : BLACK);  // alert: red percentage (black on B/W)
       if (it.reset[0]) p.right(F_R8, rstR, b, it.reset);
       y += IH;
     }
@@ -268,17 +268,19 @@ void drawQuota(Painter& p, const Quota& q) {
     // to the column edge (a single segment stays left); a warn segment is inverted.
     if (segs > 0 && y + IH <= QUOTA_BOTTOM) {
       int b = y + IH - 2, a = p.asc(F_R8);
+      // Warn segment: red text on a three-colour panel; on B/W (no red) inverted instead.
+      const bool invert = !p.style.tri;
       auto drawSeg = [&](const QSeg& sg, int sx) {
-        int w = p.width(F_R8, sg.s), pad = sg.warn ? 3 : 0;
-        if (sg.warn) {
+        int w = p.width(F_R8, sg.s), pad = (sg.warn && invert) ? 3 : 0;
+        if (sg.warn && invert) {
           p.g.fillRect(sx, b - a - 1, w + 2 * pad, a + 3, BLACK);
           p.text(F_R8, sx + pad, b, sg.s, WHITE);
         } else {
-          p.text(F_R8, sx, b, sg.s);
+          p.text(F_R8, sx, b, sg.s, sg.warn ? p.style.accent : BLACK);
         }
         return sx + w + 2 * pad;
       };
-      auto segW = [&](const QSeg& sg) { return p.width(F_R8, sg.s) + (sg.warn ? 6 : 0); };
+      auto segW = [&](const QSeg& sg) { return p.width(F_R8, sg.s) + ((sg.warn && invert) ? 6 : 0); };
       int leftEnd = drawSeg(pr.segs[0], COL_L0);
       if (segs >= 2) {
         const QSeg& last = pr.segs[segs - 1];
@@ -316,22 +318,26 @@ void diffuseFill(Painter& p, int x, int y, int w, int h, TargetFn target, bool a
 // Heat level 1..5 -> white -> red only (light red .. solid red); the outline
 // stays black, so black is not used for the fill.
 diffuse::Px heatTarget(uint8_t level) {
-  return diffuse::whiteToRed(level >= 5 ? diffuse::ONE : level * 51);
+  // Dense overall: level 1 is clearly light red, level 5 is almost solid red.
+  static const int RED_Q8[6] = {0, 80, 115, 155, 200, 244};
+  return diffuse::whiteToRed(RED_Q8[level > 5 ? 5 : level]);
 }
 
-// Heatmap, GitHub style: 7 rows by default (Monday on row 0), a column is filled
-// top to bottom, then the next one; oldest at the top left, today in the last
-// column. Square cells, as many columns as the data needs. Every cell has a
-// solid black outline; level 1..5 is error-diffused inside it in white + red
-// (light red to solid red); unknown = dashed outline with black corners; today gets a second outline. The grid spans the full column width,
-// so TREND below lines up with it.
+// Heat calendar: 7 columns (Monday..Sunday, no labels), one row per week, left
+// to right and top to bottom, oldest week on top, today in the last row; the
+// last 5 weeks are shown. Square cells as large as the column allows. Every cell
+// has a solid black outline; level 1..5 is error-diffused inside it in white +
+// red (light red to almost solid red); unknown = dashed outline with black
+// corners; today gets a second outline.
 void drawHeatGrid(Painter& p, const Heat& h) {
-  const int cols = h.cols(), rows = h.rows;
-  const HeatGeom geom = heatGeom(cols, rows, COL_W, HEAT_H);
+  const int firstRow = h.firstRow(), rows = h.shownRows();
+  const HeatGeom geom = heatGeom(HEAT_CAL_COLS, rows, COL_W, HEAT_H);
   const int side = geom.side;
   for (int i = 0; i < h.n; i++) {
-    int x = COL_R0 + heatCellX(geom, h.col(i), cols, COL_W);
-    int y = HEAT_Y + heatCellY(geom, h.row(i));
+    int row = h.row(i) - firstRow;
+    if (row < 0) continue;  // older than the shown weeks
+    int x = COL_R0 + heatCellX(geom, h.col(i), HEAT_CAL_COLS, COL_W);
+    int y = HEAT_Y + heatCellY(geom, row);
     uint8_t v = h.days[i];
     if (v == UNKNOWN) {
       dither::dashedRect(p.g, x, y, side, side, BLACK);
@@ -368,22 +374,18 @@ void drawActivityRow(Painter& p, const Heat& h, const Mouse& m, bool online) {
 void drawHeat(Painter& p, const Heat& h) {
   bool live = h.got && h.st != ST_NA;
   if (!live || !h.hasDays || h.n == 0) {
-    p.placeholder(COL_R0, HEAT_Y, COL_W, HEAT_H - 6, h.got && h.st == ST_NA ? "--" : "NO DATA", true);
+    p.placeholder(COL_R0, HEAT_Y, COL_W, HEAT_H - 4, h.got && h.st == ST_NA ? "--" : "NO DATA", true);
     return;
   }
   drawHeatGrid(p, h);
 }
 
-// Trend: the window is cut into buckets of about one per 6 px (the mean of the
-// known days in a bucket = one knot), a monotone cubic curve runs through the
-// knots (smooth, no overshoot), 2 px in the accent colour and drawn last; under
-// it a light vertical gradient (about 35 % red right under the curve, fading to
-// white at the bottom), error-diffused. No axes. An empty bucket breaks the curve;
-// a knot with breaks on both sides is a 3 px dot without fill.
-// Working buffers are static: the stack of the loop task is shared with the
-// serial parser (which can run while the panel is busy).
+// Trend: same time axis as the calendar (the shown days, linear, unknown = 0),
+// smoothed with a 3-day centred average, then a monotone cubic curve through one
+// knot per day (smooth, no corners, no overshoot). Only the 2 px curve in the
+// accent colour (black on B/W): no fill, no axes. Static buffers: the stack of
+// the loop task is shared with the serial parser.
 float g_xs[HEAT_MAX], g_ys[HEAT_MAX], g_ms[HEAT_MAX];
-int16_t g_curveTop[COL_W], g_curveBottom[COL_W];  // per chart column: first / last row of the line, -1 = no curve
 
 // Fritsch-Carlson monotone cubic tangents for m points.
 void monotoneTangents(const float* x, const float* y, float* m, int n) {
@@ -443,17 +445,13 @@ void drawTrend(Painter& p, const Heat& h) {
   const uint16_t curveColor = p.style.tri ? p.style.accent : BLACK;
   // Value 0 sits 3 px above the bottom, 63 (= peak) touches the top; the 2 px line occupies y..y+1.
   auto py = [&](float v) { return (float)(CHART_Y1 - 3) - v * (float)(ch - 5) / 63.0f; };
-  for (int i = 0; i < CHART_W; i++) g_curveTop[i] = g_curveBottom[i] = -1;
 
-  // Knots on the split time axis (the last 15 days on the right half, one knot per
-  // day; the earlier days averaged on the left half); unknown days count as 0.
-  float kx[2 * TREND_RECENT], kv[2 * TREND_RECENT];
-  const int m = trendKnots(h.trend, n, CHART_W, kx, kv);
-  for (int i = 0; i < m; i++) {
-    g_xs[i] = (float)CHART_X + kx[i];
-    g_ys[i] = py(kv[i]);
+  const int from = h.firstDay();
+  const int m = trendSmooth(h.trend, from, n, g_ys);  // smoothed values, one per shown day
+  for (int k = 0; k < m; k++) {
+    g_xs[k] = (float)CHART_X + (m > 1 ? (float)k * (float)(CHART_W - 1) / (float)(m - 1) : (float)(CHART_W - 1) / 2.0f);
+    g_ys[k] = py(g_ys[k]);
   }
-  bool dot = m < 2;
   if (m >= 2) {
     monotoneTangents(g_xs, g_ys, g_ms, m);
     int xa = (int)(g_xs[0] + 0.5f), xb = (int)(g_xs[m - 1] + 0.5f);
@@ -468,42 +466,21 @@ void drawTrend(Painter& p, const Heat& h) {
       int lo = (int)(ya < yb ? ya : yb), hi = (int)(ya < yb ? yb : ya);
       if (lo < CHART_Y0) lo = CHART_Y0;
       if (hi + 1 > CHART_Y1) hi = CHART_Y1 - 1;
-      if (x - CHART_X >= 0 && x - CHART_X < CHART_W) {
-        g_curveTop[x - CHART_X] = (int16_t)lo;
-        g_curveBottom[x - CHART_X] = (int16_t)(hi + 1);
-      }
+      p.g.drawFastVLine(x, lo, hi - lo + 2, curveColor);
     }
+  } else if (m == 1) {
+    p.g.fillRect((int)(g_xs[0] + 0.5f) - 1, (int)(g_ys[0] + 0.5f) - 1, 3, 3, curveColor);
   }
 
-  // Very faint dotted tick where the time axis changes scale (start of the last 15 days).
-  const int early = n - (n < TREND_RECENT ? n : TREND_RECENT);
-  const int midX = CHART_X + CHART_W / 2;
-  if (early > 0) dither::fillRect(p.g, midX, CHART_Y0, 1, ch, 1, BLACK);
-
-  // Under the curve: a light red -> white gradient (about 35 % red right under the line).
-  diffuseFill(p, CHART_X, CHART_Y0, CHART_W, ch, [&](int x, int y) {
-    int yb = g_curveBottom[x - CHART_X];
-    if (yb < 0 || y <= yb) return diffuse::skipPx();
-    int span = CHART_Y1 + 1 - yb;  // rows below the line down to the chart bottom
-    int s = 90 * (CHART_Y1 + 1 - y) / (span > 0 ? span : 1);
-    return diffuse::whiteToRed(s);
-  }, false);
-
-  // The curve itself, last, over the fill.
-  for (int i = 0; i < CHART_W; i++)
-    if (g_curveTop[i] >= 0) p.g.drawFastVLine(CHART_X + i, g_curveTop[i], g_curveBottom[i] - g_curveTop[i] + 1, curveColor);
-  if (dot && m == 1) p.g.fillRect((int)(g_xs[0] + 0.5f) - 1, (int)(g_ys[0] + 0.5f) - 1, 3, 3, curveColor);
-
-  // Dates under the chart: start, the first of the last 15 days (where the scale
-  // changes), end.
-  if (h.start.valid()) {
-    Ymd first = h.start, mid = addDays(h.start, early), last = addDays(h.start, n - 1);
+  // Dates under the chart: first shown day, middle, last day.
+  if (h.start.valid() && m > 0) {
+    Ymd first = addDays(h.start, from), mid = addDays(h.start, from + (m - 1) / 2), last = addDays(h.start, n - 1);
     char a[8], b[8], c[8];
     snprintf(a, sizeof(a), "%02d-%02d", first.m, first.d);
     snprintf(b, sizeof(b), "%02d-%02d", mid.m, mid.d);
     snprintf(c, sizeof(c), "%02d-%02d", last.m, last.d);
     p.text(F_R8, COL_R0, DATES_BASE, a);
-    if (early > 0) p.center(F_R8, midX, DATES_BASE, b);
+    if (m > 2) p.center(F_R8, CHART_X + CHART_W / 2, DATES_BASE, b);
     p.right(F_R8, COL_R1, DATES_BASE, c);
   }
 }

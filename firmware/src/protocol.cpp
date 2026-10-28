@@ -244,14 +244,7 @@ static bool parseHeat(JsonObjectConst o, Heat& h, HandleResult& r) {
     h.hasTrend = true;
   }
   h.start = addDays(parseYmd(o["start"].is<const char*>() ? o["start"].as<const char*>() : ""), (int)skip);
-  // rows: cells per column, 1..7 (missing = 5). 7 = weekday aligned.
-  JsonVariantConst rv = o["rows"];
-  if (!rv.isNull()) {
-    if (!rv.is<double>()) return fail(r, "bad_field", "rows");
-    int rows = (int)lround(rv.as<double>());
-    if (rows < 1 || rows > 7) return fail(r, "bad_field", "rows");
-    h.rows = (uint8_t)rows;
-  }
+  // `rows` (older hosts) is ignored: the calendar is always 7 columns, one row per week.
   getStr(o["peak"], h.peak, sizeof(h.peak));
   JsonVariantConst av = o["active"];
   if (av.isNull()) av = o["active30"];  // old name

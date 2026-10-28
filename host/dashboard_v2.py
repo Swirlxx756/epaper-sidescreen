@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from tm_source import TmSnapshot
 
 MAX_LINE = 1024
-HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 15 周，见 DEFAULT_V2）
+HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 5 周 = 5 行 × 7 列，见 DEFAULT_V2）
 PRIMARIES = ("today", "total")
 HEAT_ROWS = (5, 7)  # 热图每列几格；7 = 按星期对齐（默认），5 = 不按星期
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -314,7 +314,7 @@ def build_mouse(reading, now: datetime) -> dict:
 
 
 def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
-          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 15) -> dict:
+          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 5) -> dict:
     if kind == "mouse":
         return build_mouse(reading, now)
     if kind == "heat":
@@ -325,6 +325,6 @@ def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
 
 
 def build_all(snap: TmSnapshot | None, reading, now: datetime,
-              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 15) -> dict[str, dict]:
+              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 5) -> dict[str, dict]:
     """五条消息，顺序 dash / mouse / quota / models / heat。"""
     return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks) for kind in KINDS}

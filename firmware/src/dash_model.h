@@ -16,11 +16,13 @@
 
 namespace dash {
 
-// Heat / trend: the host sends whole weeks (15 weeks = 99..105 days by default,
+// Heat / trend: the host sends whole weeks (5 weeks = 29..35 days by default,
 // the first day is a Monday); the firmware lays out by the string length it
-// gets and keeps at most the last HEAT_MAX days (16 weeks).
+// gets and keeps at most the last HEAT_MAX days (16 weeks, tolerance for older
+// hosts). The calendar shows the last HEAT_CAL_ROWS weeks, 7 columns (Mon..Sun).
 constexpr int HEAT_MAX = 112;
-constexpr int HEAT_DEFAULT_ROWS = 7;
+constexpr int HEAT_CAL_COLS = 7;
+constexpr int HEAT_CAL_ROWS = 5;
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
 constexpr int MAX_PROVIDERS = 4;
@@ -243,7 +245,6 @@ struct Heat {
   bool hasDays = false;   // `d` received
   bool hasTrend = false;  // `t` received
   uint8_t n = 0;          // number of days (1..HEAT_MAX); the last one is today
-  uint8_t rows = HEAT_DEFAULT_ROWS;  // cells per column (1..7)
   Ymd start;              // date of day 0
   char peak[12] = "";
   int16_t active = -1;
@@ -253,13 +254,21 @@ struct Heat {
     memset(days, UNKNOWN, sizeof(days));
     memset(trend, UNKNOWN, sizeof(trend));
   }
-  // GitHub-style fill: a column is filled top to bottom, then the next column.
-  // With 7 rows the grid is weekday-aligned (Monday = row 0), so day 0 starts
-  // at its weekday; otherwise day 0 is the top-left cell.
-  int slot(int i) const { return (rows == 7 ? weekdayMon0(start) : 0) + i; }
-  int col(int i) const { return slot(i) / rows; }
-  int row(int i) const { return slot(i) % rows; }
-  int cols() const { return n == 0 ? 0 : col(n - 1) + 1; }
+  // Horizontal calendar: 7 columns = Monday..Sunday, one row per week, filled
+  // left to right and top to bottom (oldest week on top, today in the last
+  // row). Day 0 sits at its weekday (start is a Monday on the default host).
+  int slot(int i) const { return weekdayMon0(start) + i; }
+  int col(int i) const { return slot(i) % HEAT_CAL_COLS; }
+  int row(int i) const { return slot(i) / HEAT_CAL_COLS; }
+  int totalRows() const { return n == 0 ? 0 : row(n - 1) + 1; }
+  // Only the last HEAT_CAL_ROWS weeks are shown.
+  int firstRow() const { return totalRows() > HEAT_CAL_ROWS ? totalRows() - HEAT_CAL_ROWS : 0; }
+  int shownRows() const { return totalRows() - firstRow(); }
+  // First day (index) that is on screen; TREND uses the same days.
+  int firstDay() const {
+    int d = firstRow() * HEAT_CAL_COLS - weekdayMon0(start);
+    return d < 0 ? 0 : d;
+  }
 };
 
 // Heatmap geometry: square cells. `pitch` = cell + gap. When the columns
@@ -278,7 +287,8 @@ inline HeatGeom heatGeom(int cols, int rows, int width, int height) {
   g.spread = pw <= ph;
   g.pitch = g.spread ? pw : ph;
   if (g.pitch < 1) g.pitch = 1;
-  g.side = g.pitch > 3 ? g.pitch - 2 : g.pitch;
+  int gap = g.pitch >= 16 ? 4 : 2;  // big calendar cells get a wider gap
+  g.side = g.pitch > gap + 1 ? g.pitch - gap : g.pitch;
   return g;
 }
 inline int heatCellX(const HeatGeom& g, int col, int cols, int width) {
@@ -286,39 +296,25 @@ inline int heatCellX(const HeatGeom& g, int col, int cols, int width) {
 }
 inline int heatCellY(const HeatGeom& g, int row) { return row * g.pitch; }
 
-// Trend knots on a chart `width` px wide, with a split time axis: the last
-// TREND_RECENT days take the right half (one knot per day), all earlier days
-// are averaged into at most TREND_RECENT knots in the left half. Unknown days
-// count as 0, so the curve always runs across the whole width. x[] = pixel
-// offset 0..width-1 (increasing), v[] = value 0..63. Returns the knot count
-// (at most 2 * TREND_RECENT). With n <= TREND_RECENT days all days are knots,
-// spread over the full width.
-constexpr int TREND_RECENT = 15;
-inline int trendKnots(const uint8_t* trend, int n, int width, float* x, float* v) {
-  if (n <= 0 || width < 2) return 0;
+// Trend on the same time axis as the calendar: one value per shown day
+// (days from..n-1), unknown days count as 0, smoothed with a 3-day centred
+// moving average (shorter at the two ends) so the swings are gentle. out[]
+// gets n - from values (0..63); returns the count. The x position of value k
+// is k * (width - 1) / (count - 1) (a single value sits in the middle).
+inline int trendSmooth(const uint8_t* trend, int from, int n, float* out) {
+  if (from < 0) from = 0;
+  int cnt = n - from;
+  if (cnt <= 0) return 0;
   auto val = [&](int i) { return trend[i] == UNKNOWN ? 0.0f : (float)trend[i]; };
-  int recent = n < TREND_RECENT ? n : TREND_RECENT;
-  int early = n - recent;
-  int half = early > 0 ? width / 2 : 0;
-  int m = 0;
-  if (early > 0) {
-    int bw = (early + TREND_RECENT - 1) / TREND_RECENT;  // days per left knot
-    int nb = (early + bw - 1) / bw;
-    for (int b = 0; b < nb; b++) {
-      int d0 = b * bw, d1 = d0 + bw < early ? d0 + bw : early;
-      float sum = 0;
-      for (int i = d0; i < d1; i++) sum += val(i);
-      x[m] = (float)b * (float)half / (float)nb;  // evenly spaced, first knot at the left edge
-      v[m] = sum / (float)(d1 - d0);
-      m++;
-    }
+  for (int k = 0; k < cnt; k++) {
+    int a = from + k - 1, b = from + k + 1;
+    if (a < from) a = from;
+    if (b > n - 1) b = n - 1;
+    float sum = 0;
+    for (int i = a; i <= b; i++) sum += val(i);
+    out[k] = sum / (float)(b - a + 1);
   }
-  for (int j = 0; j < recent; j++) {
-    x[m] = recent > 1 ? (float)half + (float)j * (float)(width - 1 - half) / (float)(recent - 1) : (float)(width - 1) / 2.0f;
-    v[m] = val(early + j);
-    m++;
-  }
-  return m;
+  return cnt;
 }
 
 struct Mouse {
@@ -401,7 +397,7 @@ inline uint64_t Dash::signature() const {
   }
 
   f.blk(heat.got, heat.st);
-  f.byte(heat.hasDays); f.byte(heat.hasTrend); f.byte(heat.n); f.byte(heat.rows);
+  f.byte(heat.hasDays); f.byte(heat.hasTrend); f.byte(heat.n);
   f.num(heat.start.y); f.byte(heat.start.m); f.byte(heat.start.d);
   f.str(heat.peak); f.num(heat.active);
   f.bytes(heat.days, HEAT_MAX);
