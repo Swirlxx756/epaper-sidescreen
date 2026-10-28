@@ -165,7 +165,7 @@ VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、�
 
 适用：微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（黑/白 + 红或黄）。驱动是 `src/epd_tri.cpp`，按微雪官方驱动 `EPD_4in2b_V2` / `EPD_4in2bc` 的命令时序重新实现，逐项依据见 [`VENDOR_SOURCES.md`](VENDOR_SOURCES.md)。串口协议、JSON v1 字段、`OK`/`ERR` 和布局都和黑白版一样。
 
-> **状态（2026-10-28）**：正式 env 用 P-24 实屏校准过的参数（固定 `v2_old`、`EPD_TRI_V2_OLD_RY_INVERT=0`、`EPD_TRI_TEST_PATTERN=0`），软件已审核（P-29）。P-32 已在本项目这块屏上取得正式仪表盘、`OFFLINE` 和恢复 `ONLINE` 的用户文字反馈，但整体未验收、未合并。进度和待确认项见 [三色屏上手入口](../docs/quickstart-42-tricolor.md)，受控联调流程见 [联调交接](../docs/tricolor-production-handoff.md)。
+> **状态（2026-10-28）**：正式 env 用 P-24 实屏校准过的参数（固定 `v2_old`、`EPD_TRI_V2_OLD_RY_INVERT=0`、`EPD_TRI_TEST_PATTERN=0`），软件已审核（P-29）。P-32 已在本项目这块屏上取得正式仪表盘、`OFFLINE` 和恢复 `ONLINE` 的用户文字反馈。用户决定 P-32 仅通过报告与异常交接，整体功能未验收。进度和缺口见 [三色屏上手入口](../docs/quickstart-42-tricolor.md)，受控联调流程见 [联调交接](../docs/tricolor-production-handoff.md)。
 >
 > 历史：P-20 用旧默认 `auto_v2`/`ry_invert=1` 实测整屏红色；P-24 用校准构建（`v2_old`/`ry_invert=0`）实测正常。这支持假设 H1（旧路径 RY 极性），但不算已证实的唯一根因。见 [诊断文档](../docs/tricolor-red-screen-diagnosis.md)、[复测记录](../docs/tricolor-red-screen-retest.md)。
 >
@@ -300,7 +300,7 @@ g++ -std=c++17 -Wall -Wextra -Isrc test/native/test_tri.cpp src/epd_tri.cpp -o t
 
 ### 9.8 限制
 
-- 正式 env 的参数只在本项目一块屏上实测过：P-24 校准图，P-32 正式仪表盘、离线和恢复（用户文字反馈，整体未验收）。数据更新的现场快照、部分刷新间隔仍缺证据，见 [三色屏上手入口](../docs/quickstart-42-tricolor.md) 的“待确认”。别的屏需要重新实测，步骤见 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md)。
+- 正式 env 的参数只在本项目一块屏上实测过：P-24 校准图，P-32 正式仪表盘、离线和恢复（用户文字反馈，整体未验收）。数据更新的现场快照、部分刷新间隔仍缺证据，见 [三色屏上手入口](../docs/quickstart-42-tricolor.md) 的“当前状态”。别的屏需要重新实测，步骤见 [`docs/tricolor-production-handoff.md`](../docs/tricolor-production-handoff.md)。
 - 软件 SPI 每次刷新要传约 30 KB，传输时间预计不到 1 秒（未实测），远小于约 15 秒的刷新时间。
 - 帧缓冲是两块 15000 字节的静态内存。
 - 只实现了 ESP32 驱动板的 env。S3 理论上可以通过 `-DEPD_PANEL=4` 使用，但没有提供 env，也没有测试过。
