@@ -32,7 +32,9 @@ python epaper_host.py --list-ports
 run_host_tricolor.bat --port COM5
 ```
 
-等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 10 秒采样并发送最新 stats（`interval` 默认 10 秒，这是主机采样/发送频率，不是屏幕刷新频率）；**屏幕刷新由三色固件控制，正式三色 env 的默认规则是从上一次刷新完成起至少间隔 180 秒再刷**。主机不等待每条 stats 都显示，不添加刷新字段。请配合三色固件使用，此批处理不更改屏幕类型、不烧录。收到 `OK` 只表示消息已接收，不能据此判断画面已经刷新或通过。
+等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 10 秒发送最新 stats。这是发送频率，不是屏幕刷新频率：**屏幕由三色固件控制，从上一次刷新完成起至少 180 秒才刷下一次**。批处理不改屏幕类型、不烧录。`OK` 只表示消息已收到，不代表画面已刷新。三色屏的进度、选口和等待见 [三色屏上手入口](../docs/quickstart-42-tricolor.md)。
+
+不采集真实数据、只发固定示例的入口是 `dashboard_demo.py`，见 [dashboard-shell-demo.md](../docs/dashboard-shell-demo.md)。两个程序不能同时占用同一串口。
 
 批处理接受全部原参数，例如 `--config my-tricolor.json --port COM5`、`--baud 115200`、`--log host.log`。它不会创建或覆盖 `config.json`；没有配置文件时用内置默认值，有旧配置时仍读取它。需要独立配置时，将 `config.example.json` 复制到一个尚不存在的文件再编辑，用 `--config` 指定。`--port`、`--baud`、`--interval` 命令行值优先。
 
@@ -167,4 +169,6 @@ schtasks /Create /TN "EpaperHost" /SC ONLOGON /RL LIMITED ^
 python -m unittest discover -s host/tests -v
 ```
 
-测试使用模拟串口，覆盖长刷新期间持续应答、无回应、乱码/ERR、读写断连、恢复与资源回收，以及原入口 dry-run 的真实系统采集格式。测试不打开真实设备、不安装驱动、不烧录；软件通过不能替代后续由员工61Te执行的实物联调。实物阶段需核对所选 COM、115200 波特率、协议回包和实际画面，并确认固件从上次刷新完成起至少 180 秒才进行下一次刷新；这个 180 秒不是主机每 10 秒的发送间隔，`OK`/`refresh done` 也不代表画面通过。
+测试使用模拟串口，覆盖长刷新期间持续应答、无回应、乱码/ERR、读写断连、恢复与资源回收、原入口 dry-run 的真实系统采集格式，以及 `dashboard_demo.py` 的固定示例。测试不打开真实设备、不安装驱动、不烧录。软件通过不代表实屏通过。
+
+三色屏的实物联调（选 COM、等待、抓日志、断线恢复、停止条件）按 [联调交接](../docs/tricolor-production-handoff.md) 执行。`OK`/`refresh done` 都不代表画面通过。
