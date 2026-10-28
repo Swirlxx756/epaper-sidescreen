@@ -68,7 +68,8 @@ DEFAULT_V2 = {
     "tm_file": None,           # null = %APPDATA%\Token Monitor\hub-devices.json
     "mouse": True,             # read the mouse battery via mouse_rapoo.py
     "primary": "today",        # "today" | "total": which period the TOKENS block / models expand (live)
-    "heat_rows": 5,            # heat map cells per column: 5 or 7 (live)
+    "heat_rows": 7,            # heat map cells per column: 7 (weekday-aligned) or 5 (live)
+    "heat_weeks": 15,          # heat map length in whole weeks, 4-26 (live)
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -427,12 +428,18 @@ def v2_options(cfg: dict) -> dict:
     opts = {**DEFAULT_V2, **{k: v for k, v in given.items() if not k.startswith("_")}}
     opts["primary"] = _valid_primary(opts["primary"]) or DEFAULT_V2["primary"]
     opts["heat_rows"] = _valid_rows(opts["heat_rows"]) or DEFAULT_V2["heat_rows"]
+    opts["heat_weeks"] = _valid_weeks(opts["heat_weeks"]) or DEFAULT_V2["heat_weeks"]
     return opts
 
 
 def _valid_primary(x) -> str | None:
     x = str(x).strip().lower()
     return x if x in dashboard_v2.PRIMARIES else None
+
+
+def _valid_weeks(x) -> int | None:
+    lo, hi = dashboard_v2.HEAT_WEEKS
+    return x if isinstance(x, int) and not isinstance(x, bool) and lo <= x <= hi else None
 
 
 def _valid_rows(x) -> int | None:
@@ -460,11 +467,12 @@ class V2Pusher:
     every 60 s; a message identical to the last one sent is skipped (keepalive ping instead)."""
 
     def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None,
-                 primary="today", heat_rows=5, options_loader=None, reload_every=10.0):
+                 primary="today", heat_rows=7, heat_weeks=15, options_loader=None, reload_every=10.0):
         self.tm = tm
         self.primary = primary
         self.heat_rows = heat_rows
-        self._loader = options_loader     # () -> (primary|None, heat_rows|None); raises on read failure
+        self.heat_weeks = heat_weeks
+        self._loader = options_loader     # () -> (primary|None, heat_rows, heat_weeks); raises on read failure
         self._reload_every = reload_every
         self._next_reload = float("-inf")
         self.mouse = mouse           # object with snapshot(), or None
@@ -482,9 +490,10 @@ class V2Pusher:
         self._next_eval: dict[str, float] = {}
         self._last_send = float("-inf")
 
-    def set_options(self, primary=None, heat_rows=None) -> None:
-        """Change primary / heat_rows live; invalid values are ignored. Affected blocks are re-sent."""
-        primary, heat_rows = _valid_primary(primary) if primary is not None else None, _valid_rows(heat_rows)
+    def set_options(self, primary=None, heat_rows=None, heat_weeks=None) -> None:
+        """Change primary / heat_rows / heat_weeks live; invalid values are ignored. Affected blocks are re-sent."""
+        primary = _valid_primary(primary) if primary is not None else None
+        heat_rows, heat_weeks = _valid_rows(heat_rows), _valid_weeks(heat_weeks)
         if primary and primary != self.primary:
             self.primary = primary
             for kind in ("dash", "models"):
@@ -492,17 +501,21 @@ class V2Pusher:
         if heat_rows and heat_rows != self.heat_rows:
             self.heat_rows = heat_rows
             self._next_eval.pop("heat", None)
+        if heat_weeks and heat_weeks != self.heat_weeks:
+            self.heat_weeks = heat_weeks
+            self._next_eval.pop("heat", None)
 
     def _reload_options(self, mono: float) -> None:
         if self._loader is None or mono < self._next_reload:
             return
         self._next_reload = mono + self._reload_every
         try:
-            primary, rows = self._loader()
+            primary, rows, weeks = self._loader()
         except Exception as e:  # noqa: BLE001 - config being edited / unreadable: keep the old values
-            log.warning("config reload failed, keeping primary=%s heat_rows=%s: %s", self.primary, self.heat_rows, e)
+            log.warning("config reload failed, keeping primary=%s heat_rows=%s heat_weeks=%s: %s",
+                        self.primary, self.heat_rows, self.heat_weeks, e)
             return
-        self.set_options(primary, rows)
+        self.set_options(primary, rows, weeks)
 
     def mouse_reading(self):
         if self.mouse is None and self._mouse_factory is not None:
@@ -527,7 +540,7 @@ class V2Pusher:
             if kind == "mouse":
                 reading = self.mouse_reading()
             try:
-                msg = dashboard_v2.build(kind, snap, reading, now, self.primary, self.heat_rows)
+                msg = dashboard_v2.build(kind, snap, reading, now, self.primary, self.heat_rows, self.heat_weeks)
             except ValueError as e:
                 log.error("v2 %s message skipped: %s", kind, e)
                 self._next_eval[kind] = mono + max(V2_EVAL_INTERVAL[kind], 10.0)
@@ -574,7 +587,7 @@ def cmd_dry_run_v2(cfg: dict, primary: str | None = None) -> int:
     if snap is None:
         log.error("cannot read Token Monitor file %s: %s", source.path, source.last_error)
     primary = _valid_primary(primary) if primary else v2["primary"]
-    for kind, msg in dashboard_v2.build_all(snap, None, now, primary, v2["heat_rows"]).items():
+    for kind, msg in dashboard_v2.build_all(snap, None, now, primary, v2["heat_rows"], v2["heat_weeks"]).items():
         data = encode(msg)
         out = getattr(sys.stdout, "buffer", None)  # raw UTF-8 regardless of the console code page
         if out is not None:
@@ -959,13 +972,13 @@ def main(argv=None) -> int:
     lazy_v1 = use_v2 and not args.once and not args.v2
     v1: V1Stack | None = None
     def reload_v2_options():
-        """Re-read the config file; only primary / heat_rows follow it live (--primary wins)."""
+        """Re-read the config file; only primary / heat_rows / heat_weeks follow it live (--primary wins)."""
         fresh = v2_options(load_config(args.config))
-        return (None if args.primary else fresh["primary"]), fresh["heat_rows"]
+        return (None if args.primary else fresh["primary"]), fresh["heat_rows"], fresh["heat_weeks"]
 
     pusher = V2Pusher(tm_source.TmSource(v2["tm_file"]),
                       mouse_factory=load_mouse_source if v2["mouse"] else None,
-                      primary=args.primary or v2["primary"], heat_rows=v2["heat_rows"],
+                      primary=args.primary or v2["primary"], heat_rows=v2["heat_rows"], heat_weeks=v2["heat_weeks"],
                       options_loader=reload_v2_options) if use_v2 else None
     link = None
     next_retry = 0.0

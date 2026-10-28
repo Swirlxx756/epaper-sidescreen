@@ -20,6 +20,7 @@
     "tm_file": null,
     "mouse": true,
     "primary": "today",
-    "heat_rows": 5
+    "heat_rows": 7,
+    "heat_weeks": 15
   }
 }

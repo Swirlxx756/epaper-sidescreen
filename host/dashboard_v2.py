@@ -13,9 +13,9 @@ from datetime import datetime, timedelta
 from tm_source import TmSnapshot
 
 MAX_LINE = 1024
-HEAT_DAYS = 60
+HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 15 周，见 DEFAULT_V2）
 PRIMARIES = ("today", "total")
-HEAT_ROWS = (5, 7)  # 热图每列几格；5 = 12 列正好 60 天，7 = 按星期对齐
+HEAT_ROWS = (5, 7)  # 热图每列几格；7 = 按星期对齐（默认），5 = 不按星期
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 MODEL_NAME_MAX = 18  # 固件显示上限；超过的部分固件也会截断，主机先截可省字节
 
@@ -180,7 +180,10 @@ def _provider_state(p, now: datetime) -> str:
 
 
 def _text_segment(t, now: datetime) -> dict:
-    """`C/G 72%/64%`：缺的或重置时刻已过的读数写 `--`；任一读数 ≤10 就告警 w:1。"""
+    """`C/G 72%/64%`：缺的或重置时刻已过的读数写 `--`；任一读数 ≤10 就告警 w:1。
+    非百分比的项（DeepSeek 今日花费）原样写 `Today ¥7.42`，不告警。"""
+    if t.value is not None:
+        return {"s": f"{t.name} {t.value}"}
     shown = []
     for i, left in enumerate(t.lefts):
         rst = t.resets[i] if i < len(t.resets) else None
@@ -210,6 +213,9 @@ def build_quota(snap: TmSnapshot | None, now: datetime) -> dict:
         if pst != "na":
             if p.bal is not None:
                 entry["bal"] = p.bal
+                txt = [_text_segment(t, now) for t in p.txt]  # 余额类也可带一行字（今日花费）
+                if txt:
+                    entry["txt"] = txt
             else:
                 items = []
                 for it in p.items:
@@ -245,17 +251,23 @@ def build_models(snap: TmSnapshot | None, now: datetime, primary: str = "today")
     return fit(msg)
 
 
-def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 5) -> dict:
+def heat_window(today, weeks: int):
+    """整周窗口：最近 `weeks` 周，起点是最早那周的周一，终点是今天。返回 (start, 天数)。"""
+    start = today - timedelta(days=today.weekday() + 7 * (weeks - 1))   # weekday(): 周一 = 0
+    return start, (today - start).days + 1
+
+
+def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 7, weeks: int = 15) -> dict:
     now = _aware(now)
     end = now.date()
-    start = end - timedelta(days=HEAT_DAYS - 1)
+    start, days = heat_window(end, weeks)
     st = tm_state(snap, now)
     msg: dict = {"v": 2, "type": "heat", "st": st, "start": start.isoformat(), "end": end.isoformat(),
-                 "rows": rows if rows in HEAT_ROWS else HEAT_ROWS[0]}
+                 "rows": rows if rows in HEAT_ROWS else 7}
     if snap is None or st == "na":
         return msg
     vals: list[int | None] = []
-    for i in range(HEAT_DAYS):
+    for i in range(days):
         day = (start + timedelta(days=i)).isoformat()
         if day in snap.daily:
             vals.append(snap.daily[day])
@@ -302,17 +314,17 @@ def build_mouse(reading, now: datetime) -> dict:
 
 
 def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
-          primary: str = "today", heat_rows: int = 5) -> dict:
+          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 15) -> dict:
     if kind == "mouse":
         return build_mouse(reading, now)
     if kind == "heat":
-        return build_heat(snap, now, heat_rows)
+        return build_heat(snap, now, heat_rows, heat_weeks)
     if kind == "quota":
         return build_quota(snap, now)
     return (build_dash if kind == "dash" else build_models)(snap, now, primary)
 
 
 def build_all(snap: TmSnapshot | None, reading, now: datetime,
-              primary: str = "today", heat_rows: int = 5) -> dict[str, dict]:
+              primary: str = "today", heat_rows: int = 7, heat_weeks: int = 15) -> dict[str, dict]:
     """五条消息，顺序 dash / mouse / quota / models / heat。"""
-    return {kind: build(kind, snap, reading, now, primary, heat_rows) for kind in KINDS}
+    return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks) for kind in KINDS}

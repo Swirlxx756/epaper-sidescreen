@@ -148,7 +148,8 @@
       "updatedAt": "2026-10-28T09:09:00.000Z",
       "balance": {
        "amount": 38.66,
-       "currency": "CNY"
+       "currency": "CNY",
+       "todaySpend": 7.42
       },
       "windows": [
        {

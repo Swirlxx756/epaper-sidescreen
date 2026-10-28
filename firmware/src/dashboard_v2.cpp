@@ -1,9 +1,11 @@
 #include "dashboard_v2.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "dither.h"
+#include "diffuse.h"
 
 using namespace dash;
 
@@ -295,32 +297,51 @@ void dashedRect(Painter& p, int x, int y, int w, int h) {
   dither::vLine(p.g, x + w - 1, y, h, BLACK);
 }
 
-// Heatmap, GitHub style: columns filled top to bottom, oldest at the top left,
-// today in the last column. Every cell is outlined; level 1..5 is dithered
-// inside the outline; unknown = dashed outline; today gets a second outline.
-// The grid spans the full column width, so TREND below lines up with it.
+// Error-diffused fill of a rectangle with colours from diffuse::Px targets.
+// Red goes to the accent colour on a three-colour panel; on B/W panels red is
+// not available and the helper works on lightness only (greys).
+template <class TargetFn>
+void diffuseFill(Painter& p, int x, int y, int w, int h, TargetFn target) {
+  Adafruit_GFX& g = p.g;
+  uint16_t accent = p.style.accent;
+  diffuse::rect(x, y, w, h, p.style.tri, target, [&](int px, int py, diffuse::Color c) {
+    if (c == diffuse::RED) g.drawPixel(px, py, accent);
+    else if (c == diffuse::BLACK) g.drawPixel(px, py, BLACK);
+  });
+}
+
+// Heat level 1..5 -> a point on the white -> red -> black gradient
+// (light red, red, deep red, red-black, black).
+diffuse::Px heatTarget(uint8_t level) {
+  return diffuse::gradient(level >= 5 ? diffuse::ONE : level * 51);
+}
+
+// Heatmap, GitHub style: 7 rows by default (Monday on row 0), a column is filled
+// top to bottom, then the next one; oldest at the top left, today in the last
+// column. Square cells, as many columns as the data needs. Every cell has a
+// solid black outline; level 1..5 is error-diffused inside it; unknown = dashed
+// outline; today gets a second outline. The grid spans the full column width,
+// so TREND below lines up with it.
 void drawHeatGrid(Painter& p, const Heat& h) {
   const int cols = h.cols(), rows = h.rows;
-  const int gapX = 2;
-  int pitchX = COL_W / cols;
-  int pitchY = HEAT_H / rows;
-  if (pitchY > pitchX + 1) pitchY = pitchX + 1;  // about square when the width is the limit
+  const HeatGeom geom = heatGeom(cols, rows, COL_W, HEAT_H);
+  const int side = geom.side;
   for (int i = 0; i < h.n; i++) {
-    int c = h.col(i), r = h.row(i);
-    int x0 = COL_R0 + c * COL_W / cols, x1 = COL_R0 + (c + 1) * COL_W / cols;
-    int x = x0, w = x1 - x0 - gapX, y = HEAT_Y + r * pitchY, ht = pitchY - 2;
-    if (w < 1) w = 1;
-    if (ht < 1) ht = 1;
+    int x = COL_R0 + heatCellX(geom, h.col(i), cols, COL_W);
+    int y = HEAT_Y + heatCellY(geom, h.row(i));
     uint8_t v = h.days[i];
     if (v == UNKNOWN) {
-      dashedRect(p, x, y, w, ht);
+      dashedRect(p, x, y, side, side);
     } else {
-      p.g.drawRect(x, y, w, ht, BLACK);
-      if (v > 0 && w > 2 && ht > 2) dither::fillRect(p.g, x + 1, y + 1, w - 2, ht - 2, v, BLACK);
+      p.g.drawRect(x, y, side, side, BLACK);
+      if (v > 0 && side > 2) {
+        diffuse::Px t = heatTarget(v);
+        diffuseFill(p, x + 1, y + 1, side - 2, side - 2, [&](int, int) { return t; });
+      }
     }
     if (i == h.n - 1) {  // today: bold (2 px) outline
-      p.g.drawRect(x, y, w, ht, BLACK);
-      if (w > 2 && ht > 2) p.g.drawRect(x + 1, y + 1, w - 2, ht - 2, BLACK);
+      p.g.drawRect(x, y, side, side, BLACK);
+      if (side > 2) p.g.drawRect(x + 1, y + 1, side - 2, side - 2, BLACK);
     }
   }
 }
@@ -350,7 +371,50 @@ void drawHeat(Painter& p, const Heat& h) {
   drawHeatGrid(p, h);
 }
 
-// Trend line: 2 px line, 12.5 % dither below it, breaks at unknown days.
+// Trend: the window is cut into buckets of about one per 6 px (the mean of the
+// known days in a bucket = one knot), a monotone cubic curve runs through the
+// knots (smooth, no overshoot), 2 px in the accent colour and drawn last; under
+// it a light vertical gradient (about 35 % red right under the curve, fading to
+// white at the bottom), error-diffused. No axes. An empty bucket breaks the curve;
+// a knot with breaks on both sides is a 3 px dot without fill.
+// Working buffers are static: the stack of the loop task is shared with the
+// serial parser (which can run while the panel is busy).
+float g_xs[HEAT_MAX], g_ys[HEAT_MAX], g_ms[HEAT_MAX];
+int16_t g_curveTop[COL_W], g_curveBottom[COL_W];  // per chart column: first / last row of the line, -1 = no curve
+
+// Fritsch-Carlson monotone cubic tangents for m points.
+void monotoneTangents(const float* x, const float* y, float* m, int n) {
+  if (n < 2) {
+    m[0] = 0;
+    return;
+  }
+  float d[HEAT_MAX];
+  for (int k = 0; k + 1 < n; k++) d[k] = (y[k + 1] - y[k]) / (x[k + 1] - x[k]);
+  m[0] = d[0];
+  m[n - 1] = d[n - 2];
+  for (int k = 1; k + 1 < n; k++) m[k] = (d[k - 1] * d[k] <= 0) ? 0 : (d[k - 1] + d[k]) / 2;
+  for (int k = 0; k + 1 < n; k++) {
+    if (d[k] == 0) {
+      m[k] = m[k + 1] = 0;
+      continue;
+    }
+    float a = m[k] / d[k], b = m[k + 1] / d[k];
+    float s2 = a * a + b * b;
+    if (s2 > 9) {
+      float tau = 3 / sqrtf(s2);
+      m[k] = tau * a * d[k];
+      m[k + 1] = tau * b * d[k];
+    }
+  }
+}
+
+float hermite(const float* x, const float* y, const float* m, int k, float xv) {
+  float h = x[k + 1] - x[k];
+  float t = (xv - x[k]) / h, t2 = t * t, t3 = t2 * t;
+  return (2 * t3 - 3 * t2 + 1) * y[k] + (t3 - 2 * t2 + t) * h * m[k] + (-2 * t3 + 3 * t2) * y[k + 1] +
+         (t3 - t2) * h * m[k + 1];
+}
+
 void drawTrend(Painter& p, const Heat& h) {
   bool stale = h.got && h.st == ST_STALE;
   bool live = h.got && h.st != ST_NA;
@@ -373,34 +437,82 @@ void drawTrend(Painter& p, const Heat& h) {
     return;
   }
 
-  // Point i -> pixel. The 2 px line occupies y..y+1; value 0 sits just above
-  // the baseline, 63 touches the top of the chart. Points are spread over the
-  // whole width (n = 1: centred).
-  auto px = [&](int i) { return n > 1 ? CHART_X + i * (CHART_W - 1) / (n - 1) : CHART_X + CHART_W / 2; };
-  auto py = [&](int v) { return (CHART_Y1 - 2) - v * (ch - 3) / 63; };
-  auto column = [&](int x, int lo, int hi) {  // line from lo..hi (+1 px thick), fill below
-    p.g.drawFastVLine(x, lo, hi - lo + 2, BLACK);
-    if (hi + 2 < CHART_Y1) dither::fillRect(p.g, x, hi + 2, 1, CHART_Y1 - (hi + 2), 1, BLACK);
-  };
+  const uint16_t curveColor = p.style.tri ? p.style.accent : BLACK;
+  // Value 0 sits 3 px above the bottom, 63 (= peak) touches the top; the 2 px line occupies y..y+1.
+  auto py = [&](float v) { return (float)(CHART_Y1 - 3) - v * (float)(ch - 5) / 63.0f; };
+  auto px = [&](float day) { return n > 1 ? (float)CHART_X + day * (float)(CHART_W - 1) / (float)(n - 1) : (float)(CHART_X + CHART_W / 2); };
+  for (int i = 0; i < CHART_W; i++) g_curveTop[i] = g_curveBottom[i] = -1;
 
-  for (int i = 0; i < n; i++) {
-    if (h.trend[i] == UNKNOWN) continue;
-    bool nextKnown = i + 1 < n && h.trend[i + 1] != UNKNOWN;
-    int x0 = px(i), y0 = py(h.trend[i]);
-    if (nextKnown) {
-      int x1 = px(i + 1), y1 = py(h.trend[i + 1]);
-      for (int x = x0; x < x1; x++) {
-        int ya = y0 + (y1 - y0) * (x - x0) / (x1 - x0);
-        int yb = y0 + (y1 - y0) * (x + 1 - x0) / (x1 - x0);
-        column(x, ya < yb ? ya : yb, ya < yb ? yb : ya);
+  // Knots: one per bucket of `bw` days (about 30 knots over the width).
+  const int bw = (n + 29) / 30;
+  const int nb = (n + bw - 1) / bw;
+  static float kv[HEAT_MAX];  // knot value (mean of the known days), < 0 = empty bucket
+  for (int b = 0; b < nb; b++) {
+    int d0 = b * bw, d1 = d0 + bw < n ? d0 + bw : n, cnt = 0, sum = 0;
+    for (int i = d0; i < d1; i++)
+      if (h.trend[i] != UNKNOWN) {
+        sum += h.trend[i];
+        cnt++;
       }
-    } else {
-      bool prevKnown = i > 0 && h.trend[i - 1] != UNKNOWN;
-      column(x0, y0, y0);
-      if (!prevKnown) column(x0 + 1, y0, y0);  // isolated day: 2x2 dot
-    }
+    kv[b] = cnt ? (float)sum / (float)cnt : -1.0f;
   }
-  p.g.drawFastHLine(CHART_X, CHART_Y1, CHART_W, BLACK);  // baseline
+
+  struct Dot { int16_t x, y; };
+  Dot dots[HEAT_MAX];
+  int nDots = 0;
+  for (int b = 0; b < nb;) {
+    if (kv[b] < 0) {
+      b++;
+      continue;
+    }
+    int e = b, m = 0;
+    while (e < nb && kv[e] >= 0) {
+      int d0 = e * bw, d1 = d0 + bw < n ? d0 + bw : n;
+      g_xs[m] = px((float)(d0 + d1 - 1) / 2.0f);  // bucket centre
+      g_ys[m] = py(kv[e]);
+      m++;
+      e++;
+    }
+    if (m == 1) {  // isolated knot: a dot, no fill
+      dots[nDots].x = (int16_t)(g_xs[0] + 0.5f);
+      dots[nDots].y = (int16_t)(g_ys[0] + 0.5f);
+      nDots++;
+    } else {
+      monotoneTangents(g_xs, g_ys, g_ms, m);
+      int xa = (int)(g_xs[0] + 0.5f), xb = (int)(g_xs[m - 1] + 0.5f);
+      int k = 0;
+      auto yAt = [&](float xv) {
+        while (k + 2 < m && xv > g_xs[k + 1]) k++;
+        while (k > 0 && xv < g_xs[k]) k--;
+        return hermite(g_xs, g_ys, g_ms, k, xv);
+      };
+      for (int x = xa; x <= xb; x++) {
+        float ya = yAt((float)x), yb = x < xb ? yAt((float)x + 1.0f) : ya;
+        int lo = (int)(ya < yb ? ya : yb), hi = (int)(ya < yb ? yb : ya);
+        if (lo < CHART_Y0) lo = CHART_Y0;
+        if (hi + 1 > CHART_Y1) hi = CHART_Y1 - 1;
+        if (x - CHART_X >= 0 && x - CHART_X < CHART_W) {
+          g_curveTop[x - CHART_X] = (int16_t)lo;
+          g_curveBottom[x - CHART_X] = (int16_t)(hi + 1);
+        }
+      }
+    }
+    b = e;
+  }
+
+  // Under the curve: a light red -> white gradient (about 35 % red right under the line).
+  diffuseFill(p, CHART_X, CHART_Y0, CHART_W, ch, [&](int x, int y) {
+    int yb = g_curveBottom[x - CHART_X];
+    if (yb < 0 || y <= yb) return diffuse::skipPx();
+    int span = CHART_Y1 + 1 - yb;  // rows below the line down to the chart bottom
+    int s = 90 * (CHART_Y1 + 1 - y) / (span > 0 ? span : 1);
+    return diffuse::whiteToRed(s);
+  });
+
+  // The curve itself, last, over the fill.
+  for (int i = 0; i < CHART_W; i++)
+    if (g_curveTop[i] >= 0) p.g.drawFastVLine(CHART_X + i, g_curveTop[i], g_curveBottom[i] - g_curveTop[i] + 1, curveColor);
+  for (int i = 0; i < nDots; i++) p.g.fillRect(dots[i].x - 1, dots[i].y - 1, 3, 3, curveColor);
 
   // Dates under the chart: first day, middle, last day.
   if (h.start.valid()) {

@@ -95,7 +95,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 | `ccusage_cmd` | `null` | ccusage 的路径。`null` 表示在 PATH 里查找 `ccusage.cmd` |
 | `disk` | `null` | 统计哪个盘的占用率，例如 `"D:\\"`。`null` 表示系统盘 |
 | `gpu` | `true` | 是否调用 `nvidia-smi` |
-| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse`、`primary`、`heat_rows` |
+| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse`、`primary`、`heat_rows`、`heat_weeks` |
 
 ## 4. 发送的数据
 
@@ -203,7 +203,8 @@ Token Monitor 是 Hub，大约每分钟把两台电脑的数据写进这个文�
 | 键 | 值 | 说明 |
 |---|---|---|
 | `primary` | `"today"`（默认）/ `"total"` | TOKENS 块展开哪个周期，模型排行也跟着切换。命令行 `--primary today|total` 优先于配置，用了命令行就不再跟配置走 |
-| `heat_rows` | `5`（默认）/ `7` | 热图每列几格 |
+| `heat_rows` | `7`（默认，按星期对齐）/ `5` | 热图每列几格 |
+| `heat_weeks` | `15`（默认），范围 4–26 | 热图取最近几个整周 |
 
 `--once` 默认仍然发 v1。要发一轮 v2 就加 `--v2`：`python epaper_host.py --once --v2 --port COM5`。`--v2` 也可以不加 `--once`，表示不判断版本、一直用 v2。
 
@@ -222,7 +223,7 @@ JSON 一行一条打印在 stdout（顺序 `dash`、`mouse`、`quota`、`models`
 | `dash` | TOKENS 块：`main` 是展开的周期（完整数字带千分位 + 费用），`alt` 是另一个周期（缩写）；`time` 是数据更新时间 | 所有设备 `allTime` / `today` 相加。某台设备的「今天」已过期（没同步、跨天了），不计入今日。`time` 是各设备 `updatedAt` 里最新的，本机时间，不是当前时钟 |
 | `quota` | Claude、Codex、Antigrav、DeepSeek 的剩余额度 | 每家取各设备里 `status=ok` 且 `updatedAt` 最新的一条。Claude / Codex 只留 5h 和 Wk 两条（不要 Fable）。Antigravity：Gemini 组的 5 小时和周窗口各一条；Claude/GPT 组写成文字 `C/G 72%/64%`；Argon 写成 `4 Argon 0%`；缺的写 `--`，剩余 ≤10% 的文字段加告警。重置时间已过但还没有新读数，显示 `--`，不会假设变回 100% |
 | `models` | 前 5 个模型和占比，`scope` 是 `TODAY` 或 `TOTAL` | `primary=today` 时是各设备 `today.models` 之和（过期设备不计入），占比的分母是今日总量；`total` 时是 `allTime.models` 之和 |
-| `heat` | 最近 60 天热图和趋势，`rows` 是每列几格，`active` 是有用量的天数 | 所有设备 `history.daily` 按日期相加。所有设备都开始记录之后没有记录的日子算 0，之前没有记录的日子是未知 |
+| `heat` | 最近 `heat_weeks` 个整周的热图和趋势：`start` 是最早那周的周一，`end` 是今天，长度 = (周数−1)×7 + 今天是周几（周一=1）；`rows` 是每列几格；`peak` 和 `active`（有用量的天数）按这个区间算 | 所有设备 `history.daily` 按日期相加。所有设备都开始记录之后没有记录的日子算 0，之前没有记录的日子是未知 |
 | `mouse` | 鼠标电量 | `mouse_rapoo.py`。模块不存在或出错时发 `"st":"na"` |
 
 数据新鲜度：设备 `updatedAt` 距今 15 分钟内正常，15 分钟到 2 小时显示 `STALE`，超过 2 小时或读不到显示 `--`。鼠标是 10 分钟 / 1 小时。

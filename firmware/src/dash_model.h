@@ -16,10 +16,11 @@
 
 namespace dash {
 
-// Heat / trend: the host sends the last 60 days; the firmware lays out by the
-// string length it gets and keeps at most the last HEAT_MAX days.
-constexpr int HEAT_MAX = 60;
-constexpr int HEAT_DEFAULT_ROWS = 5;
+// Heat / trend: the host sends whole weeks (15 weeks = 99..105 days by default,
+// the first day is a Monday); the firmware lays out by the string length it
+// gets and keeps at most the last HEAT_MAX days (16 weeks).
+constexpr int HEAT_MAX = 112;
+constexpr int HEAT_DEFAULT_ROWS = 7;
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
 constexpr int MAX_PROVIDERS = 4;
@@ -260,6 +261,30 @@ struct Heat {
   int row(int i) const { return slot(i) % rows; }
   int cols() const { return n == 0 ? 0 : col(n - 1) + 1; }
 };
+
+// Heatmap geometry: square cells. `pitch` = cell + gap. When the columns
+// limit the size the grid is spread over the full `width` (so TREND under it
+// lines up); when the rows limit it (few columns) the grid is left aligned.
+struct HeatGeom {
+  int pitch = 1;
+  int side = 1;  // cell edge (pitch - 2 gap)
+  bool spread = true;
+};
+inline HeatGeom heatGeom(int cols, int rows, int width, int height) {
+  HeatGeom g;
+  if (cols < 1) cols = 1;
+  if (rows < 1) rows = 1;
+  int pw = width / cols, ph = height / rows;
+  g.spread = pw <= ph;
+  g.pitch = g.spread ? pw : ph;
+  if (g.pitch < 1) g.pitch = 1;
+  g.side = g.pitch > 3 ? g.pitch - 2 : g.pitch;
+  return g;
+}
+inline int heatCellX(const HeatGeom& g, int col, int cols, int width) {
+  return g.spread ? col * width / (cols < 1 ? 1 : cols) : col * g.pitch;
+}
+inline int heatCellY(const HeatGeom& g, int row) { return row * g.pitch; }
 
 struct Mouse {
   bool got = false;

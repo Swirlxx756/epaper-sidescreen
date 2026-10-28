@@ -47,10 +47,11 @@ class QuotaItem:
 
 @dataclass(frozen=True)
 class QuotaText:
-    """不画条、只写一行字的额度项（Antigravity 的 Claude/GPT 组、Argon）。"""
-    name: str                       # "C/G" / "4 Argon"
+    """不画条、只写一行字的额度项（Antigravity 的 Claude/GPT 组、Argon，Claude 的 Fable，DeepSeek 今日花费）。"""
+    name: str                       # "C/G" / "4 Argon" / "Fable" / "Today"
     lefts: tuple[int | None, ...]   # 剩余百分比，一个或 5h/周两个
     resets: tuple[datetime | None, ...] = ()   # 与 lefts 对应的重置时刻（过期的读数显示 --）
+    value: str | None = None        # 非百分比的值（如 "¥7.42"）；有它就忽略 lefts
 
 
 @dataclass(frozen=True)
@@ -191,9 +192,19 @@ def _convert_provider(key: str, p: dict) -> QuotaProvider:
         items, txt = _antigravity(windows)
     else:
         items = _bars(windows)
+        # 带标签的周窗口（Claude 的 Fable）不画条，写成一行字 `Fable 94%`
+        for w in windows:
+            label = str(w.get("label") or "").strip()
+            if label and w.get("kind") == "weekly":
+                txt.append(QuotaText(_WINDOW_SUFFIX.sub("", label).strip() or label, (_left(w),),
+                                     (parse_iso(w.get("resetsAt")),)))
     bal = None
-    if not items and not txt:
-        b = _dict(p.get("balance"))
+    b = _dict(p.get("balance"))
+    if not items and b:  # 余额类（DeepSeek）：今日花费写成一行字 `Today ¥7.42`
+        spend = _money(b.get("todaySpend"), b.get("currency"))
+        if spend is not None:
+            txt.append(QuotaText("Today", (), value=spend))
+    if not items and not any(t.lefts for t in txt):
         bal = _money(b.get("amount"), b.get("currency"))
         if bal is None:  # 退而求其次：billing 窗口的 remaining
             for w in windows:

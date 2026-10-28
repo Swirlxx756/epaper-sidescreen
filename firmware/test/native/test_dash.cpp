@@ -12,6 +12,7 @@
 
 #include "dash_model.h"
 #include "dither.h"
+#include "diffuse.h"
 #include "protocol.h"
 
 static int failures = 0, checks = 0;
@@ -41,22 +42,21 @@ static HandleResult feed(ViewState& v, const std::string& line) { return handleL
 
 static std::string rep(char c, int n) { return std::string(n, c); }
 
-// 60 days: first 38 unknown, last 22 known (0..5 cycling).
+// 15 weeks = 101 days (2026-07-20, a Monday .. 2026-10-28, a Wednesday): first 60 unknown, last 41 known (0..5 cycling).
 static std::string sampleHeatD() {
-  std::string s = rep('-', 38);
-  for (int i = 0; i < 22; i++) s += (char)('0' + i % 6);
+  std::string s = rep('-', 60);
+  for (int i = 0; i < 41; i++) s += (char)('0' + i % 6);
   return s;
 }
 static std::string sampleHeatT() {
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string s = rep('-', 38);
-  for (int i = 0; i < 22; i++) s += alpha[(i * 3) % 64];
+  std::string s = rep('-', 60);
+  for (int i = 0; i < 41; i++) s += alpha[(i * 3) % 64];
   return s;
 }
-// start 2026-08-30 + 59 days = 2026-10-28
-static std::string heatMsg(const std::string& d, const std::string& t, const char* extra = ",\"rows\":5") {
-  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-08-30\",\"end\":\"2026-10-28\",\"d\":\"" + d +
-         "\",\"t\":\"" + t + "\",\"peak\":\"1.19B\",\"active\":22" + extra + "}";
+static std::string heatMsg(const std::string& d, const std::string& t, const char* extra = ",\"rows\":7") {
+  return "{\"v\":2,\"type\":\"heat\",\"st\":\"ok\",\"start\":\"2026-07-20\",\"end\":\"2026-10-28\",\"d\":\"" + d +
+         "\",\"t\":\"" + t + "\",\"peak\":\"1.19B\",\"active\":41" + extra + "}";
 }
 
 static const char* DASH =
@@ -331,6 +331,13 @@ static void test_v2() {
   CHECK_STR(v.d.quota.p[2].segs[1].s, "4 Argon 0%");
   CHECK(v.d.quota.p[2].segs[1].warn);
   CHECK(v.d.quota.p[0].nSegs == 0);
+  // txt on any provider, also a balance-only one (no i) and Claude
+  r = feed(v, "{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"Claude\",\"i\":[{\"l\":\"5h\",\"left\":1}],\"txt\":[{\"s\":\"Fable 94%\"}]},"
+               "{\"n\":\"DeepSeek\",\"plan\":\"PAYG\",\"bal\":\"Â¥" "38.66\",\"txt\":[{\"s\":\"Today Â¥" "7.42\"}]}]}");
+  CHECK(r.ok && v.d.quota.n == 2 && v.d.quota.p[0].nSegs == 1 && v.d.quota.p[1].nItems == 0 && v.d.quota.p[1].nSegs == 1);
+  CHECK_STR(v.d.quota.p[1].segs[0].s, "Today Â¥" "7.42");
+  CHECK(v.d.quota.p[1].bal[0] != 0);
+  feed(v, QUOTA);  // restore the 4-provider sample for the checks below
   CHECK(v.d.quota.p[3].nItems == 0);
   CHECK_STR(v.d.quota.p[3].bal, "\xC2\xA5" "38.66");
   CHECK(v.d.quota.p[1].st == ST_OK);  // st omitted = ok
@@ -360,30 +367,34 @@ static void test_v2() {
   CHECK(v.d.models.m[0].name[strlen(v.d.models.m[0].name) - 1] == '~');
   CHECK(v.d.models.m[1].pct == -1);
 
-  // heat
+  // heat: 15 weeks, rows = 7, Monday first
   r = feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
   CHECK(r.ok && v.d.heat.got && v.d.heat.hasDays && v.d.heat.hasTrend);
-  CHECK(v.d.heat.n == 60 && v.d.heat.rows == 5);
-  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[37] == UNKNOWN);
-  CHECK(v.d.heat.days[38] == 0 && v.d.heat.days[39] == 1 && v.d.heat.days[43] == 5 && v.d.heat.days[44] == 0);
-  CHECK(v.d.heat.trend[37] == UNKNOWN && v.d.heat.trend[38] == 0 && v.d.heat.trend[39] == 3);
-  CHECK(v.d.heat.trend[59] == (21 * 3) % 64);
-  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 8 && v.d.heat.start.d == 30);
+  CHECK(v.d.heat.n == 101 && v.d.heat.rows == 7);
+  CHECK(v.d.heat.days[0] == UNKNOWN && v.d.heat.days[59] == UNKNOWN);
+  CHECK(v.d.heat.days[60] == 0 && v.d.heat.days[61] == 1 && v.d.heat.days[65] == 5 && v.d.heat.days[66] == 0);
+  CHECK(v.d.heat.trend[59] == UNKNOWN && v.d.heat.trend[60] == 0 && v.d.heat.trend[61] == 3);
+  CHECK(v.d.heat.trend[100] == (40 * 3) % 64);
+  CHECK(v.d.heat.start.valid() && v.d.heat.start.m == 7 && v.d.heat.start.d == 20);
   CHECK_STR(v.d.heat.peak, "1.19B");
-  CHECK(v.d.heat.active == 22);
-  // GitHub-style fill with 5 rows: a column is filled top to bottom, then the next column.
+  CHECK(v.d.heat.active == 41);
+  // GitHub style, weekday aligned: 2026-07-20 is a Monday, so day 0 is column 0 row 0;
+  // a column is filled top to bottom, then the next one.
+  CHECK(weekdayMon0(v.d.heat.start) == 0);
   CHECK(v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
-  CHECK(v.d.heat.col(4) == 0 && v.d.heat.row(4) == 4);
-  CHECK(v.d.heat.col(5) == 1 && v.d.heat.row(5) == 0);
-  CHECK(v.d.heat.col(59) == 11 && v.d.heat.row(59) == 4);  // today: bottom of the last column
-  CHECK(v.d.heat.cols() == 12);                            // 60 days / 5 rows = 12 columns
+  CHECK(v.d.heat.col(6) == 0 && v.d.heat.row(6) == 6);
+  CHECK(v.d.heat.col(7) == 1 && v.d.heat.row(7) == 0);
+  // Today is 2026-10-28, a Wednesday: row 2 of the last column. 100 / 7 = 14 -> 15 columns.
+  CHECK(v.d.heat.col(100) == 14 && v.d.heat.row(100) == 2);
+  CHECK(v.d.heat.cols() == 15);
   // Every day has its own cell.
   {
-    bool used[12][7] = {};
+    static bool used[20][7];
+    memset(used, 0, sizeof(used));
     bool unique = true;
-    for (int i = 0; i < 60; i++) {
+    for (int i = 0; i < 101; i++) {
       int c = v.d.heat.col(i), rr = v.d.heat.row(i);
-      if (c >= 12 || rr >= 5 || used[c][rr]) unique = false;
+      if (c >= 20 || rr >= 7 || used[c][rr]) unique = false;
       else used[c][rr] = true;
     }
     CHECK(unique);
@@ -391,57 +402,57 @@ static void test_v2() {
   // Old name active30 is still understood.
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 60) + "\",\"active30\":7}");
   CHECK(r.ok && v.d.heat.active == 7);
-  // Contract example line stays under the 1024 byte limit.
+  // The line stays under the 1024 byte limit (15 weeks plus a little reserve).
   CHECK(heatMsg(sampleHeatD(), sampleHeatT()).size() < 1024);
-  // only d, only t; rows missing = 5, start missing = no weekday alignment
+  CHECK(heatMsg(rep('3', 112), rep('B', 112)).size() < 1024);
+  // only d, only t; rows missing = 7, start missing = no weekday alignment (day 0 at row 0)
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('3', 60) + "\"}");
   CHECK(r.ok && v.d.heat.hasDays && !v.d.heat.hasTrend && v.d.heat.n == 60 && v.d.heat.days[20] == 3);
-  CHECK(v.d.heat.rows == 5 && v.d.heat.active == -1);
+  CHECK(v.d.heat.rows == 7 && v.d.heat.active == -1);
+  CHECK(!v.d.heat.start.valid() && v.d.heat.row(0) == 0);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('B', 60) + "\"}");
   CHECK(r.ok && !v.d.heat.hasDays && v.d.heat.hasTrend && v.d.heat.trend[20] == 1);
-  CHECK(!v.d.heat.start.valid());
 
-  // rows = 7: weekday aligned (Monday = row 0). 2026-08-30 is a Sunday -> first column holds
-  // only day 0 at row 6; day 1 (a Monday) starts column 1; 60 days -> 10 columns.
-  r = feed(v, heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":7"));
-  CHECK(r.ok && v.d.heat.rows == 7);
-  CHECK(weekdayMon0(v.d.heat.start) == 6);
-  CHECK(v.d.heat.col(0) == 0 && v.d.heat.row(0) == 6);
-  CHECK(v.d.heat.col(1) == 1 && v.d.heat.row(1) == 0);
-  CHECK(v.d.heat.col(7) == 1 && v.d.heat.row(7) == 6);
-  CHECK(v.d.heat.col(8) == 2 && v.d.heat.row(8) == 0);
-  CHECK(v.d.heat.cols() == 10);
-  // Today is 2026-10-28, a Wednesday -> row 2 of the last column.
-  CHECK(v.d.heat.col(59) == 9 && v.d.heat.row(59) == 2);
-  // A range that starts on a Monday fills from row 0 of column 0.
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234567\"}");
-  CHECK(r.ok == false);  // '6' and '7' are not density levels
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234512\"}");
-  CHECK(r.ok && v.d.heat.n == 8 && v.d.heat.col(0) == 0 && v.d.heat.row(0) == 0);
-  CHECK(v.d.heat.col(6) == 0 && v.d.heat.row(6) == 6 && v.d.heat.col(7) == 1 && v.d.heat.row(7) == 0);
-  CHECK(v.d.heat.cols() == 2);
-  // rows other than 7 do not use the weekday
+  // The window length comes from the data length (whole weeks, first day a Monday):
+  // 99 days (14 weeks + Monday) .. 105 days (15 full weeks) -> 15 columns, 106+ -> 16.
+  for (int len : {99, 100, 101, 105}) {
+    r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"d\":\"" + rep('2', len) + "\"}");
+    CHECK(r.ok && v.d.heat.n == len && v.d.heat.cols() == 15);
+  }
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"d\":\"" + rep('2', 106) + "\"}");
+  CHECK(r.ok && v.d.heat.n == 106 && v.d.heat.cols() == 16);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"d\":\"" + rep('2', 14) + "\"}");  // 2 weeks
+  CHECK(r.ok && v.d.heat.n == 14 && v.d.heat.cols() == 2);
+  // A start that is not a Monday shifts day 0 down: Sunday start -> first column holds one day.
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-19\",\"d\":\"" + rep('2', 10) + "\"}");
+  CHECK(r.ok && weekdayMon0(v.d.heat.start) == 6 && v.d.heat.col(0) == 0 && v.d.heat.row(0) == 6);
+  CHECK(v.d.heat.col(1) == 1 && v.d.heat.row(1) == 0 && v.d.heat.cols() == 3);  // slots 6..15
+  // rows = 5: not weekday aligned, 5 per column (12 columns for 60 days)
+  r = feed(v, heatMsg(rep('1', 60), rep('A', 60), ",\"rows\":5"));
+  CHECK(r.ok && v.d.heat.rows == 5 && v.d.heat.col(4) == 0 && v.d.heat.row(4) == 4);
+  CHECK(v.d.heat.col(5) == 1 && v.d.heat.row(5) == 0 && v.d.heat.cols() == 12);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-25\",\"rows\":3,\"d\":\"0123450\"}");
   CHECK(r.ok && v.d.heat.row(0) == 0 && v.d.heat.col(3) == 1 && v.d.heat.cols() == 3);
-
-  // The layout follows the string length, not a fixed 60.
+  // 8 days starting on a Monday
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234512\"}");
+  CHECK(r.ok && v.d.heat.n == 8 && v.d.heat.col(7) == 1 && v.d.heat.row(7) == 0 && v.d.heat.cols() == 2);
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"rows\":7,\"d\":\"01234567\"}");
+  CHECK(r.ok == false);  // '6' and '7' are not density levels
+  // Short and single-day strings
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"0123\",\"t\":\"A-BC\"}");
   CHECK(r.ok && v.d.heat.n == 4 && v.d.heat.days[3] == 3 && v.d.heat.trend[1] == UNKNOWN && v.d.heat.trend[3] == 2);
-  CHECK(v.d.heat.days[4] == UNKNOWN);  // beyond n: unknown
-  CHECK(v.d.heat.cols() == 1);
+  CHECK(v.d.heat.days[4] == UNKNOWN && v.d.heat.cols() == 1);  // beyond n: unknown
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-28\",\"d\":\"5\"}");
   CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.cols() == 1);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-01\",\"d\":\"" + rep('2', 30) + "\"}");
-  CHECK(r.ok && v.d.heat.n == 30 && v.d.heat.cols() == 6);  // the old 30-day format still draws
-  // An old host sending 182 days: only the last 60 are kept and start moves forward by 122 days.
-  std::string d182 = rep('-', 122) + rep('1', 30) + "012345012345012345012345012345";  // 122 + 60 = 182
+  // An old host sending 182 days: only the last 112 (16 weeks) are kept; start moves forward by 70 days.
+  std::string d182 = rep('-', 70) + rep('1', 56) + rep('3', 56);  // 70 + 112 = 182
   CHECK(d182.size() == 182);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-04-30\",\"d\":\"" + d182 + "\",\"t\":\"" + d182 + "\"}");
-  CHECK(r.ok && v.d.heat.n == 60);
-  CHECK(v.d.heat.days[0] == 1 && v.d.heat.days[29] == 1 && v.d.heat.days[30] == 0 && v.d.heat.days[59] == 5);
-  Ymd moved = addDays(parseYmd("2026-04-30"), 122);
+  CHECK(r.ok && v.d.heat.n == 112);
+  CHECK(v.d.heat.days[0] == 1 && v.d.heat.days[55] == 1 && v.d.heat.days[56] == 3 && v.d.heat.days[111] == 3);
+  Ymd moved = addDays(parseYmd("2026-04-30"), 70);
   CHECK(v.d.heat.start.m == moved.m && v.d.heat.start.d == moved.d);
-  CHECK(v.d.heat.trend[30] == decodeTrend('0'));
+  CHECK(v.d.heat.trend[56] == decodeTrend('3'));
 
   // mouse
   r = feed(v, MOUSE);
@@ -620,7 +631,7 @@ static void test_signature() {
     std::string pk = heatMsg(sampleHeatD(), sampleHeatT());
     pk.replace(pk.find("1.19B"), 5, "1.20B");  // peak label
     CHECK(changed(pk));
-    CHECK(changed(heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":7")));  // layout rows
+    CHECK(changed(heatMsg(sampleHeatD(), sampleHeatT(), ",\"rows\":5")));  // layout rows
   }
   // online flag and screen mode matter too
   ViewState c = b;
@@ -647,6 +658,139 @@ static void test_signature() {
   CHECK(sizeof(Dash) < 1500);
 }
 
+// ---------------------------------------------------------------------
+static void test_geometry() {
+  printf("heat geometry\n");
+  // 15 columns x 7 rows in 188 x 84: width limits (12.5 -> 12), cells are squares, grid spread over the width.
+  HeatGeom g = heatGeom(15, 7, 188, 84);
+  CHECK(g.pitch == 12 && g.side == 10 && g.spread);
+  CHECK(heatCellX(g, 0, 15, 188) == 0);
+  CHECK(heatCellX(g, 14, 15, 188) + g.side <= 188);  // last cell stays inside the column
+  CHECK(heatCellX(g, 14, 15, 188) + g.side >= 188 - 4);  // and nearly reaches the right edge (trend aligns)
+  CHECK(heatCellY(g, 6) + g.side <= 84);
+  // 16 columns, 12 columns (5 rows), 2 columns (rows limit: left aligned, still square)
+  g = heatGeom(16, 7, 188, 84);
+  CHECK(g.pitch == 11 && g.side == 9);
+  g = heatGeom(12, 5, 188, 84);
+  CHECK(g.pitch == 15 && g.side == 13 && g.spread);
+  g = heatGeom(2, 7, 188, 84);
+  CHECK(g.pitch == 12 && !g.spread && heatCellX(g, 1, 2, 188) == 12);
+  // Spacing is monotonic and cells never overlap (gap >= 1) for every plausible column count.
+  bool ok = true;
+  for (int cols = 1; cols <= 40; cols++) {
+    HeatGeom q = heatGeom(cols, 7, 188, 84);
+    for (int c = 0; c + 1 < cols; c++)
+      if (heatCellX(q, c, cols, 188) + q.side >= heatCellX(q, c + 1, cols, 188) && q.pitch > 3) ok = false;
+    if (heatCellX(q, cols - 1, cols, 188) + q.side > 188) ok = false;
+    if (7 * q.pitch > 84 + 6) ok = false;
+  }
+  CHECK(ok);
+}
+
+struct Canvas {  // records the colour of every pixel; a guard border must stay untouched
+  static const int W = 260, H = 40;
+  uint8_t px[H][W];
+  int outside = 0;  // writes outside the rectangle under test
+  int x0 = 0, y0 = 0, w = 0, h = 0;
+  Canvas() { memset(px, 255, sizeof(px)); }
+  void put(int x, int y, diffuse::Color c) {
+    if (x < x0 || y < y0 || x >= x0 + w || y >= y0 + h) outside++;
+    if (x >= 0 && y >= 0 && x < W && y < H) px[y][x] = (uint8_t)c;
+  }
+  int count(diffuse::Color c) const {
+    int n = 0;
+    for (int y = y0; y < y0 + h; y++)
+      for (int x = x0; x < x0 + w; x++) n += px[y][x] == c;
+    return n;
+  }
+  int touched() const {
+    int n = 0;
+    for (int y = 0; y < H; y++)
+      for (int x = 0; x < W; x++) n += px[y][x] != 255;
+    return n;
+  }
+};
+
+template <class T>
+static Canvas run(int x0, int y0, int w, int h, bool allowRed, T target) {
+  Canvas c;
+  c.x0 = x0; c.y0 = y0; c.w = w; c.h = h;
+  diffuse::rect(x0, y0, w, h, allowRed, target, [&](int x, int y, diffuse::Color col) { c.put(x, y, col); });
+  return c;
+}
+
+static void test_diffuse() {
+  printf("error diffusion\n");
+  using namespace diffuse;
+  auto flat = [](Px p) { return [p](int, int) { return p; }; };
+  // Pure white / red / black targets give exactly that colour everywhere.
+  Canvas w = run(5, 3, 32, 20, true, flat(fractions(256, 0, 0)));
+  CHECK(w.count(WHITE) == 32 * 20 && w.outside == 0);
+  Canvas k = run(5, 3, 32, 20, true, flat(fractions(0, 0, 256)));
+  CHECK(k.count(BLACK) == 32 * 20);
+  Canvas r = run(5, 3, 32, 20, true, flat(fractions(0, 256, 0)));
+  CHECK(r.count(RED) == 32 * 20);
+  // gradient() end points
+  Canvas g0 = run(0, 0, 16, 16, true, flat(gradient(0)));
+  CHECK(g0.count(WHITE) == 256);
+  Canvas g1 = run(0, 0, 16, 16, true, flat(gradient(ONE)));
+  CHECK(g1.count(BLACK) == 256);
+  Canvas g2 = run(0, 0, 16, 16, true, flat(gradient(ONE / 2)));
+  CHECK(g2.count(RED) == 256);
+  // 50 % grey: about half black, half white, never red.
+  Canvas gr = run(0, 0, 32, 32, true, flat(fractions(128, 0, 128)));
+  int kb = gr.count(BLACK);
+  CHECK(kb > 32 * 32 * 47 / 100 && kb < 32 * 32 * 53 / 100);
+  CHECK(gr.count(RED) == 0);
+  // 25 % black
+  Canvas g25 = run(0, 0, 32, 32, true, flat(fractions(192, 0, 64)));
+  CHECK(g25.count(BLACK) > 32 * 32 * 22 / 100 && g25.count(BLACK) < 32 * 32 * 28 / 100);
+  // half white / half red: about half red, no black
+  Canvas wr = run(0, 0, 32, 32, true, flat(fractions(128, 128, 0)));
+  CHECK(wr.count(RED) > 32 * 32 * 42 / 100 && wr.count(RED) < 32 * 32 * 58 / 100);
+  CHECK(wr.count(BLACK) < 32 * 32 * 6 / 100);
+  // red and black half and half: mostly red and black, almost no white
+  Canvas rk = run(0, 0, 32, 32, true, flat(fractions(0, 128, 128)));
+  CHECK(rk.count(WHITE) < 32 * 32 * 8 / 100 && rk.count(RED) > 32 * 32 * 35 / 100 && rk.count(BLACK) > 32 * 32 * 35 / 100);
+  // Darkness grows monotonically along the white -> red -> black gradient (average lightness).
+  {
+    int prev = 1 << 30;
+    bool mono = true;
+    for (int t = 0; t <= ONE; t += 32) {
+      Canvas q = run(0, 0, 24, 24, true, flat(gradient(t)));
+      int light = q.count(WHITE) * ONE + q.count(RED) * RED_LIGHT;
+      if (light > prev) mono = false;
+      prev = light;
+    }
+    CHECK(mono);
+  }
+  // Black / white screens: red is never produced; pure red becomes grey (lightness 0.30 -> about 70 % black).
+  Canvas bw = run(0, 0, 32, 32, false, flat(fractions(0, 256, 0)));
+  CHECK(bw.count(RED) == 0);
+  CHECK(bw.count(BLACK) > 32 * 32 * 66 / 100 && bw.count(BLACK) < 32 * 32 * 74 / 100);
+  Canvas bw2 = run(0, 0, 32, 32, false, flat(gradient(ONE * 3 / 8)));
+  CHECK(bw2.count(RED) == 0 && bw2.count(WHITE) + bw2.count(BLACK) == 32 * 32);
+  // Stays inside the rectangle: nothing is drawn outside, whatever the target.
+  Canvas in = run(40, 10, 70, 15, true, [](int x, int y) { return gradient(((x * 7 + y * 13) % 257)); });
+  CHECK(in.outside == 0);
+  CHECK(in.touched() == 70 * 15);  // every pixel of the rectangle exactly once, nothing else
+  // Skipped pixels are neither drawn nor disturb their neighbours.
+  Canvas sk = run(0, 0, 32, 10, true, [](int x, int) { return x % 2 ? skipPx() : fractions(0, 0, 256); });
+  CHECK(sk.count(BLACK) == 16 * 10 && sk.count(WHITE) == 0 && sk.count(RED) == 0);
+  CHECK(sk.px[0][1] == 255);
+  // Degenerate sizes do nothing; very wide rectangles are processed in strips (still exact).
+  Canvas e0 = run(0, 0, 0, 5, true, flat(fractions(0, 0, 256)));
+  CHECK(e0.touched() == 0);
+  Canvas wide = run(0, 0, 250, 4, true, flat(fractions(128, 0, 128)));
+  CHECK(wide.outside == 0 && wide.touched() == 250 * 4);
+  CHECK(wide.count(BLACK) > 250 * 4 * 45 / 100 && wide.count(BLACK) < 250 * 4 * 55 / 100);
+  // Deterministic: the same input gives the same pattern.
+  Canvas a1 = run(3, 3, 20, 20, true, flat(gradient(70))), a2 = run(3, 3, 20, 20, true, flat(gradient(70)));
+  CHECK(memcmp(a1.px, a2.px, sizeof(a1.px)) == 0);
+  // Error buffer budget: two rows, two channels, int16.
+  CHECK(sizeof(int16_t) * 2 * 2 * (MAXW + 2) < 2000);
+}
+
 int main() {
   test_dither();
   test_strings();
@@ -654,6 +798,8 @@ int main() {
   test_v2();
   test_v2_errors();
   test_signature();
+  test_geometry();
+  test_diffuse();
   printf("\n%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

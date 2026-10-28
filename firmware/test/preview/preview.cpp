@@ -52,31 +52,38 @@ static bool writePpm(const PlaneCanvas& c, const std::string& path, int scale) {
 // ---------------------------------------------------------------------
 // Example data
 // ---------------------------------------------------------------------
-// 60 days (start 2026-08-30, end 2026-10-28): first 38 unknown, then 22 days with activity.
-static std::string heatD() { return std::string(38, '-') + "0012345431205423551234"; }
-static std::string heatT() {
-  const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  // heights 0..63 for the 22 known days, with one unknown day inside to show the line break
-  int h[22] = {2, 5, 14, 30, 41, 55, 36, 22, 9, 4, 18, 33, 50, 63, 47, 28, 12, 20, 44, 58, 39, 52};
-  std::string s(38, '-');
-  for (int i = 0; i < 22; i++) s += (i == 8) ? '-' : alpha[h[i]];
+// 15 weeks: start 2026-07-20 (a Monday) .. 2026-10-28 = 101 days. First 60 unknown, then 41 days with activity.
+static std::string heatD() {
+  std::string s(60, '-');
+  const char* tail = "00123454312054235512340123245335421101234";  // 41 chars
+  s += tail;
   return s;
 }
-static std::string heatMsg(const char* st = "ok", int rows = 5) {
-  return std::string("{\"v\":2,\"type\":\"heat\",\"st\":\"") + st +
-         "\",\"start\":\"2026-08-30\",\"end\":\"2026-10-28\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + heatD() +
-         "\",\"t\":\"" + heatT() + "\",\"peak\":\"1.19B\",\"active\":22}";
+static std::string heatT() {
+  const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  // heights 0..63 for the 41 known days, with one unknown day inside to show the break
+  int h[41] = {2, 5, 14, 30, 41, 55, 36, 22, 9, 4, 18, 33, 50, 63, 47, 28, 12, 20, 44, 58, 39,
+               52, 31, 6, 3, 27, 45, 60, 49, 35, 17, 8, 24, 40, 56, 62, 46, 29, 38, 51, 57};
+  std::string s(60, '-');
+  for (int i = 0; i < 41; i++) s += (i == 12) ? '-' : alpha[h[i]];
+  return s;
 }
-// 60 days, all known, every level used.
-static std::string heatFullMsg(int rows) {
+static std::string heatMsg(const char* st = "ok", int rows = 7) {
+  std::string d = heatD();  // with rows=5 the same window is just laid out in 5-row columns
+  return std::string("{\"v\":2,\"type\":\"heat\",\"st\":\"") + st +
+         "\",\"start\":\"2026-07-20\",\"end\":\"2026-10-28\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + d +
+         "\",\"t\":\"" + heatT() + "\",\"peak\":\"1.41B\",\"active\":41}";
+}
+// 101 days, all known, every level used.
+static std::string heatFullMsg(int rows, int days = 101) {
   std::string d, t;
   const char* alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  for (int i = 0; i < 60; i++) {
+  for (int i = 0; i < days; i++) {
     d += (char)('0' + (i * 7 + i / 5) % 6);
     t += alpha[(i * 11 + 3) % 64];
   }
-  return "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-08-30\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + d + "\",\"t\":\"" +
-         t + "\",\"peak\":\"1.30B\",\"active\":60}";
+  return "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-07-20\",\"rows\":" + std::to_string(rows) + ",\"d\":\"" + d + "\",\"t\":\"" +
+         t + "\",\"peak\":\"1.30B\",\"active\":" + std::to_string(days) + "}";
 }
 
 static std::string dashMsg(const char* st = "ok", const char* tok = "1,430,736,150") {
@@ -148,9 +155,10 @@ int main(int argc, char** argv) {
   const char* okMouse = "\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"";
   sc.push_back({"normal", {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
   sc.push_back({"normal_bw", sc.back().lines, true, false});
-  sc.push_back({"rows7", {dashMsg(), quotaMsg(), modelsMsg("ok", "TOTAL"), heatMsg("ok", 7), mouseMsg(okMouse)}, true, true});
-  sc.push_back({"full60", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(5), mouseMsg(okMouse)}, true, true});
-  sc.push_back({"full60_r7", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(7), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"rows5", {dashMsg(), quotaMsg(), modelsMsg("ok", "TOTAL"), heatMsg("ok", 5), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"short_window", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(7, 30), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"full_r7", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(7), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"full_r5", {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(5), mouseMsg(okMouse)}, true, true});
   sc.push_back({"alert",
                 {dashMsg(), quotaMsg(8, 3, "ok", 0), modelsMsg(), heatMsg(), mouseMsg("\"st\":\"ok\",\"pct\":12,\"chg\":false,\"at\":\"19:39\"")},
                 false,  // offline icon too
