@@ -407,6 +407,17 @@ static void test_v2() {
     }
     CHECK(unique);
   }
+  // dash `every`: refresh interval in seconds, 0..3600, missing = 0; not part of the signature.
+  {
+    ViewState e;
+    std::string base = "{\"v\":2,\"type\":\"dash\",\"time\":\"10-28 20:20\"";
+    CHECK(feed(e, base + "}").ok && e.d.top.everyS == 0);
+    std::string before = e.signature().c_str();
+    CHECK(feed(e, base + ",\"every\":600}").ok && e.d.top.everyS == 600);
+    CHECK(std::string(e.signature().c_str()) == before);
+    CHECK(feed(e, base + ",\"every\":99999}").ok && e.d.top.everyS == 3600);
+    CHECK(feed(e, "{\"v\":2,\"type\":\"dash\",\"st\":\"na\",\"every\":300}").ok && e.d.top.everyS == 300);
+  }
   // view: "cal" = calendar style, anything else or missing = heat grid; kept on st:"na".
   CHECK(!v.d.heat.calendar);
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"view\":\"cal\",\"d\":\"" + rep('3', 35) + "\"}");

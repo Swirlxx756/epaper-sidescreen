@@ -12,6 +12,10 @@ struct RefreshPolicy {
   int fullEvery;           // B/W: full refresh after N partial ones
   uint32_t fullMs;         // B/W: full refresh at least this often
   uint32_t maxIdleMs;      // refresh even if unchanged after this long (0 = never)
+  // Once a data screen is shown: at least this long between refreshes (the host's
+  // `every`; 0 / shorter than minIntervalMs = minIntervalMs). full_refresh ignores it.
+  // No default member initializer: older GCC then refuses the brace init in main.cpp.
+  uint32_t dataIntervalMs;
 };
 
 struct RefreshState {
@@ -28,7 +32,9 @@ inline RefreshKind decideRefresh(const RefreshPolicy& p, const RefreshState& s, 
   if (faulted) return REFRESH_NONE;
   bool stale = p.maxIdleMs && now - s.lastDoneMs >= p.maxIdleMs;
   if (!changed && !forceFull && !stale) return REFRESH_NONE;
-  if (now - s.lastDoneMs < p.minIntervalMs) return REFRESH_NONE;
+  uint32_t gap = p.minIntervalMs;
+  if (s.dashboardShown && !forceFull && p.dataIntervalMs > gap) gap = p.dataIntervalMs;
+  if (now - s.lastDoneMs < gap) return REFRESH_NONE;
   if (p.fullOnly) return REFRESH_FULL;
   bool full = forceFull || stale || (hasData && !s.dashboardShown) || s.partialCount >= p.fullEvery ||
               now - s.lastFullMs >= p.fullMs;

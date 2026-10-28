@@ -600,6 +600,21 @@ static void test_policy() {
   CHECK(decideRefresh(TRI, s, 100000 + 180000, false, true, true, false) == REFRESH_FULL);  // full_refresh
   CHECK(decideRefresh(TRI, s, 100000 + 180000, true, true, true, true) == REFRESH_NONE);    // faulted
   CHECK(decideRefresh(TRI, s, 100000 + 24UL * 3600 * 1000, false, false, true, false) == REFRESH_FULL);
+  // Host refresh interval (`every`): only once a data screen is shown; full_refresh ignores it.
+  {
+    RefreshPolicy slow = TRI;
+    slow.dataIntervalMs = 600000;
+    RefreshState d;
+    noteRefresh(d, REFRESH_FULL, 100000, false);  // boot screen: the first data screen still comes after 180 s
+    CHECK(decideRefresh(slow, d, 100000 + 180000, true, false, true, false) == REFRESH_FULL);
+    noteRefresh(d, REFRESH_FULL, 300000, true);   // data screen shown
+    CHECK(decideRefresh(slow, d, 300000 + 180000, true, false, true, false) == REFRESH_NONE);
+    CHECK(decideRefresh(slow, d, 300000 + 599999, true, false, true, false) == REFRESH_NONE);
+    CHECK(decideRefresh(slow, d, 300000 + 600000, true, false, true, false) == REFRESH_FULL);
+    CHECK(decideRefresh(slow, d, 300000 + 180000, false, true, true, false) == REFRESH_FULL);  // full_refresh
+    slow.dataIntervalMs = 60000;  // shorter than the panel minimum: the minimum wins
+    CHECK(decideRefresh(slow, d, 300000 + 179999, true, false, true, false) == REFRESH_NONE);
+  }
   // Three-colour never partial, however many refreshes
   for (int i = 0; i < 50; i++) {
     uint32_t t = 300000 + i * 200000;

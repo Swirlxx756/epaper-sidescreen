@@ -127,6 +127,8 @@ static bool parseDash(JsonObjectConst o, Top& t, HandleResult& r) {
   t = Top();
   t.got = true;
   if (!parseSt(o, t.st, r)) return false;
+  JsonVariantConst ev = o["every"];  // refresh interval in seconds (also on st:"na"); capped at 1 h
+  t.everyS = ev.is<double>() ? (uint16_t)constrain((int)lround(ev.as<double>()), 0, 3600) : 0;
   if (t.st == ST_NA) return true;  // stored empty: nothing stale is shown
   getStr(o["time"], t.time, sizeof(t.time));
   // Messages without main / alt (older hosts) leave these empty -> shown as "--".

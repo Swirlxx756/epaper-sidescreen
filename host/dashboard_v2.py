@@ -16,6 +16,7 @@ MAX_LINE = 1024
 HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 10 周 = 7 行 × 10 列，见 DEFAULT_V2）
 PRIMARIES = ("today", "total")
 HEAT_ROWS = (5, 7)  # 热图每列几格；7 = 按星期对齐（默认），5 = 不按星期
+REFRESH_MINUTES = (3, 5, 10, 15, 30, 60)  # 屏幕刷新间隔可选值；3 = 三色屏最短间隔（默认，不发 every）
 HEAT_LEVELS = 12  # 热图密度档数（'1'–'9'、'A'–'C'；固件 1–8 档白→红，9–12 档红上加黑点）
 HEAT_DIGITS = "0123456789ABC"
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -157,12 +158,15 @@ def fit(msg: dict, limit: int = MAX_LINE) -> dict:
 # ---------------------------------------------------------------------------
 # 五种消息
 # ---------------------------------------------------------------------------
-def build_dash(snap: TmSnapshot | None, now: datetime, primary: str = "today") -> dict:
+def build_dash(snap: TmSnapshot | None, now: datetime, primary: str = "today", refresh_min: int = 3) -> dict:
     """main = 展开的周期（带千分位全数字 + 费用），alt = 另一个周期（缩写小字）。
-    time = Token Monitor 设备最新的 updatedAt（本地时间），不是当前时间。"""
+    time = Token Monitor 设备最新的 updatedAt（本地时间），不是当前时间。
+    refresh_min 比最短间隔长时带 every（秒）：板子显示过数据画面后，最多这么久刷新一次。"""
     now = _aware(now)
     st = tm_state(snap, now)
     msg: dict = {"v": 2, "type": "dash", "st": st}
+    if refresh_min in REFRESH_MINUTES and refresh_min > REFRESH_MINUTES[0]:
+        msg["every"] = refresh_min * 60
     if snap is not None and snap.observed_at is not None:
         msg["time"] = snap.observed_at.astimezone(now.tzinfo).strftime("%m-%d %H:%M")
     if snap is not None and st != "na":
@@ -319,18 +323,22 @@ def build_mouse(reading, now: datetime) -> dict:
 
 
 def build(kind: str, snap: TmSnapshot | None, reading, now: datetime,
-          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10, calendar: bool = False) -> dict:
+          primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10, calendar: bool = False,
+          refresh_min: int = 3) -> dict:
     if kind == "mouse":
         return build_mouse(reading, now)
     if kind == "heat":
         return build_heat(snap, now, heat_rows, heat_weeks, calendar)
     if kind == "quota":
         return build_quota(snap, now)
-    return (build_dash if kind == "dash" else build_models)(snap, now, primary)
+    if kind == "dash":
+        return build_dash(snap, now, primary, refresh_min)
+    return build_models(snap, now, primary)
 
 
 def build_all(snap: TmSnapshot | None, reading, now: datetime,
               primary: str = "today", heat_rows: int = 7, heat_weeks: int = 10,
-              calendar: bool = False) -> dict[str, dict]:
+              calendar: bool = False, refresh_min: int = 3) -> dict[str, dict]:
     """五条消息，顺序 dash / mouse / quota / models / heat。"""
-    return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks, calendar) for kind in KINDS}
+    return {kind: build(kind, snap, reading, now, primary, heat_rows, heat_weeks, calendar, refresh_min)
+            for kind in KINDS}

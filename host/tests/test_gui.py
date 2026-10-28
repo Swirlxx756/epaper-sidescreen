@@ -1446,6 +1446,15 @@ class AppTrayTests(AppTestBase):
         self.assertTrue(app.autostart_var.get())     # 失败：勾选框退回去
         self.assertIn(gui.AUTOSTART_NAME, reg.values)
 
+    def test_refresh_interval_box_saves_and_requests(self):
+        app = self.make_tray()
+        self.assertEqual(app.refresh_var.get(), "每 3 分钟（最快）")
+        self.assertEqual([gui.refresh_minutes(v) for v in app.refresh_box.cget("values")], list(dv.REFRESH_MINUTES))
+        app.refresh_var.set(gui.refresh_label(10))
+        app.on_refresh()
+        self.assertEqual(app.opts["refresh_min"], 10)
+        self.assertEqual(self.read()["v2"]["refresh_min"], 10)
+
     def test_no_autostart_backend_no_checkbox(self):
         app = self.make_tray()
         self.assertFalse(hasattr(app, "autostart_var"))

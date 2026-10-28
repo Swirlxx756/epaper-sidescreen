@@ -199,6 +199,7 @@ struct Top {  // "dash": TOKENS block + corner time
   St st = ST_OK;
   char time[16] = "";  // bottom-left corner
   Period main, alt;
+  uint16_t everyS = 0;  // `every`: refresh the screen at most this often (s); 0 = panel minimum; not drawn
 };
 
 struct QItem {

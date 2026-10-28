@@ -24,6 +24,7 @@
     "primary": "today",
     "heat_rows": 7,
     "heat_weeks": 10,
-    "calendar": false
+    "calendar": false,
+    "refresh_min": 3
   }
 }

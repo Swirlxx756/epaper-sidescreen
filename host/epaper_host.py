@@ -82,6 +82,7 @@ DEFAULT_V2 = {
     "heat_rows": 7,            # heat map cells per column: 7 (weekday-aligned) or 5 (live)
     "heat_weeks": 10,          # heat map length in whole weeks, 4-26 (live); the board shows the last 10
     "calendar": False,         # true = the ACTIVITY block as this month's calendar (heat `view`:"cal", live)
+    "refresh_min": 3,          # screen refresh at most every N minutes: 3/5/10/15/30/60 (dash `every`, live)
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -442,6 +443,7 @@ def v2_options(cfg: dict) -> dict:
     opts["heat_rows"] = _valid_rows(opts["heat_rows"]) or DEFAULT_V2["heat_rows"]
     opts["heat_weeks"] = _valid_weeks(opts["heat_weeks"]) or DEFAULT_V2["heat_weeks"]
     opts["calendar"] = opts["calendar"] is True
+    opts["refresh_min"] = _valid_refresh(opts["refresh_min"]) or DEFAULT_V2["refresh_min"]
     return opts
 
 
@@ -453,6 +455,10 @@ def _valid_primary(x) -> str | None:
 def _valid_weeks(x) -> int | None:
     lo, hi = dashboard_v2.HEAT_WEEKS
     return x if isinstance(x, int) and not isinstance(x, bool) and lo <= x <= hi else None
+
+
+def _valid_refresh(x) -> int | None:
+    return x if isinstance(x, int) and not isinstance(x, bool) and x in dashboard_v2.REFRESH_MINUTES else None
 
 
 def _valid_rows(x) -> int | None:
@@ -480,14 +486,15 @@ class V2Pusher:
     every 60 s; a message identical to the last one sent is skipped (keepalive ping instead)."""
 
     def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None,
-                 primary="today", heat_rows=7, heat_weeks=10, calendar=False, options_loader=None,
-                 reload_every=10.0):
+                 primary="today", heat_rows=7, heat_weeks=10, calendar=False, refresh_min=3,
+                 options_loader=None, reload_every=10.0):
         self.tm = tm
         self.primary = primary
         self.heat_rows = heat_rows
         self.heat_weeks = heat_weeks
         self.calendar = calendar is True
-        self._loader = options_loader     # () -> (primary|None, heat_rows, heat_weeks[, calendar]); raises on read failure
+        self.refresh_min = _valid_refresh(refresh_min) or DEFAULT_V2["refresh_min"]
+        self._loader = options_loader     # () -> (primary|None, heat_rows, heat_weeks[, calendar[, refresh_min]]); raises on read failure
         self._reload_every = reload_every
         self._next_reload = float("-inf")
         self.mouse = mouse           # object with snapshot(), or None
@@ -505,8 +512,8 @@ class V2Pusher:
         self._next_eval: dict[str, float] = {}
         self._last_send = float("-inf")
 
-    def set_options(self, primary=None, heat_rows=None, heat_weeks=None, calendar=None) -> None:
-        """Change primary / heat_rows / heat_weeks / calendar live; invalid values are ignored.
+    def set_options(self, primary=None, heat_rows=None, heat_weeks=None, calendar=None, refresh_min=None) -> None:
+        """Change primary / heat_rows / heat_weeks / calendar / refresh_min live; invalid values are ignored.
         Affected blocks are re-sent."""
         primary = _valid_primary(primary) if primary is not None else None
         heat_rows, heat_weeks = _valid_rows(heat_rows), _valid_weeks(heat_weeks)
@@ -523,6 +530,10 @@ class V2Pusher:
         if isinstance(calendar, bool) and calendar != self.calendar:
             self.calendar = calendar
             self._next_eval.pop("heat", None)
+        refresh_min = _valid_refresh(refresh_min)
+        if refresh_min and refresh_min != self.refresh_min:
+            self.refresh_min = refresh_min
+            self._next_eval.pop("dash", None)
 
     def _reload_options(self, mono: float) -> None:
         if self._loader is None or mono < self._next_reload:
@@ -534,7 +545,7 @@ class V2Pusher:
             log.warning("config reload failed, keeping primary=%s heat_rows=%s heat_weeks=%s: %s",
                         self.primary, self.heat_rows, self.heat_weeks, e)
             return
-        self.set_options(primary, rows, weeks, rest[0] if rest else None)
+        self.set_options(primary, rows, weeks, *rest[:2])
 
     def mouse_reading(self):
         if self.mouse is None and self._mouse_factory is not None:
@@ -560,7 +571,7 @@ class V2Pusher:
                 reading = self.mouse_reading()
             try:
                 msg = dashboard_v2.build(kind, snap, reading, now, self.primary, self.heat_rows, self.heat_weeks,
-                                         self.calendar)
+                                         self.calendar, self.refresh_min)
             except ValueError as e:
                 log.error("v2 %s message skipped: %s", kind, e)
                 self._next_eval[kind] = mono + max(V2_EVAL_INTERVAL[kind], 10.0)
@@ -608,7 +619,7 @@ def cmd_dry_run_v2(cfg: dict, primary: str | None = None) -> int:
         log.error("cannot read Token Monitor file %s: %s", source.path, source.last_error)
     primary = _valid_primary(primary) if primary else v2["primary"]
     for kind, msg in dashboard_v2.build_all(snap, None, now, primary, v2["heat_rows"], v2["heat_weeks"],
-                                            v2["calendar"]).items():
+                                            v2["calendar"], v2["refresh_min"]).items():
         data = encode(msg)
         out = getattr(sys.stdout, "buffer", None)  # raw UTF-8 regardless of the console code page
         if out is not None:
@@ -1429,15 +1440,15 @@ def main(argv=None) -> int:
     lazy_v1 = use_v2 and not args.once and not args.v2
     v1: V1Stack | None = None
     def reload_v2_options():
-        """Re-read the config file; only primary / heat_rows / heat_weeks / calendar follow it live (--primary wins)."""
+        """Re-read the config file; primary / heat_rows / heat_weeks / calendar / refresh_min follow it live (--primary wins)."""
         fresh = v2_options(load_config(args.config))
         return ((None if args.primary else fresh["primary"]), fresh["heat_rows"], fresh["heat_weeks"],
-                fresh["calendar"])
+                fresh["calendar"], fresh["refresh_min"])
 
     pusher = V2Pusher(tm_source.TmSource(v2["tm_file"]),
                       mouse_factory=load_mouse_source if v2["mouse"] else None,
                       primary=args.primary or v2["primary"], heat_rows=v2["heat_rows"], heat_weeks=v2["heat_weeks"],
-                      calendar=v2["calendar"], options_loader=reload_v2_options) if use_v2 else None
+                      calendar=v2["calendar"], refresh_min=v2["refresh_min"], options_loader=reload_v2_options) if use_v2 else None
     link = None
     next_retry = 0.0
     session = None  # link.opened_at of the connection the pusher state belongs to

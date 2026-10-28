@@ -307,6 +307,7 @@ static void refreshIfNeeded() {
   if (ota::active() || rebootAtMs) return;  // no 23 s refresh in the middle of an upgrade
 #endif
 
+  sched.policy.dataIntervalMs = (uint32_t)view.d.top.everyS * 1000UL;  // the host's refresh interval
   // Renders a snapshot of `view`; data arriving during the refresh (busy
   // callback) stays pending and only the newest is shown on the next pass.
   sched.tick(view, now, faulted, renderSnapshot, clockMs);

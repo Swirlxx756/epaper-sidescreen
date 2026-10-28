@@ -52,6 +52,14 @@ LABELS_CN = {"TODAY": "今日", "TOTAL": "累计"}
 PRIMARY_CN = {"today": "今日", "total": "累计"}
 
 
+def refresh_label(minutes: int) -> str:
+    return f"每 {minutes} 分钟" + ("（最快）" if minutes == dashboard_v2.REFRESH_MINUTES[0] else "")
+
+
+def refresh_minutes(label: str) -> int | None:
+    return next((m for m in dashboard_v2.REFRESH_MINUTES if refresh_label(m) == label), None)
+
+
 # ---------------------------------------------------------------------------
 # 1. 配置保存
 # ---------------------------------------------------------------------------
@@ -610,7 +618,7 @@ class HostWorker(threading.Thread):
                 self._tm_factory(opts["tm_file"]),
                 mouse_factory=self._mouse_factory if opts["mouse"] else None,
                 primary=opts["primary"], heat_rows=opts["heat_rows"], heat_weeks=opts["heat_weeks"],
-                calendar=opts["calendar"],
+                calendar=opts["calendar"], refresh_min=opts["refresh_min"],
                 on_sent=self._on_sent)
             link = self._link_factory(self.port, int(cfg["baud"]), float(cfg["handshake_timeout"]),
                                       float(cfg["response_timeout"]))
@@ -1186,10 +1194,18 @@ class App:
         ttk.Checkbutton(sets, text="读取鼠标电量（下次连接生效）", variable=self.mouse_var,
                         command=self.on_mouse).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.calendar_var = tk.BooleanVar(value=bool(self.opts["calendar"]))
+        ttk.Label(sets, text="屏幕刷新").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        self.refresh_var = tk.StringVar(value=refresh_label(self.opts["refresh_min"]))
+        self.refresh_box = ttk.Combobox(sets, textvariable=self.refresh_var, state="readonly", width=16,
+                                        values=[refresh_label(m) for m in dashboard_v2.REFRESH_MINUTES])
+        self.refresh_box.grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=(6, 0))
+        self.refresh_box.bind("<<ComboboxSelected>>", lambda _e: self.on_refresh())
+        ttk.Label(sets, text="三色屏最短 3 分钟；画面有变化才刷新", style="Muted.TLabel").grid(
+            row=2, column=3, columnspan=2, sticky="w", padx=(20, 0), pady=(6, 0))
         if self.autostart is not None:
             self.autostart_var = tk.BooleanVar(value=self.autostart.enabled())
             ttk.Checkbutton(sets, text="开机自启（登录后在托盘里运行）", variable=self.autostart_var,
-                            command=self.on_autostart).grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
+                            command=self.on_autostart).grid(row=3, column=0, columnspan=5, sticky="w", pady=(6, 0))
         ttk.Checkbutton(sets, text="活动显示为日历", variable=self.calendar_var,
                         command=self.on_calendar).grid(row=1, column=3, columnspan=2, sticky="w", padx=(20, 0),
                                                        pady=(6, 0))
@@ -1549,6 +1565,15 @@ class App:
         if self.worker is not None:
             self.worker.request_options(primary=primary)
         self._save(primary=primary)
+
+    def on_refresh(self) -> None:
+        minutes = refresh_minutes(self.refresh_var.get())
+        if minutes is None or minutes == self.opts["refresh_min"]:
+            return
+        self.opts["refresh_min"] = minutes
+        if self.worker is not None:
+            self.worker.request_options(refresh_min=minutes)
+        self._save(refresh_min=minutes)
 
     def on_autostart(self) -> None:
         on = bool(self.autostart_var.get())
