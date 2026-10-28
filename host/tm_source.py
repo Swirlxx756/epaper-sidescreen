@@ -176,12 +176,12 @@ def _antigravity(windows: list) -> tuple[list[QuotaItem], list[QuotaText]]:
         elif "gemini" in low and left is not None:
             gemini[which] = QuotaItem(which, left, rst)
     items = [gemini[k] for k in ("5h", "Wk") if k in gemini]
-    txt = []
+    txt = []  # 顺序：Argon 在前（靠左），C/G 在后（固件把最后一段贴右边缘）
+    if argon:
+        txt.append(QuotaText(argon[0], (argon[1],), (argon[2],)))
     if cg:
         pair = [cg.get("5h", (None, None)), cg.get("Wk", (None, None))]
         txt.append(QuotaText("C/G", tuple(x[0] for x in pair), tuple(x[1] for x in pair)))
-    if argon:
-        txt.append(QuotaText(argon[0], (argon[1],), (argon[2],)))
     return items, txt
 
 

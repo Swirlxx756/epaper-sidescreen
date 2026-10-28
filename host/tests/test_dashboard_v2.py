@@ -112,7 +112,7 @@ class QuotaTests(unittest.TestCase):
                 {"l": "5h", "left": 53, "rst": "2h46m"}, {"l": "Wk", "left": 93, "rst": "6d21h"}]},
             {"n": "Antigrav", "plan": "Pro",
              "i": [{"l": "5h", "left": 100, "rst": "4h59m"}, {"l": "Wk", "left": 97, "rst": "1d21h"}],
-             "txt": [{"s": "C/G 72%/64%"}, {"s": "4 Argon 0%", "w": 1}]},
+             "txt": [{"s": "4 Argon 0%", "w": 1}, {"s": "C/G 72%/64%"}]},
             {"n": "DeepSeek", "plan": "PAYG", "bal": "¥38.66", "txt": [{"s": "Today ¥7.42"}]}]})
 
     def antigravity(self, windows, now=NOW):
@@ -138,7 +138,7 @@ class QuotaTests(unittest.TestCase):
         entry = self.antigravity([   # Argon 周窗口的重置时刻（09:05）已过，Claude/GPT 的还没到
             {"kind": "weekly", "label": "Gemini 4 Argon weekly", "usedPercent": 100, "resetsAt": "2026-10-28T09:05:00.000Z"},
             {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 50, "resetsAt": "2026-10-28T12:00:00.000Z"}])
-        self.assertEqual(entry["txt"], [{"s": "C/G --/50%"}, {"s": "4 Argon --"}])
+        self.assertEqual(entry["txt"], [{"s": "4 Argon --"}, {"s": "C/G --/50%"}])
 
     def test_reset_time_passed_means_unknown_not_full(self):
         snap = snapshot()

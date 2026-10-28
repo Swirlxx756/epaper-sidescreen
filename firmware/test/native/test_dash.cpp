@@ -791,6 +791,100 @@ static void test_diffuse() {
   CHECK(sizeof(int16_t) * 2 * 2 * (MAXW + 2) < 2000);
 }
 
+static void test_dashed_and_trend() {
+  printf("dashed outline / split trend axis\n");
+  // Dashed outline: all four corners are black for every size, and it is a dashed (not solid) line.
+  bool corners = true, dashed = true;
+  for (int w = 3; w <= 16; w++)
+    for (int h = 3; h <= 16; h++) {
+      Gfx g;
+      dither::dashedRect(g, 10, 10, w, h, 0);
+      if (!(g.ink[10][10] && g.ink[10][10 + w - 1] && g.ink[10 + h - 1][10] && g.ink[10 + h - 1][10 + w - 1])) corners = false;
+      int top = 0;
+      for (int x = 0; x < w; x++) top += g.ink[10][10 + x];
+      if (w >= 6 && (top >= w || top < (w + 1) / 2 - 1)) dashed = false;
+      for (int y = 1; y < h - 1; y++)  // inside is empty
+        for (int x = 1; x < w - 1; x++)
+          if (g.ink[10 + y][10 + x]) dashed = false;
+    }
+  CHECK(corners);
+  CHECK(dashed);
+  // Sizes used on screen: 8 .. 13 px cells.
+  for (int side = 6; side <= 13; side++) {
+    Gfx g;
+    dither::dashedRect(g, 0, 0, side, side, 0);
+    CHECK(g.ink[0][0] && g.ink[0][side - 1] && g.ink[side - 1][0] && g.ink[side - 1][side - 1]);
+  }
+  CHECK(dither::dashOn(0, 10) && dither::dashOn(9, 10) && !dither::dashOn(1, 10) && !dither::dashOn(10, 10));
+
+  // Split time axis: 101 days -> 15 knots on the left half (earlier 86 days averaged), 15 on the right half.
+  uint8_t t[HEAT_MAX];
+  for (int i = 0; i < HEAT_MAX; i++) t[i] = UNKNOWN;
+  for (int i = 86; i < 101; i++) t[i] = (uint8_t)(i - 86 + 40);  // last 15 days: 40..54
+  float x[2 * TREND_RECENT], v[2 * TREND_RECENT];
+  int m = trendKnots(t, 101, 188, x, v);
+  CHECK(m == 30);
+  CHECK(x[0] == 0.0f);                                  // curve starts at the left edge
+  CHECK(x[15] == 94.0f);                                // the last 15 days start at the middle
+  CHECK(x[29] == 187.0f);                               // and end at the right edge
+  bool inc = true;
+  for (int i = 1; i < m; i++) inc = inc && x[i] > x[i - 1];
+  CHECK(inc);
+  CHECK(v[0] == 0.0f && v[14] == 0.0f);                 // unknown days count as 0
+  CHECK(v[15] == 40.0f && v[29] == 54.0f && v[20] == 45.0f);  // one knot per recent day
+  // Right half spacing is uniform (one knot per day): 93 px over 14 steps.
+  CHECK(x[16] - x[15] > 6.5f && x[16] - x[15] < 6.7f);
+  // Earlier days are averaged: 86 days -> buckets of 6 -> 15 knots.
+  for (int i = 0; i < 86; i++) t[i] = (uint8_t)(i < 43 ? 10 : 30);
+  m = trendKnots(t, 101, 188, x, v);
+  CHECK(m == 30 && v[0] == 10.0f && v[14] == 30.0f);
+  // Windows of 15 days or less: every day is a knot over the full width.
+  m = trendKnots(t, 10, 188, x, v);
+  CHECK(m == 10 && x[0] == 0.0f && x[9] == 187.0f);
+  m = trendKnots(t, 15, 188, x, v);
+  CHECK(m == 15 && x[14] == 187.0f);
+  m = trendKnots(t, 16, 188, x, v);  // 1 early day + 15 recent
+  CHECK(m == 16 && x[0] == 0.0f && x[1] == 94.0f && x[15] == 187.0f);
+  // The longest supported window (112 days) still yields at most 30 knots.
+  m = trendKnots(t, 112, 188, x, v);
+  CHECK(m >= 29 && m <= 30);
+  // Single day, empty input
+  m = trendKnots(t, 1, 188, x, v);
+  CHECK(m == 1);
+  CHECK(trendKnots(t, 0, 188, x, v) == 0);
+  // All-unknown input still gives a flat curve at 0 (the chart shows NO DATA before that)
+  for (int i = 0; i < HEAT_MAX; i++) t[i] = UNKNOWN;
+  m = trendKnots(t, 101, 188, x, v);
+  bool zero = m == 30;
+  for (int i = 0; i < m; i++) zero = zero && v[i] == 0.0f;
+  CHECK(zero);
+
+  // White + red only (heat fill): no black pixels, every level; levels get darker (more red).
+  using namespace diffuse;
+  int prevRed = -1;
+  bool nb = true, mono = true;
+  for (int level = 1; level <= 5; level++) {
+    Px tg = whiteToRed(level >= 5 ? ONE : level * 51);
+    Canvas q = run(0, 0, 8, 8, true, [tg](int, int) { return tg; });
+    Canvas q2;
+    q2.x0 = 0; q2.y0 = 0; q2.w = 8; q2.h = 8;
+    diffuse::rect(0, 0, 8, 8, true, [tg](int, int) { return tg; }, [&](int px, int py, Color c) { q2.put(px, py, c); }, false);
+    if (q2.count(BLACK) != 0) nb = false;
+    int red = q2.count(RED);
+    if (red <= prevRed) mono = false;
+    prevRed = red;
+    if (level == 5 && red != 64) mono = false;  // solid red
+    (void)q;
+  }
+  CHECK(nb);
+  CHECK(mono);
+  // allowBlack = false is ignored on a B/W screen (it needs black for grey).
+  Canvas g0;
+  g0.x0 = 0; g0.y0 = 0; g0.w = 16; g0.h = 16;
+  diffuse::rect(0, 0, 16, 16, false, [](int, int) { return fractions(128, 0, 128); }, [&](int px, int py, Color c) { g0.put(px, py, c); }, false);
+  CHECK(g0.count(BLACK) > 100 && g0.count(BLACK) < 156);
+}
+
 int main() {
   test_dither();
   test_strings();
@@ -800,6 +894,7 @@ int main() {
   test_signature();
   test_geometry();
   test_diffuse();
+  test_dashed_and_trend();
   printf("\n%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

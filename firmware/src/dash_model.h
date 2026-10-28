@@ -286,6 +286,41 @@ inline int heatCellX(const HeatGeom& g, int col, int cols, int width) {
 }
 inline int heatCellY(const HeatGeom& g, int row) { return row * g.pitch; }
 
+// Trend knots on a chart `width` px wide, with a split time axis: the last
+// TREND_RECENT days take the right half (one knot per day), all earlier days
+// are averaged into at most TREND_RECENT knots in the left half. Unknown days
+// count as 0, so the curve always runs across the whole width. x[] = pixel
+// offset 0..width-1 (increasing), v[] = value 0..63. Returns the knot count
+// (at most 2 * TREND_RECENT). With n <= TREND_RECENT days all days are knots,
+// spread over the full width.
+constexpr int TREND_RECENT = 15;
+inline int trendKnots(const uint8_t* trend, int n, int width, float* x, float* v) {
+  if (n <= 0 || width < 2) return 0;
+  auto val = [&](int i) { return trend[i] == UNKNOWN ? 0.0f : (float)trend[i]; };
+  int recent = n < TREND_RECENT ? n : TREND_RECENT;
+  int early = n - recent;
+  int half = early > 0 ? width / 2 : 0;
+  int m = 0;
+  if (early > 0) {
+    int bw = (early + TREND_RECENT - 1) / TREND_RECENT;  // days per left knot
+    int nb = (early + bw - 1) / bw;
+    for (int b = 0; b < nb; b++) {
+      int d0 = b * bw, d1 = d0 + bw < early ? d0 + bw : early;
+      float sum = 0;
+      for (int i = d0; i < d1; i++) sum += val(i);
+      x[m] = (float)b * (float)half / (float)nb;  // evenly spaced, first knot at the left edge
+      v[m] = sum / (float)(d1 - d0);
+      m++;
+    }
+  }
+  for (int j = 0; j < recent; j++) {
+    x[m] = recent > 1 ? (float)half + (float)j * (float)(width - 1 - half) / (float)(recent - 1) : (float)(width - 1) / 2.0f;
+    v[m] = val(early + j);
+    m++;
+  }
+  return m;
+}
+
 struct Mouse {
   bool got = false;
   St st = ST_OK;  // ok / stale / na / off

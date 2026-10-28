@@ -54,4 +54,29 @@ void vLine(Gfx& g, int x, int y, int h, uint16_t ink) {
   fillRect(g, x, y, 1, h, 3, ink);
 }
 
+// Dashed 1 px line of length L, every other dot, counted from both ends towards
+// the middle: the first and the last dot are always on, so a dashed rectangle
+// has black corners whatever its size. (An even length gets two neighbouring
+// dots in the middle.)
+inline bool dashOn(int i, int L) {
+  if (i < 0 || i >= L) return false;
+  int d = i < L - 1 - i ? i : L - 1 - i;  // distance from the nearer end
+  return (d & 1) == 0;
+}
+
+// 1 px outline of w x h drawn with dashOn on every edge.
+template <class Gfx>
+void dashedRect(Gfx& g, int x, int y, int w, int h, uint16_t ink) {
+  for (int i = 0; i < w; i++)
+    if (dashOn(i, w)) {
+      g.drawPixel(x + i, y, ink);
+      g.drawPixel(x + i, y + h - 1, ink);
+    }
+  for (int j = 0; j < h; j++)
+    if (dashOn(j, h)) {
+      g.drawPixel(x, y + j, ink);
+      g.drawPixel(x + w - 1, y + j, ink);
+    }
+}
+
 }  // namespace dither

@@ -18,6 +18,9 @@
 // Memory: only two rows of error (two channels each) are kept, on the stack:
 // 4 * (MAXW + 2) int16 = about 1.6 KB. Wider rectangles are done in strips.
 //
+// allowBlack = false leaves only white and red (heat cells, area under the trend);
+// it is ignored when red is not available (a B/W screen needs black to make grey).
+//
 // Black / white screens: allowRed = false makes red unavailable; the target
 // is reduced to its lightness (red counts as grey RED_LIGHT) and only white
 // and black are used.
@@ -78,16 +81,17 @@ inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v
 // coordinates); put(x, y, Color) is called once for each pixel that is not
 // skipped. Nothing outside the rectangle is touched.
 template <class TargetFn, class PutFn>
-void rect(int x0, int y0, int w, int h, bool allowRed, TargetFn target, PutFn put) {
+void rect(int x0, int y0, int w, int h, bool allowRed, TargetFn target, PutFn put, bool allowBlack = true) {
   if (w <= 0 || h <= 0) return;
   if (w > MAXW) {  // strips: the error does not carry across a strip edge
-    for (int sx = 0; sx < w; sx += MAXW) rect(x0 + sx, y0, (w - sx > MAXW) ? MAXW : (w - sx), h, allowRed, target, put);
+    for (int sx = 0; sx < w; sx += MAXW) rect(x0 + sx, y0, (w - sx > MAXW) ? MAXW : (w - sx), h, allowRed, target, put, allowBlack);
     return;
   }
   // err[row][channel][x + 1]; row 0 = current, row 1 = next.
   int16_t err[2][2][MAXW + 2];
   memset(err, 0, sizeof(err));
   int cur = 0;
+  const bool useBlack = allowBlack || !allowRed;
 
   for (int y = 0; y < h; y++) {
     const int nxt = cur ^ 1;
@@ -112,8 +116,12 @@ void rect(int x0, int y0, int w, int h, bool allowRed, TargetFn target, PutFn pu
       // Nearest palette point (squared distance in (l, r)).
       int dW = (vl - ONE) * (vl - ONE) + vr * vr;
       int dK = vl * vl + vr * vr;
-      Color c = dW <= dK ? WHITE : BLACK;
-      int best = dW <= dK ? dW : dK;
+      Color c = WHITE;
+      int best = dW;
+      if (useBlack && dK < dW) {
+        c = BLACK;
+        best = dK;
+      }
       if (allowRed) {
         int dR = (vl - RED_LIGHT) * (vl - RED_LIGHT) + (vr - ONE) * (vr - ONE);
         if (dR < best) c = RED;

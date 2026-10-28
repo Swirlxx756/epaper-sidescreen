@@ -81,8 +81,8 @@ class SnapshotTests(unittest.TestCase):
         # Gemini 5h 100% / 周 96.8% 各一条（不再合并）；Claude/GPT 5h 71.7% / 周 63.6%；Argon 周 0%
         self.assertEqual(items(p), [("5h", 100), ("Wk", 97)])
         self.assertEqual(p.items[0].resets_at, datetime(2026, 10, 28, 14, 9, tzinfo=timezone.utc))
-        self.assertEqual([(t.name, t.lefts) for t in p.txt], [("C/G", (72, 64)), ("4 Argon", (0,))])
-        self.assertEqual(p.txt[0].resets[1], datetime(2026, 10, 30, 6, 14, 46, tzinfo=timezone.utc))
+        self.assertEqual([(t.name, t.lefts) for t in p.txt], [("4 Argon", (0,)), ("C/G", (72, 64))])
+        self.assertEqual(p.txt[1].resets[1], datetime(2026, 10, 30, 6, 14, 46, tzinfo=timezone.utc))
 
     def test_antigravity_tolerates_missing_groups_and_windows(self):
         dev = self.raw["devices"]["dev-a"]
