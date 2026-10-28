@@ -34,6 +34,7 @@
 #endif
 
 static void (*s_poll)() = nullptr;
+static void (*s_log)(const char*) = nullptr;
 
 #if EPD_TRICOLOR
 #include "epd_tri.h"
@@ -71,7 +72,12 @@ class ArduinoTriHal : public EpdTriHal {
   void service() override {
     if (s_poll) s_poll();
   }
-  void log(const char* line) override { Serial.println(line); }
+  void log(const char* line) override {
+    if (s_log)
+      s_log(line);
+    else
+      Serial.println(line);
+  }
 };
 
 static TriCanvas display;
@@ -316,8 +322,9 @@ static void drawCalibration() {
 namespace ui {
 
 #if EPD_TRICOLOR
-void begin(void (*pollFn)()) {
+void begin(void (*pollFn)(), void (*logFn)(const char*)) {
   s_poll = pollFn;
+  s_log = logFn;
   epd.begin();  // AUTO: reset + 0x2F read-back on DIN; logs DIAG lines
   display.setRotation(EPD_ROTATION);
   display.setTextWrap(false);
@@ -351,8 +358,9 @@ static void busyTrampoline(const void*) {
   delay(1);
 }
 
-void begin(void (*pollFn)()) {
+void begin(void (*pollFn)(), void (*logFn)(const char*)) {
   s_poll = pollFn;
+  s_log = logFn;
   // Remap the default SPI bus onto the panel pins; GxEPD2's own SPI.begin()
   // is then a no-op because the bus is already initialised.
   SPI.end();

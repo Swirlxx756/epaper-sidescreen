@@ -217,6 +217,17 @@ def format_wifi_status(st: dict | None) -> str:
     return WIFI_ST_CN.get(state, str(state))
 
 
+def format_screen(connected: bool, fault: str | None, last_refresh: datetime | None) -> tuple[str, bool]:
+    """屏幕状态那一行 -> (文字, 是否故障)。刷新记录来自板子的 DIAG 行（固件 1.3.1 起 WiFi 上也有）。"""
+    if not connected:
+        return "屏幕：—", False
+    if fault:
+        return "屏幕：驱动故障，已停止刷新 —— 请按板子上的 EN（RST）复位键", True
+    if last_refresh is not None:
+        return "屏幕：上次刷新完成 " + _hhmm_ts(last_refresh), False
+    return "屏幕：还没收到刷新记录（每次刷新至少间隔 3 分钟）", False
+
+
 def cmd_error_text(err: str) -> str:
     return CMD_ERR_CN.get(err, f"板子返回错误：{err}")
 
@@ -314,7 +325,9 @@ class HostWorker(threading.Thread):
       ("link", transport, proto) 连接形态变了：transport = serial | tcp（没连上时 None），proto = v1 | v2 | None
       ("wifi", kind, data)      板子在 USB 串口上发来 `WIFI {json}`：kind = status | scan
       ("cmd", tag, result)      request_command 的结果：{"ok","err","scan","status"}
-      ("done",)                 线程结束（串口和鼠标读取都已关闭）
+      ("fault", line | None)    本次连接上板子报的屏幕驱动故障（DIAG 行），变化时才发
+      ("refreshed", ts)         板子报告一次整屏刷新完成（DIAG epd refresh done）
+      ("done",)               线程结束（串口和鼠标读取都已关闭）
     request_options / request_reset / request_command 只记下请求并唤醒循环，真正的修改在工作线程里、
     两次推送之间做，所以不会和正在进行的 push_v2 抢 pusher / link 状态；一条命令最多占用
     它自己的 timeout（扫描约 10 秒）。命令内容（含 WiFi 密码）不写日志。
@@ -340,6 +353,7 @@ class HostWorker(threading.Thread):
         self._commands: list[tuple[str, dict, float]] = []
         self._status: tuple[str, str] | None = None
         self._link_info: tuple | None = None
+        self._fault: str | None = None
 
     # -- 界面线程调用 ------------------------------------------------------
     def request_options(self, **opts) -> None:
@@ -378,6 +392,15 @@ class HostWorker(threading.Thread):
 
     def _on_wifi(self, kind: str, data: dict) -> None:   # 读线程调用；队列线程安全
         self.events.put(("wifi", kind, data))
+
+    def _on_diag(self, kind: str, _line: str) -> None:   # 读线程调用；故障状态由循环从 link 读，见 _emit_fault
+        if kind == "refresh":
+            self.events.put(("refreshed", datetime.now()))
+
+    def _emit_fault(self, fault: str | None) -> None:
+        if self._fault != fault:
+            self._fault = fault
+            self.events.put(("fault", fault))
 
     def _run_commands(self, link) -> None:
         with self._lock:
@@ -423,6 +446,7 @@ class HostWorker(threading.Thread):
             link = self._link_factory(self.port, int(cfg["baud"]), float(cfg["handshake_timeout"]),
                                       float(cfg["response_timeout"]))
             link.on_wifi = self._on_wifi
+            link.on_diag = self._on_diag
             tcp = host.is_tcp_port(self.port)
             retry = max(5.0, float(cfg["reconnect_interval"]))
             next_retry, session, probed = 0.0, None, False
@@ -440,6 +464,7 @@ class HostWorker(threading.Thread):
                         link.wait_handshake(2.0)   # READY / OK 先到，免得第一轮还不知道 v1 还是 v2
                 if not link.connected:
                     self._emit_link(None, None)
+                    self._emit_fault(None)
                     self._emit_status("error", f"无法连接 {self.port}，稍后重试（详见日志）" if tcp
                                       else f"无法打开串口 {self.port or '(自动检测)'}，稍后重试（详见日志）")
                 else:
@@ -448,6 +473,8 @@ class HostWorker(threading.Thread):
                         pusher.reset()
                     proto = link.negotiate()
                     self._emit_link(getattr(link, "transport", "serial"), proto)
+                    # link.connect() 清掉旧连接的故障，所以这里读到的只属于本次连接
+                    self._emit_fault(getattr(link, "display_fault", None))
                     if proto == "v2":
                         self._emit_status("v2", "已连接 v2")
                         if not probed and not tcp:
@@ -695,6 +722,8 @@ class App:
         self.link_info: tuple = (None, None)     # (transport, proto) of the live connection
         self.wifi_status: dict | None = None     # last `WIFI status` of the board (USB serial only)
         self.wifi_note = ""                      # e.g. firmware too old for WiFi
+        self.display_fault: str | None = None    # board's display-fault DIAG line on this connection
+        self.last_refresh: datetime | None = None  # last "refresh done" the board reported
         self._connected_addr = ""
         self._found: list[dict] = []
         self._addr_map: dict[str, str] = {}
@@ -777,6 +806,9 @@ class App:
         ttk.Label(conn, textvariable=self.wifi_var).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.wifi_btn = ttk.Button(conn, text="配网…", width=8, command=self.open_wifi_dialog)
         self.wifi_btn.grid(row=3, column=3, padx=(8, 0), pady=(4, 0))
+        self.screen_var = tk.StringVar()
+        self.screen_label = ttk.Label(conn, textvariable=self.screen_var)
+        self.screen_label.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
         conn.columnconfigure(1, weight=1)
 
         sets = ttk.LabelFrame(outer, text="显示设置", padding=8)
@@ -954,7 +986,13 @@ class App:
             return self.wifi_note
         return format_wifi_status(self.wifi_status) if self.wifi_status else "读取中…"
 
+    def _update_screen_ui(self) -> None:
+        text, bad = format_screen(self.link_info[0] is not None, self.display_fault, self.last_refresh)
+        self.screen_var.set(text)
+        self.screen_label.configure(foreground=STATE_STYLE["error"][0] if bad else "")
+
     def _update_wifi_ui(self) -> None:
+        self._update_screen_ui()
         self.wifi_var.set("板子 WiFi：" + self.wifi_text())
         self.wifi_btn.configure(state="normal" if self.can_provision() else "disabled")
         if self.wifi_dialog is not None:
@@ -1116,6 +1154,12 @@ class App:
                     self._on_auto_status(ev[2])
                 elif self.wifi_dialog is not None:
                     self.wifi_dialog.handle(ev)
+            elif ev[0] == "fault":
+                self.display_fault = ev[1]
+                self._update_screen_ui()
+            elif ev[0] == "refreshed":
+                self.last_refresh = ev[1]
+                self._update_screen_ui()
             elif ev[0] == "found":
                 self._on_found(ev[1])
             elif ev[0] == "found_error":
@@ -1123,6 +1167,7 @@ class App:
             elif ev[0] == "done":
                 self.worker = None
                 self.link_info, self.wifi_status, self.wifi_note = (None, None), None, ""
+                self.display_fault = self.last_refresh = None
                 self.conn_btn.configure(state="normal", text="连接")
                 self._lock_inputs(False)
                 self._show_transport()

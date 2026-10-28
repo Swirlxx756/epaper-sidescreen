@@ -18,7 +18,7 @@ import dashboard_v2 as dv
 import epaper_host as host
 import gui
 from test_dashboard_v2 import NOW, FakeMouse, FakeTm, V2Serial, reading, snapshot
-from test_wifi import SECRET, FakeBoard, WifiSerial
+from test_wifi import FAULT_LINES, REFRESH_LINE, SECRET, FakeBoard, WifiSerial
 
 READY_V2 = b"READY epaper-sidescreen v2 GDEY042T81 400x300\n"
 READY_V1 = b"READY epaper-sidescreen v1 WS42TRI 400x300\n"
@@ -328,6 +328,15 @@ class WifiHelperTests(unittest.TestCase):
         self.assertIn("超时", gui.cmd_error_text("timeout"))
         self.assertIn("bad_field ssid", gui.cmd_error_text("bad_field ssid"))
 
+    def test_format_screen(self):
+        f = gui.format_screen
+        self.assertEqual(f(False, "DIAG display stopped", None), ("屏幕：—", False))
+        text, bad = f(True, "DIAG display stopped", datetime(2026, 10, 29, 23, 48, 5))
+        self.assertTrue(bad)
+        self.assertIn("EN（RST）复位键", text)
+        self.assertEqual(f(True, None, datetime(2026, 10, 29, 23, 48, 5)), ("屏幕：上次刷新完成 23:48:05", False))
+        self.assertIn("还没收到刷新记录", f(True, None, None)[0])
+
 
 class WorkerWifiTests(unittest.TestCase):
     """HostWorker 的 WiFi 部分：USB 串口上的命令流、WIFI 行事件、tcp 会话。"""
@@ -465,6 +474,19 @@ class WorkerWifiTests(unittest.TestCase):
         events = drain_until(self.events, lambda ev: any(e[:2] == ("status", "error") for e in ev), timeout=10)
         err = next(e for e in events if e[:2] == ("status", "error"))
         self.assertIn("无法连接 tcp://127.0.0.1", err[2])
+
+    def test_tcp_fault_and_refresh_lines_become_events(self):
+        board = FakeBoard(ready=READY_V2 + FAULT_LINES + REFRESH_LINE.encode() + b"\n")
+        self.addCleanup(board.close)
+        self.start(port=board.url, real_serial=True)
+        events = drain_until(self.events, lambda ev: any(e[0] == "fault" for e in ev)
+                             and any(e[0] == "refreshed" for e in ev), timeout=10)
+        fault = next(e for e in events if e[0] == "fault")
+        self.assertIn("display stopped", fault[1])
+        self.assertIsInstance(next(e for e in events if e[0] == "refreshed")[1], datetime)
+        board.drop_clients()        # 板子重启：连接断开，故障随连接清掉
+        events = drain_until(self.events, lambda ev: ("fault", None) in ev, timeout=10)
+        self.assertIn(("fault", None), events)
 
 
 class FakeWorker:
@@ -683,6 +705,25 @@ class AppTests(unittest.TestCase):
         self.pump(lambda: app.worker is None)
         self.assertEqual(app.wifi_var.get(), "板子 WiFi：—")
         self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
+
+    def test_screen_line_shows_fault_in_red_and_last_refresh(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50")
+        self.assertEqual(app.screen_var.get(), "屏幕：—")
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        self.assertIn("还没收到刷新记录", app.screen_var.get())
+        self.feed(("refreshed", datetime(2026, 10, 29, 23, 48, 5)))
+        self.assertEqual(app.screen_var.get(), "屏幕：上次刷新完成 23:48:05")
+        self.feed(("fault", "DIAG display stopped (driver fault); reboot to retry"))
+        self.assertIn("复位键", app.screen_var.get())
+        self.assertEqual(str(app.screen_label.cget("foreground")), gui.STATE_STYLE["error"][0])
+        self.feed(("fault", None))
+        self.assertEqual(app.screen_var.get(), "屏幕：上次刷新完成 23:48:05")
+        self.assertEqual(str(app.screen_label.cget("foreground")), "")
+        app.toggle_connection()
+        self.pump(lambda: app.worker is None)
+        self.assertEqual(app.screen_var.get(), "屏幕：—")
+        self.assertIsNone(app.last_refresh)
 
     def open_dialog(self):
         app = self.make(port="COM_TEST")

@@ -20,6 +20,18 @@ static uint32_t lastMsgMs = 0;  // 0 = nothing received yet
 static RefreshScheduler<ViewState, String> sched;
 static bool faultReported = false;
 static char readyLine[96];  // "READY <name> <proto> <panel> <w>x<h>", sent on boot and to each TCP client
+static char faultLine[160];  // last "DIAG epd fault ..." line, replayed to each new TCP client
+static const char STOPPED_LINE[] = "DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry";
+
+// Diagnostic line: USB serial always, and the TCP client if one is connected
+// (a board on a charger has no USB host, so faults must reach the WiFi host too).
+static void diag(const char* line) {
+  Serial.println(line);
+  if (strncmp(line, "DIAG epd fault", 14) == 0) strlcpy(faultLine, line, sizeof(faultLine));
+#if ENABLE_WIFI
+  net::sendLine(line);
+#endif
+}
 
 // ---------------------------------------------------------------------
 // Protocol: parsing lives in protocol.cpp (no Serial there, so every
@@ -45,7 +57,7 @@ static Print& sinkFor(Transport t) {
 static void resetSettings(bool announce) {
   settings::resetAll(millis());
   net::disconnect();
-  if (announce) Serial.println("DIAG settings cleared");
+  if (announce) diag("DIAG settings cleared");
 }
 
 static void runCommand(Transport t, const HandleResult& r, Print& out) {
@@ -151,6 +163,13 @@ static void pollSerial() {
 static void onNetStatus() { net::printStatus(Serial); }  // unsolicited, USB only
 static void onTcpLine(const char* line, size_t len, bool tooLong) { handleInput(TR_TCP, line, len, tooLong); }
 
+// A host that connects after the fault still has to learn about it.
+static void onTcpClient() {
+  if (!ui::faulted()) return;
+  if (faultLine[0]) net::client().println(faultLine);
+  net::client().println(STOPPED_LINE);
+}
+
 // BOOT button (GPIO0) held RESET_HOLD_MS at runtime = factory reset. Only read
 // after boot, so flashing (BOOT held while resetting) is not affected.
 static void pollResetButton() {
@@ -194,8 +213,8 @@ static void refreshIfNeeded() {
 
   bool faulted = ui::faulted();
   if (faulted && !faultReported) {
-    // Serial keeps working (OK/ERR unchanged); only the display stops.
-    Serial.println("DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry");
+    // Serial / TCP keep working (OK/ERR unchanged); only the display stops.
+    diag(STOPPED_LINE);
     faultReported = true;
   }
 
@@ -229,7 +248,7 @@ void setup() {
   } else {
     sched.policy = {false, MIN_REFRESH_MS, FULL_REFRESH_EVERY, FULL_REFRESH_MS, 0};
   }
-  ui::begin(pollAll);
+  ui::begin(pollAll, diag);
 #if EPD_PANEL == PANEL_WS42_TRI
   // Tells the production build (test_pattern=0) from the calibration build.
   Serial.printf("DIAG fw version=%s test_pattern=%d\n", FW_VERSION, EPD_TRI_TEST_PATTERN);
@@ -245,6 +264,7 @@ void setup() {
   h.onStatus = onNetStatus;
   h.onLine = onTcpLine;
   h.ready = readyLine;
+  h.onClient = onTcpClient;
   net::begin(h);
   char ssid[PROTO_SSID_MAX + 1], pass[PROTO_PASS_MAX + 1];
   if (settings::loadWifi(ssid, pass)) net::connect(ssid, pass);

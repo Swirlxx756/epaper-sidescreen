@@ -99,6 +99,7 @@ v2 消息与 v1 一样回 `OK` / `ERR <原因>`。`READY` 行改为 `READY epape
 - 客户端连上后，板子先发一行 `READY epaper-sidescreen v2 <panel> <宽>x<高>`，之后一行 JSON 进、一行 `OK` / `ERR <原因>` 出，和串口一样。
 - 上位机的端口写法：`tcp://<IP 或主机名>[:端口]`（端口默认 7330）。串口仍写 `COM3`。
 - 任何传输上收到的有效消息都算"在线"（`OFFLINE_TIMEOUT_MS` 不变）。
+- 固件 1.3.1 起，`DIAG ...` 诊断行除了 USB 串口，也发给当前 TCP 客户端（刷新完成 `DIAG epd refresh done ...`、驱动故障 `DIAG epd fault ...` / `DIAG display stopped ...` 等）。屏幕已故障时，新连上的客户端在 `READY` 之后马上收到这两行。故障后板子照常回 `OK`，只是不再刷新，要按 EN 复位键重启。
 
 ### 发现（UDP 7331）
 

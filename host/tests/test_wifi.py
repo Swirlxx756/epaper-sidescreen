@@ -337,6 +337,69 @@ class WifiLineTests(WifiLinkCase):
         self.assertIsNone(self.link.wifi_status)
 
 
+FAULT_LINES = (b"DIAG epd fault busy_timeout stage=refresh waited_ms=45000 path=v2_old; refresh stopped until reboot\n"
+               b"DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry\n")
+REFRESH_LINE = "DIAG epd refresh done path=v2_old busy_ms=22140 total_ms=23078"
+
+
+class DiagLineTests(WifiLinkCase):
+    def test_diag_kind(self):
+        for line, kind in (("DIAG epd fault busy_timeout stage=refresh", "fault"),
+                           ("DIAG display stopped (driver fault); reboot to retry", "fault"),
+                           (REFRESH_LINE, "refresh"),
+                           ("DIAG epd warn refresh_fast busy_ms=3", "warn"),
+                           ("DIAG epd planes path=v2_old black_cmd=0x10", "info"),
+                           ("DIAG settings cleared", "info")):
+            with self.subTest(line=line):
+                self.assertEqual(host.diag_kind(line), kind)
+
+    def test_fault_sets_display_fault_logs_error_and_calls_listener(self):
+        seen = []
+        self.link.on_diag = lambda kind, line: seen.append(kind)
+        line = FAULT_LINES.split(b"\n")[0].decode()
+        with self.assertLogs(host.log, level="ERROR") as logs:
+            self.link._line(line)
+        self.assertEqual(self.link.display_fault, line)
+        self.assertIn("press EN/reset", logs.output[0])
+        self.assertEqual(seen, ["fault"])
+
+    def test_refresh_line_is_info_not_unrecognized_and_not_an_ack(self):
+        seen = []
+        self.link.on_diag = lambda kind, line: seen.append((kind, line))
+        before = self.link.ack_count
+        with self.assertLogs(host.log, level="INFO") as logs:
+            self.link._line(REFRESH_LINE)
+        self.assertEqual([r.levelno for r in logs.records], [logging.INFO])
+        self.assertNotIn("unrecognized", logs.output[0])
+        self.assertEqual(seen, [("refresh", REFRESH_LINE)])
+        self.assertIsNone(self.link.display_fault)
+        self.assertEqual(self.link.ack_count, before)
+
+    def test_listener_exception_does_not_kill_reader(self):
+        self.link.on_diag = lambda kind, line: 1 / 0
+        with self.assertLogs(host.log, level="WARNING"):
+            self.link._line(REFRESH_LINE)
+        self.assertTrue(self.link.connected)
+
+    def test_new_connection_forgets_fault(self):
+        self.link._line("DIAG display stopped (driver fault); reboot to retry")
+        self.assertIsNotNone(self.link.display_fault)
+        self.assertTrue(self.link.connect())
+        self.assertIsNone(self.link.display_fault)
+
+
+class TcpDiagTests(unittest.TestCase):
+    def test_fault_replayed_after_ready_over_tcp(self):
+        board = FakeBoard(ready=READY_V2 + FAULT_LINES)
+        self.addCleanup(board.close)
+        link = host.Link(board.url, 115200, 120, 180)
+        self.addCleanup(link.close)
+        with self.assertLogs(host.log, level="INFO"):
+            self.assertTrue(link.connect())
+            eventually(lambda: link.display_fault and "display stopped" in link.display_fault)
+        self.assertEqual(link.negotiate(), "v2")    # the board still acks; only the panel stopped
+
+
 class CommandTests(WifiLinkCase):
     def test_ok_with_scan_result(self):
         res = self.link.command({"v": 2, "type": "wifi_scan"}, 3)

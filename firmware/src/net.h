@@ -21,6 +21,7 @@ struct Handlers {
   void (*onStatus)();  // the public state (or IP) changed
   void (*onLine)(const char* line, size_t len, bool tooLong);  // one TCP line, without '\n'
   const char* ready;   // sent to every new TCP client
+  void (*onClient)();  // a new TCP client got `ready`; may write to client() (e.g. a standing fault)
 };
 
 void begin(const Handlers& h);
@@ -43,8 +44,10 @@ void printStatus(Print& out);
 // "WIFI {"type":"scan","nets":[...]}" + newline. Blocks 2-4 s. False if the scan failed.
 bool printScan(Print& out);
 
-// The current TCP client; only meaningful inside Handlers::onLine.
+// The current TCP client; only meaningful inside Handlers::onLine / onClient.
 Print& client();
+// One line + newline to the TCP client, if one is connected (unsolicited DIAG lines).
+void sendLine(const char* line);
 
 }  // namespace net
 #endif

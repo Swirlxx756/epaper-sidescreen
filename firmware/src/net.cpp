@@ -42,6 +42,10 @@ static State publicState() { return retrying ? WST_FAILED : st; }
 State state() { return publicState(); }
 Print& client() { return cli; }
 
+void sendLine(const char* line) {
+  if (cli && cli.connected()) cli.println(line);
+}
+
 static const char* stateName(State s) {
   switch (s) {
     case WST_CONNECTING: return "connecting";
@@ -265,6 +269,7 @@ static void pollTcp() {
     lineLen = 0;
     lineTooLong = false;
     cli.println(hd.ready);
+    if (hd.onClient) hd.onClient();
   }
   if (!cli) return;
   if (!cli.connected() && cli.available() <= 0) {

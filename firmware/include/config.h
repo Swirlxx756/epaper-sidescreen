@@ -159,4 +159,5 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 //   1.2.0  dashboard v2: protocol v2 blocks + new 400x300 screen (READY says v2)
 //   1.3.0  WiFi transport (TCP 7330 + UDP discovery 7331), USB provisioning,
 //          NVS persistence of WiFi credentials and the last dashboard
-#define FW_VERSION "1.3.0"
+//   1.3.1  DIAG lines (display faults, refresh done) also go to the TCP client
+#define FW_VERSION "1.3.1"

@@ -41,7 +41,7 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.3.0，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.3.1，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
 | `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
@@ -226,7 +226,7 @@ pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 
 烧录时用 `--upload-port COMx` 指定唯一的目标端口；端口号每次以 `python host/epaper_host.py --list-ports` 当场列出的为准，不要沿用旧记录里的 COM 号。
 
-上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.3.0 test_pattern=0`，然后是 `READY epaper-sidescreen v2 WS42TRI 400x300`（协议字段 `v1` 改为 `v2`，其余格式没变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
+上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.3.1 test_pattern=0`，然后是 `READY epaper-sidescreen v2 WS42TRI 400x300`（协议字段 `v1` 改为 `v2`，其余格式没变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
 
 ### 9.2 驱动路径（`EPD_TRI_PROFILE`）
 
@@ -281,7 +281,7 @@ build_flags =
 诊断行都以 `DIAG ` 开头，和 `OK`/`ERR`/`READY` 互不干扰（电脑端会忽略不认识的行），已有消息的字段和含义都没有改。
 
 ```
-DIAG fw version=1.3.0 test_pattern=0
+DIAG fw version=1.3.1 test_pattern=0
 DIAG epd probe cmd=0x2F reads=0x01,0x01,0x01 rule=0x01->v2_new,else->v2_old basis=read_0x01
 DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback note=0xFF_same_as_undriven_DIN
 DIAG epd config profile=auto_v2 path=v2_new ry_invert=1 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000

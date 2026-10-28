@@ -4,8 +4,9 @@
 namespace ui {
 
 // Set up SPI + panel. `pollFn` is called repeatedly while the panel is busy
-// refreshing so serial input keeps being consumed (must not draw).
-void begin(void (*pollFn)());
+// refreshing so serial input keeps being consumed (must not draw). `logFn`
+// gets each driver DIAG line (no newline); nullptr = USB serial only.
+void begin(void (*pollFn)(), void (*logFn)(const char* line) = nullptr);
 
 const char* panelName();
 int width();

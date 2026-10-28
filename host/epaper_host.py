@@ -616,6 +616,17 @@ def parse_ready_proto(line: str) -> str | None:
     return "v2" if int(parts[2][1:]) >= 2 else "v1"
 
 
+def diag_kind(line: str) -> str:
+    """Firmware DIAG line -> "fault" (panel stopped until reboot) | "refresh" (a refresh finished) | "warn" | "info"."""
+    if line.startswith(("DIAG epd fault", "DIAG display stopped")):
+        return "fault"
+    if line.startswith("DIAG epd refresh done"):
+        return "refresh"
+    if line.startswith("DIAG epd warn"):
+        return "warn"
+    return "info"
+
+
 def describe_port(p) -> str:
     vid = f"{p.vid:04X}" if p.vid is not None else "----"
     pid = f"{p.pid:04X}" if p.pid is not None else "----"
@@ -684,6 +695,8 @@ class Link:
         self.wifi_status: dict | None = None   # last `WIFI {"type":"status",...}` line (USB serial only)
         self.wifi_scan: list | None = None     # nets of the last `WIFI {"type":"scan",...}` line
         self.on_wifi = None                    # optional callback(kind, data) from the reader thread
+        self.on_diag = None                    # optional callback(kind, line) from the reader thread, see diag_kind()
+        self.display_fault: str | None = None  # firmware's display-fault DIAG line on this connection
         self._wifi_status_seq = 0
         self._wifi_scan_seq = 0
         self.baud = baud
@@ -763,6 +776,7 @@ class Link:
             self.last_err = ""
             self._next_probe = 0.0
             self.wifi_status = self.wifi_scan = None   # per connection: ask the board again
+            self.display_fault = None                  # a faulted board repeats it on every TCP connect
         if tcp:
             log.info("tcp connection opened: %s; protocol response pending; display unverified", port)
         else:
@@ -797,8 +811,27 @@ class Link:
             log.info("firmware display diagnostic (reported, not visually verified): %s", line)
         elif kind == "WIFI":
             self._wifi_line(line[4:].strip())
+        elif kind == "DIAG":
+            self._diag_line(line)
         elif line:
             log.warning("unrecognized serial line (check port/baud/firmware): %.160s", line)
+
+    def _diag_line(self, line: str) -> None:
+        kind = diag_kind(line)
+        if kind == "fault":
+            with self._state:
+                self.display_fault = line
+            log.error("board display fault, panel no longer refreshes (press EN/reset): %s", line)
+        elif kind == "warn":
+            log.warning("board: %s", line)
+        else:
+            log.info("board: %s", line)
+        callback = self.on_diag
+        if callback is not None:
+            try:
+                callback(kind, line)
+            except Exception as e:  # noqa: BLE001 - a listener must not kill the reader
+                log.warning("diag listener failed: %s", e)
 
     def _wifi_line(self, payload: str) -> None:
         """`WIFI {json}`: type "status" -> wifi_status, type "scan" -> wifi_scan. Never raises."""
