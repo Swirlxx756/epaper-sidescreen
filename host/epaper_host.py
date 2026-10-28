@@ -1091,8 +1091,10 @@ class Link:
             log.info("firmware upload done; board is rebooting")
         else:
             log.warning("firmware upload failed: %s (board keeps its old firmware)", err)
-            # unknown board state, or image bytes still in flight that the board would read as lines
-            if err == "timeout" or sent < total:
+            # Only ota_md5 / ota_end come after the board took the whole image. Anything else (timeout,
+            # ota_timeout, ota_write, ...) may leave image bytes in flight - even when we already handed them
+            # all to the socket - that the board would read as lines: reconnect.
+            if sent < total or err not in ("ota_md5", "ota_end"):
                 self._failed.set()
         return CommandResult(ok, err)
 
