@@ -92,7 +92,7 @@ P-40 在 2026-10-28 16:34–16:58 补采了一个有效刷新窗口并正常停�
 
 - 16:34:11 打开 COM3（DTR/RTS 均 False）；帧 #1 16:34:27.755 完成；等待期 p1–p5 五条不同 stats 均 `OK`；p5 在 16:36:57.772 写完、16:36:57.785 `OK`；目标帧 #2 在 16:37:28.656 开始、16:37:50.861 完成，`busy_ms=22141`、`total_ms=23079`。
 - 用户 16:57:24 文字回答 `10-28 16:36`、CPU `77`，与 p5 及目标帧一致；回答时发送者仍在运行，目标帧后没有新刷新。
-- 间隔：前一帧完成 → 目标帧 render 开始约 **180.027 s**；直接看 done→planes 是 180.901 s（多出的 0.874 s 是目标帧 `initPanel()`）；两次完成 **203.106 s**。满足 ≥180 s。
+- 间隔：前一帧完成 → 目标帧 `EpdTri::display()` 入口 `t0` 约 **180.027 s**（用 `total_ms` 反推；日志没有 render 开始或 tick 的 `now`）；直接看 done→planes 是 180.901 s（多出的 0.874 s 是 planes 前的 `initPanel()` + 两次 `sendPlane()`）；两次完成 **203.106 s**。≥180 s 由固件规则保证，日志未直接测得，只做一致性核对。
 - 16:58:31 停止发送者，`close_ok=true`，进程退出，没有后台进程；停发后的离线帧未监听。
 - 完整的载荷、TX/OK 表、精度推导、用户回答时间和停止记录见 [P-40 新报告](tricolor-update-evidence.md)。本窗口不改变上面三项 P-32 历史缺口。
 
@@ -121,7 +121,7 @@ P-40 在 2026-10-28 16:34–16:58 补采了一个有效刷新窗口并正常停�
 
 - 整体功能验收（等审核人按本文与 P-40 报告判断）。
 - **P-32 旧现场 stats 快照**仍未留存；P-40 只留存了 2026-10-28 16:34–16:37 的新窗口，不能回填 P-32 09:48/10:30 的旧事件。
-- **P-32 所有刷新间隔**仍未完全证明（09:49 无日志）；P-40 证明了一个新窗口（约 180.027 s），不能推广成“所有间隔”。
+- **P-32 所有刷新间隔**仍未完全证明（09:49 无日志）；P-40 的新窗口与 ≥180 s 规则一致（`display()` 入口 t0 反推约 180.027 s；规则由固件保证，日志未直接测得），不能推广成“所有间隔”。
 - Q3 时间与完成帧的严格对应仍是推断；P-40 与 Q3 无关。
 - 停止后的离线刷新：P-37 的 12:32:30 未观测；P-40 停发后的 16:59 左右也未监听、未观测。
 - P-40 运行期没有重新打印 `fw version`/`test_pattern`（因为不复位）；版本依据是 P-37 最后已知状态，运行期只确认了 `path=v2_old`、`ry_invert=0`。
@@ -140,7 +140,7 @@ P-40 在 2026-10-28 16:34–16:58 补采了一个有效刷新窗口并正常停�
 | **P-40 采集/发送工具** | [tools/refresh_window_capture.py](../tools/refresh_window_capture.py)，SHA-256 `C22DCCF051170E5A2E2C7A751FB278FE705553A4AE106E3385977C03AC771E67` |
 | **P-40 现场原始日志（忽略目录）** | `.venv/p40-window-20261028T163410.jsonl`，SHA-256 `B7B9B41DEA68B5F7D286A92AB6E8093539C7DA293A418B82316F0019679D656C` |
 | **P-40 可读日志** | `.venv/p40-window-20261028T163410.jsonl.log`，SHA-256 `624FEA2B3CCF47C65BFEDD3B4F846D4AC31231F0CD8E4BBAEECDB3D9E3D2C82C` |
-| **P-40 工具自检（非现场）** | `.venv/p40-tool-selftest.jsonl`，SHA-256 `D42B364A92DD8710E5A9F7E883BFA4D243A001B1236CC7783C27A6F15462EFF8` |
+| **P-40 工具自检（非现场）** | `.venv/p40-tool-selftest.jsonl`，SHA-256 `DF22092B7EB80EA65F0EC3F5A4997B3AA3C5B93BB5B92F58385DEB3C2C69D7D5`；PASS 在 `.venv/p40-tool-selftest.stdout.txt`；限制核对见 `.venv/p40-tool-selftest.check.txt` |
 | 最短日常使用、构建上传、主机启停、等待和异常 | [quickstart-42-tricolor.md](quickstart-42-tricolor.md) |
 | P-32 联调报告（历史，保留缺口） | [tricolor-production-bringup.md](tricolor-production-bringup.md) |
 | P-29 安装设置、选端口、受控联调、停止条件 | [tricolor-production-handoff.md](tricolor-production-handoff.md) |
@@ -164,3 +164,4 @@ P-40 追加（2026-10-28）：
 - 只打开 COM3 做受控收发；没有重烧、复位、上传或拔 USB；停止时关闭串口；没有留下后台进程。
 - 没有改 `firmware/`、`host/`、P-32 旧报告或历史缺口。
 - Lanes 通过当前 run 的 MCP 配置调用；只读当前 run 的配置，没有读其他工作树日志、Downloads 或独立凭据文件，也没有把令牌写入文档或评论。
+- 修订（2026-10-28）：按审核意见只改文字/表格，未重新采集；修正 `0.874 s` 的归因、`t0` 的定义，补充写入开始列和自检实际输出。
