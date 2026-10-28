@@ -104,7 +104,7 @@ python -m platformio run -d firmware -e waveshare_esp32_42tri -t upload --upload
 | 10:00:36.379 | 监听结束，共 420.2 秒；无额外刷新、无 fault | 关闭 COM3 |
 | 10:30 | 用户 Q2：选 A（OFFLINE，数据还在） | 评论 00:00 UTC |
 | 10:30:37/38 | 通过 WMI 启动 host3（脱离本次运行，父进程 WmiPrvSE） | 进程 35148；`.venv/prod-host3.log` |
-| 10:30:39 | 恢复 `planes`；10:31:01 `refresh done`，`busy_ms=22140`；`ry_color_px=720` | 距离线帧完成约 2046–2047 秒（秒级） |
+| 10:30:39 | 恢复 `planes`；10:31:01 `refresh done`，`busy_ms=22140`；`ry_color_px=720` | 距上次离线帧完成约 2046–2047 秒（秒级） |
 | 10:31 | 用户 Q3：选 A（恢复 ONLINE） | 评论 00:01 UTC |
 | 10:34:02 | 恢复后第二帧 `planes`；10:34:24 `refresh done`，`busy_ms=22142` | 距上一帧完成约 180–182 秒（秒级） |
 | 10:34:15 | 用户补答左上角时间 10:33 | 评论 00:04:15 UTC；**落在 10:34:02–10:34:24 刷新窗口内** |
