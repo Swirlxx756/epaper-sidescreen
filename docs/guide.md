@@ -5,7 +5,7 @@
 **先看你的屏幕：**
 
 - **黑白屏**（4.2 / 2.9 / 7.5 寸）：照本指南第 1 到 7 节做。
-- **4.2 寸三色屏**（黑白红或黑白黄）：三色软件和诊断已交付，但**实屏仍未通过**（截至 2026-10-28 的实测：整屏红色、没有图文，原因还在查），生产画面未验收。不要烧黑白固件。型号不明时先看 [4.2 寸三色屏当前最短指南](quickstart-42-tricolor.md)，**不需要先提供照片或型号证据**；三色固件的细节见 [`firmware/README.md`](../firmware/README.md) 第 9 节，实测记录见 [`hardware-bringup-42tri.md`](hardware-bringup-42tri.md) 和 [`tricolor-red-screen-diagnosis.md`](tricolor-red-screen-diagnosis.md)。
+- **4.2 寸三色屏**（黑白红或黑白黄）：正式固件和 Windows 主机入口已交付。2026-10-28 P-32 的用户文字反馈是 Q1 仪表盘、Q2 断线 `OFFLINE` 且数据保留、Q3 恢复 `ONLINE`；但用户只接受报告与异常交接，**不是整体功能验收通过**，三个证据缺口见 [最终交接](tricolor-final-handoff.md)。不要烧黑白固件。这台设备已确认，**不需要再查型号或交照片**；日常用法看 [4.2 寸三色屏最短指南](quickstart-42-tricolor.md)。三色固件细节见 [`firmware/README.md`](../firmware/README.md) 第 9 节，历史记录见 [`hardware-bringup-42tri.md`](hardware-bringup-42tri.md) 和 [`tricolor-red-screen-diagnosis.md`](tricolor-red-screen-diagnosis.md)。
 - 其他尺寸或颜色：本项目没有对应驱动，先不要烧录。
 
 本文命令里的 `C:\Lanes\P` 是仓库目录，换成你自己的路径。
@@ -70,9 +70,9 @@
 
 ---
 
-## 1. 确认屏幕型号
+## 1. 确认屏幕型号（本设备可跳过）
 
-先花 5 分钟确认，后面少走弯路。
+**本文这台 4.2 寸三色设备已经确认是微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（WS42TRI）。不需要再做本节核对，也不需要照片或型号证据。** 下面只用于黑白屏或其他来源的屏幕。
 
 ### 1.1 去哪里看
 
@@ -101,10 +101,10 @@
 
 | 屏幕型号 | 尺寸 | 状态 |
 |---|---|---|
-| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 有独立 env `waveshare_esp32_42tri`；软件和诊断已交付，但截至 2026-10-28 实屏整屏红无图文、生产画面未验收，见 [三色最短指南](quickstart-42-tricolor.md) |
+| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 有独立正式 env `waveshare_esp32_42tri`（1.1.0，`v2_old`/`RY_INVERT=0`/`TEST_PATTERN=0`）；P-32 用户文字：Q1 仪表盘、Q2 断线 `OFFLINE` 且数据保留、Q3 恢复 `ONLINE`；只接受报告与异常交接，不是整体验收。日常用法见 [三色最短指南](quickstart-42-tricolor.md)，证据边界见 [最终交接](tricolor-final-handoff.md) |
 | 2.9 寸 (B)、7.5 寸 (B) 等 | — | **不支持**，不要烧录 |
 
-型号不在表里，先不要烧录：先确认驱动芯片和分辨率；4.2 寸三色按 [三色最短指南](quickstart-42-tricolor.md) 继续，不需要先提供照片或型号证据。
+型号不在表里，先不要烧录：先确认驱动芯片和分辨率；4.2 寸三色按 [三色最短指南](quickstart-42-tricolor.md) 继续，**不需要先提供照片或型号证据**。这台已确认的设备不需要重新核对型号。
 
 ### 1.3 微雪驱动板的两个拨码开关（路线 A）
 
@@ -322,7 +322,7 @@ env 是 `platformio.ini` 里的一套构建配置，对应一种板子。在 VS 
 |---|---|
 | `waveshare_esp32`（默认） | 路线 A：微雪驱动板 + 黑白屏 |
 | `esp32s3` | 路线 B：ESP32-S3 |
-| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏（截至 2026-10-28 实屏仍整屏红，生产画面未验收） |
+| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏（正式 1.1.0；2026-10-28 P-32 用户文字：Q1 仪表盘、Q2 `OFFLINE` 保留数据、Q3 恢复 `ONLINE`；只接受报告与异常交接，不是整体验收） |
 
 选错 env，引脚就不对，屏幕不亮或串口没反应。
 
@@ -580,7 +580,7 @@ schtasks /Delete /TN "EpaperHost" /F
 - 两次刷新至少间隔 5 秒。
 - 开机画面是 “Waiting for host...”，收到第一条数据后切换到仪表盘并全刷一次。
 
-三色屏只做全刷，两次刷新至少隔 180 秒，规则见 `firmware/README.md` 第 9.4 节。
+三色屏只做全刷，两次刷新至少隔 180 秒（从上次刷新完成起算），规则见 `firmware/README.md` 第 9.4 节。
 
 ### 7.3 手动全刷
 
@@ -651,15 +651,17 @@ schtasks /Delete /TN "EpaperHost" /F
 
 第一次运行数据工具可能要等 1 分钟左右。
 
-### 8.5 求助时提供什么
+### 8.5 求助时提供什么（用文字，不用照片）
 
-1. 屏幕背面或排线的清晰照片（能看到型号）。
-2. 板子照片；路线 B 要能看到 8 根线两端。
+1. 屏幕现象：整屏颜色、有没有文字、第三色出现在哪里、是否闪一下后停住。
+2. 发生时间、所用 COM、板上固件 env（正式/校准/黑白）。
 3. `python epaper_host.py --list-ports` 的输出。
 4. `python epaper_host.py --dry-run --once` 的输出（token 可打码）。
 5. 电脑端完整日志（`-v` 或 `--log host.log`）。
 6. PlatformIO 编译或上传的完整报错（从第一个 `error:` 开始）。
 7. 串口监视器里发 `ping` 后看到的内容。
+
+不需要照片，也不需要重新检查硬件型号。三色屏的边界和下一步见 [最终交接](tricolor-final-handoff.md)。
 
 ---
 
@@ -703,9 +705,9 @@ schtasks /Delete /TN "EpaperHost" /F
 
 ### 9.4 已知限制
 
-- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立 env `waveshare_esp32_42tri`，但截至 2026-10-28 实屏仍整屏红无图文、生产画面未验收，见 [三色最短指南](quickstart-42-tricolor.md)；2.9 / 7.5 寸三色不支持。
+- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立正式 env `waveshare_esp32_42tri`；P-32 用户文字为 Q1 仪表盘、Q2 `OFFLINE` 保留数据、Q3 恢复 `ONLINE`，但只接受报告与异常交接，不是整体验收，三个证据缺口见 [三色最短指南](quickstart-42-tricolor.md) 和 [最终交接](tricolor-final-handoff.md)；2.9 / 7.5 寸三色不支持。
 - 屏幕标签是英文，固件没有中文字库。
-- 不是高刷屏：黑白最快 5 秒刷新一次，三色至少隔 180 秒。
+- 不是高刷屏：黑白最快 5 秒刷新一次，三色至少隔 180 秒（从上次刷新完成起算）。
 - token 依赖 tokscale 或 ccusage；GPU 依赖 `nvidia-smi`。
 - 烧录、串口监视器、电脑端程序不能同时打开同一个 COM 口。
 
