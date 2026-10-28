@@ -328,6 +328,9 @@ g++ -std=c++17 -Wall -Wextra -DARDUINO=100 -DARDUINOJSON_ENABLE_ARDUINO_STRING=0
 
 # 离线预览：编译真正的 src/dashboard_v2.cpp + Adafruit GFX + U8g2，输出 test/preview/out/*.ppm
 bash test/preview/run.sh        # 可加参数放大，如 bash test/preview/run.sh 3；再加一个或多个文件名（每行一条协议消息，例如主机 --dry-run-v2 的输出），每个文件另外画成 out/<文件名>.ppm
+
+# 只编译不画图：同时编出上位机 GUI 屏幕预览用的 test/preview/build/epaper_render.exe（见 host/README.md「编译预览渲染器」）
+bash test/preview/build.sh
 ```
 
 - `test_dash` 覆盖：抖动各档的黑点比例、档位嵌套、按绝对坐标对齐（相邻区块不出接缝）；字符串截断（UTF-8 不切半个字）、模型名 `~`、热图 / 趋势字符解码、按长度布局（1 / 4 / 29–36 / 101 / 112 天，旧的 182 天只取最后 112 天）、日历按周排（每周 7 天、按星期几对齐、只显示最后 10 周，窗口长度来自数据长度）、热图各档红 / 黑点数和按坐标对齐、日历放得下右栏、虚线描边四角为黑、趋势平滑（未知按 0、3 天滑动平均、与日历同一时间轴）、误差扩散（纯白 / 纯红 / 纯黑、只用白 + 红时不出黑、50% 灰的黑白比例、白红 / 红黑混合比例、亮度随渐变单调、黑白屏不出红、不画出矩形、跳过的像素不受影响、宽矩形分段）、日期和星期推算；`handleLine` 对 v1 / v2 各消息的解析、`bad_version` / `too_long` / `missing_field` / `bad_field` 等错误码、出错不改数据、`na` 清空区块、界面切换；内容签名（每个显示项变化都会改变，重复消息不变）。

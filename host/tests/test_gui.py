@@ -343,6 +343,161 @@ class WifiHelperTests(unittest.TestCase):
         self.assertIn("还没收到刷新记录", f(True, None, None)[0])
 
 
+FAKE_RENDER = Path(__file__).resolve().parent / "fixtures" / "fake_render.py"
+RENDER_WAIT_S = 10.0     # 等渲染子进程的上限（假渲染器起一个 Python 约 0.1 秒）
+
+
+def fake_render_cmd(record: Path, mode: str = "ok") -> list[str]:
+    return [sys.executable, str(FAKE_RENDER), "--record", str(record), "--mode", mode]
+
+
+def read_records(record: Path) -> list[dict]:
+    if not record.exists():
+        return []
+    return [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+
+
+def ppm_size(ppm: bytes) -> tuple[int, int]:
+    _magic, w, h, _max = ppm.split(maxsplit=4)[:4]
+    return int(w), int(h)
+
+
+class PreviewHelperTests(unittest.TestCase):
+    """预览的非界面部分：喂给渲染器的字节、调用约定（假渲染器子进程）、后台合并请求。"""
+
+    def setUp(self):
+        self.msgs = dv.build_all(snapshot(), reading(pct=68), NOW)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.record = Path(self.dir.name) / "record.jsonl"
+
+    def test_input_is_the_wire_bytes_in_send_order(self):
+        data = gui.preview_input(self.msgs)
+        self.assertEqual(data, b"".join(host.encode(self.msgs[k]) for k in dv.KINDS))
+        partial = gui.preview_input({"heat": self.msgs["heat"], "dash": self.msgs["dash"]})
+        self.assertEqual(partial, host.encode(self.msgs["dash"]) + host.encode(self.msgs["heat"]))
+        self.assertEqual(gui.preview_input({}), b"")
+
+    def test_too_long_message_is_skipped_like_the_pusher(self):
+        huge = {"v": 2, "type": "models", "m": [["x" * 2000, "1M", 1]]}
+        self.assertEqual(gui.preview_input({"models": huge, "dash": self.msgs["dash"]}),
+                         host.encode(self.msgs["dash"]))
+
+    def test_render_ok_feeds_stdin_and_returns_ppm(self):
+        data = gui.preview_input(self.msgs)
+        ppm, note = gui.render_preview(fake_render_cmd(self.record), data, online=True, timeout=RENDER_WAIT_S)
+        self.assertEqual(note, "")
+        self.assertEqual(ppm_size(ppm), (400, 300))
+        rec = read_records(self.record)[0]
+        self.assertEqual(rec["stdin"].encode("utf-8"), data)
+        self.assertNotIn("--offline", rec["args"])
+
+    def test_offline_flag(self):
+        gui.render_preview(fake_render_cmd(self.record), b"", online=False, timeout=RENDER_WAIT_S)
+        self.assertIn("--offline", read_records(self.record)[0]["args"])
+
+    def test_rejected_lines_still_give_an_image_with_a_note(self):
+        ppm, note = gui.render_preview(fake_render_cmd(self.record, "reject"), b"{}\n", True, RENDER_WAIT_S)
+        self.assertIsNotNone(ppm)
+        self.assertIn("固件会拒收", note)
+        self.assertIn("bad_field p", note)
+
+    def test_failure_timeout_and_missing_exe(self):
+        ppm, note = gui.render_preview(fake_render_cmd(self.record, "fail"), b"", True, RENDER_WAIT_S)
+        self.assertIsNone(ppm)
+        self.assertIn("退出码 2", note)
+        t0 = time.monotonic()
+        ppm, note = gui.render_preview(fake_render_cmd(self.record, "hang"), b"", True, timeout=1.0)
+        self.assertIsNone(ppm)
+        self.assertIn("超时", note)
+        self.assertLess(time.monotonic() - t0, RENDER_WAIT_S)
+        ppm, note = gui.render_preview([str(Path(self.dir.name) / "nope.exe")], b"", True, 1.0)
+        self.assertIsNone(ppm)
+        self.assertIn("无法运行渲染器", note)
+
+    def test_find_renderer_and_staleness(self):
+        d = Path(self.dir.name)
+        exe, src = d / gui.RENDER_EXE, d / "src"
+        self.assertIsNone(gui.find_renderer([exe]))
+        exe.write_bytes(b"x")
+        self.assertEqual(gui.find_renderer([d / "missing.exe", exe]), exe)
+        src.mkdir()
+        (src / "dashboard_v2.cpp").write_text("x")
+        (src / "main.cpp").write_text("x")
+        now = time.time()
+        import os
+        os.utime(exe, (now, now))
+        os.utime(src / "dashboard_v2.cpp", (now - 60, now - 60))
+        os.utime(src / "main.cpp", (now + 60, now + 60))          # 渲染器不编 main.cpp
+        self.assertFalse(gui.renderer_stale(exe, src))
+        os.utime(src / "dashboard_v2.cpp", (now + 60, now + 60))
+        self.assertTrue(gui.renderer_stale(exe, src))
+        self.assertFalse(gui.renderer_stale(d / "missing.exe", src))
+
+    def test_background_renderer_coalesces_and_skips_repeats(self):
+        gate, calls, events = __import__("threading").Event(), [], queue.Queue()
+
+        def render(_cmd, data, online):
+            calls.append((data, online))
+            gate.wait(RENDER_WAIT_S)
+            return b"P6 " + data, ""
+        r = gui.PreviewRenderer(["x"], events, render_fn=render)
+        self.assertTrue(r.submit(b"A", True))
+        self.assertTrue(wait_for(lambda: calls))
+        r.submit(b"B", True)                 # 第一次还在渲染：B 被 C 顶掉
+        r.submit(b"C", False)
+        gate.set()
+        got = drain_until(events, lambda ev: len(ev) >= 2, RENDER_WAIT_S)
+        self.assertEqual([e[1] for e in got], [b"P6 A", b"P6 C"])
+        self.assertEqual(calls, [(b"A", True), (b"C", False)])
+        self.assertTrue(wait_for(lambda: not r._busy))
+        self.assertFalse(r.submit(b"C", False))   # 和上一次一样，不再渲染
+        self.assertTrue(r.submit(b"C", True))
+
+    def test_failed_render_can_be_retried(self):
+        events = queue.Queue()
+        r = gui.PreviewRenderer(["x"], events, render_fn=lambda *_a: (None, "坏了"))
+        r.submit(b"A", True)
+        self.assertEqual(drain_until(events, lambda ev: ev, RENDER_WAIT_S)[0], ("preview", None, "坏了"))
+        self.assertTrue(wait_for(lambda: not r._busy))
+        self.assertTrue(r.submit(b"A", True))
+        drain_until(events, lambda ev: ev, RENDER_WAIT_S)
+
+
+class RealRendererTests(unittest.TestCase):
+    """编好的 epaper_render（firmware/test/preview/build.sh）在就测：和 preview.exe 对同样的行画出一样的图。"""
+
+    def setUp(self):
+        self.exe = gui.find_renderer()
+        if self.exe is None:
+            self.skipTest("epaper_render 没编译（firmware 目录运行 bash test/preview/build.sh）")
+        self.msgs = dv.build_all(snapshot(), reading(pct=68), NOW)
+
+    def test_renders_a_400x300_tricolour_screen(self):
+        ppm, note = gui.render_preview([str(self.exe)], gui.preview_input(self.msgs), True, RENDER_WAIT_S)
+        self.assertEqual(note, "")
+        self.assertEqual(ppm_size(ppm), (400, 300))
+        pixels = ppm[-400 * 300 * 3:]
+        colours = {pixels[i:i + 3] for i in range(0, len(pixels), 3)}
+        self.assertEqual(colours, {b"\xff\xff\xff", b"\x00\x00\x00", b"\xc8\x14\x14"})
+        offline, _ = gui.render_preview([str(self.exe)], gui.preview_input(self.msgs), False, RENDER_WAIT_S)
+        self.assertNotEqual(ppm, offline)                  # 离线图标
+
+    def test_same_image_as_the_offline_preview_tool(self):
+        preview_exe = self.exe.with_name("preview.exe")
+        if not preview_exe.is_file():
+            self.skipTest("preview.exe 没编译")
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            lines = Path(d) / "gui_lines.txt"
+            lines.write_bytes(gui.preview_input(self.msgs))
+            subprocess.run([str(preview_exe), d, "1", str(lines)], capture_output=True, timeout=60,
+                           cwd=str(gui.FIRMWARE_DIR))
+            want = (Path(d) / "gui_lines.ppm").read_bytes()
+        ppm, _ = gui.render_preview([str(self.exe)], gui.preview_input(self.msgs), True, RENDER_WAIT_S)
+        self.assertEqual(ppm, want)
+
+
 class WorkerWifiTests(unittest.TestCase):
     """HostWorker 的 WiFi 部分：USB 串口上的命令流、WIFI 行事件、tcp 会话。"""
 
@@ -597,7 +752,7 @@ class FakeWorker:
 BOARD = {"name": "epaper-sidescreen", "id": "a1b2c3", "ip": "192.168.1.50", "port": 7330, "fw": "1.3.0", "busy": False}
 
 
-class AppTests(unittest.TestCase):
+class AppTestBase(unittest.TestCase):
     """真实 tkinter 窗口（withdraw，不显示），假 worker / 假发现 / 空串口列表：不开任何串口或网络。"""
 
     def setUp(self):
@@ -621,11 +776,11 @@ class AppTests(unittest.TestCase):
         elif not hasattr(self, "app"):
             self.root.destroy()
 
-    def make(self, file_dialog=None, **cfg_extra):
+    def make(self, file_dialog=None, renderer=None, **cfg_extra):
         cfg = dict(host.DEFAULT_CONFIG, **cfg_extra)
         self.app = gui.App(self.root, cfg=cfg, config_path=self.path, ports_fn=lambda: [],
                            worker_factory=FakeWorker, discover_fn=lambda: list(self.boards),
-                           file_dialog=file_dialog)
+                           file_dialog=file_dialog, renderer=renderer)
         self.root.update()
         return self.app
 
@@ -648,6 +803,8 @@ class AppTests(unittest.TestCase):
     def read(self):
         return json.loads(self.path.read_text(encoding="utf-8"))
 
+
+class AppTests(AppTestBase):
     def test_builds_headlessly_in_serial_mode_by_default(self):
         app = self.make()
         self.assertEqual(app.transport(), "serial")
@@ -830,7 +987,7 @@ class AppTests(unittest.TestCase):
         app.cfg["ota_token"] = None
         app._update_wifi_ui()
         self.assertEqual(str(app.ota_btn.cget("state")), "disabled")         # 没配对
-        self.assertEqual(app.ota_btn.grid_info()["row"], 4)
+        self.assertEqual(app.ota_btn.grid_info()["row"], app.screen_label.grid_info()["row"])  # 和屏幕状态同一行
         self.assertEqual(app.screen_label.grid_info()["columnspan"], 3)
 
     def test_no_token_logs_a_pairing_hint_once(self):
@@ -1068,6 +1225,81 @@ class AppTests(unittest.TestCase):
         app.on_close()
         self.assertIsNone(app.wifi_dialog)
         self.assertEqual(dlg.pass_var.get(), "")
+
+
+class AppPreviewTests(AppTestBase):
+    """窗口里的屏幕预览：假渲染器子进程，等它时都有超时。"""
+
+    def setUp(self):
+        super().setUp()
+        p = patch.object(gui, "PREVIEW_DEBOUNCE_MS", 0)
+        p.start()
+        self.addCleanup(p.stop)
+        self.record = Path(self.dir.name) / "record.jsonl"
+        self.msgs = dv.build_all(snapshot(), reading(pct=68), NOW)
+
+    def push_all(self):
+        self.feed(*[("msg", k, m, datetime(2026, 10, 29, 20, 20)) for k, m in self.msgs.items()])
+
+    def test_without_renderer_shows_build_hint(self):
+        app = self.make()
+        self.assertTrue(self.pump(lambda: "build.sh" in str(app.preview_label.cget("text"))))
+        self.push_all()
+        self.assertTrue(self.pump(lambda: "build.sh" in str(app.preview_label.cget("text"))))
+        self.assertIsNone(app.preview_ppm)
+
+    def test_no_data_yet_placeholder(self):
+        app = self.make(renderer=fake_render_cmd(self.record))
+        self.assertTrue(self.pump(lambda: "还没有推送过数据" in str(app.preview_label.cget("text"))))
+        self.assertEqual(read_records(self.record), [])          # 没数据不跑渲染器
+        self.assertEqual(app._preview_img.width(), 400 * app.preview_scale)
+
+    def test_pushed_messages_are_rendered_and_follow_online_state(self):
+        app = self.make(renderer=fake_render_cmd(self.record))
+        self.feed(("link", "serial", "v2"))
+        self.push_all()
+        self.assertTrue(self.pump(lambda: app.preview_ppm is not None, RENDER_WAIT_S))
+        rec = read_records(self.record)
+        self.assertEqual(len(rec), 1)                              # 五条消息只渲染一次
+        self.assertEqual(rec[0]["stdin"].encode("utf-8"), gui.preview_input(self.msgs))
+        self.assertNotIn("--offline", rec[0]["args"])
+        self.assertEqual(str(app.preview_label.cget("text")), "")
+        self.assertEqual(app._preview_img.width(), 400 * app.preview_scale)
+        self.assertIn("按固件绘图代码渲染", app.preview_note_var.get())
+        # 断开：同样的数据，板子离线时的样子
+        self.feed(("link", None, None))
+        self.assertTrue(self.pump(lambda: len(read_records(self.record)) == 2 and
+                                  app.preview_ppm.endswith(b"\x00\x00\x00"), RENDER_WAIT_S))
+        self.assertIn("--offline", read_records(self.record)[1]["args"])
+        self.assertIn("离线", app.preview_note_var.get())
+
+    def test_render_failure_shows_reason(self):
+        app = self.make(renderer=fake_render_cmd(self.record, "fail"))
+        self.push_all()
+        self.assertTrue(self.pump(lambda: "渲染失败" in app.preview_note_var.get(), RENDER_WAIT_S))
+        self.assertIsNone(app.preview_ppm)
+
+    def test_scale_switch_zooms_and_is_saved(self):
+        app = self.make(renderer=fake_render_cmd(self.record), preview_scale=1)
+        self.assertEqual(app.preview_scale, 1)
+        self.push_all()
+        self.assertTrue(self.pump(lambda: app.preview_ppm is not None, RENDER_WAIT_S))
+        app.scale_var.set(2)
+        app.on_preview_scale()
+        self.assertEqual((app._preview_img.width(), app._preview_img.height()), (800, 600))
+        self.assertEqual(self.read()["preview_scale"], 2)
+        self.assertEqual(len(read_records(self.record)), 1)          # 缩放不用重新渲染
+
+    def test_saved_scale_is_used(self):
+        app = self.make(preview_scale=2)
+        self.assertEqual((app.preview_scale, app.scale_var.get()), (2, 2))
+
+    def test_summary_tab_marks_headings(self):
+        app = self.make()
+        self.push_all()
+        heads = app.summary.tag_ranges("h")
+        self.assertEqual(len(heads), 2 * 5)
+        self.assertEqual(app.summary.get(heads[0], heads[1]), "【Token】")
 
 
 if __name__ == "__main__":

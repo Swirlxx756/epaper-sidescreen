@@ -2,15 +2,16 @@
 """墨水屏副屏 · 上位机小窗口（tkinter）。
 
 把 epaper_host.py 的 v2 推送会话包进一个窗口：选串口或 WiFi 板子、连接 / 断开、改显示设置、
-看最近推送的数据和日志；USB 连着时还能给板子配 WiFi（配网…）。协议逻辑全部复用 epaper_host
-（Link / V2Pusher / push_v2），这里不重写。
+看最近推送的数据（墨水屏预览 + 明细）和日志；USB 连着时还能给板子配 WiFi（配网…）。协议逻辑全部复用
+epaper_host（Link / V2Pusher / push_v2），这里不重写。屏幕预览由固件自己的绘图代码离线编出的
+epaper_render.exe 画（firmware/test/preview/build.sh），所以和真屏不会走样。
 
   py -3.14 host/gui.py      # 带控制台
   pyw -3.14 host/gui.py     # 无控制台
 
 只支持 v2 固件；板子是 v1 固件时只显示状态，不推送（v1 统计请用 epaper_host.py）。
 文件分三层，前两层不依赖 tkinter，可无界面测试：
-  1. 纯函数 / 小类：配置保存、摘要格式化、日志队列
+  1. 纯函数 / 小类：配置保存、摘要格式化、预览渲染、日志队列
   2. HostWorker：后台线程里跑一个 v2 会话（等价于 main() 的 v2 循环）
   3. App / WifiDialog：窗口，只管控件和轮询队列
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -40,6 +42,8 @@ CLOSE_JOIN_S = 8.0
 COMMAND_MAX_S = 15.0    # 一条命令最多让工作线程停多久
 SCAN_TIMEOUT_S = 10.0   # 板子扫描 WiFi 约 2–4 秒
 WIFI_PROBE_S = 2.0
+PREVIEW_DEBOUNCE_MS = 500   # 一轮推送的几条消息陆续到，攒一下再渲染
+PREVIEW_TIMEOUT_S = 10.0    # 渲染一屏通常 < 0.2 秒
 
 LABELS_CN = {"TODAY": "今日", "TOTAL": "累计"}
 PRIMARY_CN = {"today": "今日", "total": "累计"}
@@ -159,6 +163,114 @@ def format_summary(msgs: dict[str, dict]) -> list[str]:
             bits.append(f"峰值 {heat['peak']}")
         lines.append("  " + " · ".join(bits))
     return lines
+
+
+# ---------------------------------------------------------------------------
+# 屏幕预览：把最近的消息喂给固件绘图代码编出的 epaper_render，拿回一张 400×300 的 PPM
+# ---------------------------------------------------------------------------
+RENDER_EXE = "epaper_render.exe" if sys.platform == "win32" else "epaper_render"
+FIRMWARE_DIR = Path(__file__).resolve().parents[1] / "firmware"
+RENDER_BUILD_CMD = "bash test/preview/build.sh"
+RENDER_MISSING_TEXT = ("预览渲染器还没编译。\n在 firmware 目录运行：\n" + RENDER_BUILD_CMD +
+                       "\n（需要 MSYS2 g++ 和 PlatformIO 下载的库，见 host/README.md）")
+# 渲染器编进去的固件源码：这些文件比 exe 新，说明预览可能和真屏不一样了
+RENDER_SOURCES = ("*.h", "dashboard_v2.cpp", "protocol.cpp")
+
+
+def renderer_candidates() -> list[Path]:
+    """先找脚本（或打包后的 exe）旁边，再找 firmware/test/preview/build/。"""
+    here = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+    return [here / RENDER_EXE, FIRMWARE_DIR / "test" / "preview" / "build" / RENDER_EXE]
+
+
+def find_renderer(candidates: list[Path] | None = None) -> Path | None:
+    return next((p for p in (candidates or renderer_candidates()) if p.is_file()), None)
+
+
+def renderer_stale(exe: Path, src_dir: Path = FIRMWARE_DIR / "src") -> bool:
+    """firmware/src 里渲染器用到的源码有比 exe 新的 -> True（该重新编译了）。读不到时当作不旧。"""
+    try:
+        built = exe.stat().st_mtime
+        return any(p.stat().st_mtime > built for pat in RENDER_SOURCES for p in src_dir.glob(pat))
+    except OSError:
+        return False
+
+
+def preview_input(msgs: dict[str, dict]) -> bytes:
+    """按发送顺序把最近的消息编成协议行，和发给板子的字节完全一样；编不出来的（超长）跳过，pusher 也不会发它。"""
+    out = []
+    for kind in dashboard_v2.KINDS:
+        if kind in msgs:
+            try:
+                out.append(host.encode(msgs[kind]))
+            except (TypeError, ValueError):
+                pass
+    return b"".join(out)
+
+
+def render_preview(cmd: list[str], data: bytes, online: bool,
+                   timeout: float = PREVIEW_TIMEOUT_S) -> tuple[bytes | None, str]:
+    """跑一次渲染器 -> (PPM 字节或 None, 提示)。约定见 firmware/test/preview/render.cpp：协议行从 stdin 进，
+    PPM 从 stdout 出；--offline 画离线图标；退出码 3 = 图照出，但有行被固件拒收（stderr 写原因）。"""
+    args = [*cmd, *([] if online else ["--offline"])]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)     # pyw 下不闪黑窗口
+    try:
+        r = subprocess.run(args, input=data, capture_output=True, timeout=timeout, creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return None, f"渲染超时（超过 {timeout:g} 秒）"
+    except OSError as e:
+        return None, f"无法运行渲染器：{e}"
+    err = r.stderr.decode("utf-8", "replace").strip()
+    if r.returncode in (0, 3) and r.stdout.startswith(b"P6"):
+        if r.returncode == 3:
+            return r.stdout, "固件会拒收其中的消息：" + (err.splitlines()[0] if err else "原因不明")
+        return r.stdout, ""
+    return None, f"渲染失败（退出码 {r.returncode}）" + (f"：{err.splitlines()[0]}" if err else "")
+
+
+class PreviewRenderer:
+    """后台渲染，不依赖 tkinter。submit() 只记下最新一份输入；同一时间最多一个渲染进程，跑完发现又有
+    新输入就再跑一次（中间的旧输入直接丢掉）。和上一次相同的输入不重复渲染。
+    结果以 ("preview", ppm 字节或 None, 提示) 放进 events。"""
+
+    def __init__(self, cmd: list[str], events: queue.Queue, render_fn=render_preview):
+        self.cmd = list(cmd)
+        self.events = events
+        self._render = render_fn
+        self._lock = threading.Lock()
+        self._want: tuple | None = None
+        self._last: tuple | None = None
+        self._busy = False
+
+    def submit(self, data: bytes, online: bool) -> bool:
+        """返回 False = 和上一次一样，没有安排渲染。"""
+        req = (data, online)
+        with self._lock:
+            if req == self._last and self._want is None:
+                return False
+            self._want = req
+            if self._busy:
+                return True
+            self._busy = True
+        threading.Thread(target=self._run, daemon=True, name="preview").start()
+        return True
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                req, self._want = self._want, None
+                if req is None:
+                    self._busy = False
+                    return
+                self._last = req
+            try:
+                ppm, note = self._render(self.cmd, *req)
+            except Exception as e:  # noqa: BLE001 - 预览坏了不能拖垮窗口
+                ppm, note = None, f"{type(e).__name__}: {e}"
+            if ppm is None:
+                with self._lock:
+                    self._last = None          # 失败了，同样的输入下次还可以再试
+            self.events.put(("preview", ppm, note))
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +692,25 @@ STATE_STYLE = {   # state -> (圆点颜色, 默认文字)
     "v1": ("#d98c00", "已连接 v1（不支持）"),
     "error": ("#cc2222", "错误"),
 }
+MUTED = "#6b6b6b"          # 次要说明文字
+HEADING = "#2b2b2b"        # 分组标题
+GAP = 10                   # 分组之间的间距
+BEZEL = "#3c3f44"          # 预览外框（像屏幕的边框）
+PREVIEW_SCALES = (1, 2)
+LOG_FONTS = ("Cascadia Mono", "Consolas")
+
+
+SCREEN_MARGIN = 80         # 任务栏 + 标题栏
+
+
+def default_preview_scale(root, height_1x: int) -> int:
+    """高分屏（约 150% 缩放起，Tk 报 143.9 DPI）且屏幕放得下时默认 2×，否则 1×。
+    height_1x = 预览按 1× 摆好时窗口要的高度；2× 再高 300 像素。"""
+    try:
+        fits = height_1x + 300 <= root.winfo_screenheight() - SCREEN_MARGIN
+        return 2 if root.winfo_fpixels("1i") >= 140 and fits else 1
+    except Exception:  # noqa: BLE001
+        return 1
 
 
 def list_serial_ports() -> list:
@@ -775,7 +906,7 @@ class WifiDialog:
 class App:
     def __init__(self, root, cfg: dict | None = None, config_path: Path | None = None,
                  ports_fn=list_serial_ports, worker_factory=HostWorker, discover_fn=discovery.discover,
-                 file_dialog=None):
+                 file_dialog=None, renderer="auto"):
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
@@ -785,6 +916,16 @@ class App:
         self._worker_factory = worker_factory
         self._discover_fn = discover_fn
         self._file_dialog = file_dialog          # (**askopenfilename 参数) -> 路径或 ""；测试里替换掉
+        # 预览渲染器命令："auto" = 找编好的 epaper_render；None = 没有（显示编译提示）；测试里传假渲染器
+        self.renderer_note = ""
+        if renderer == "auto":
+            exe = find_renderer()
+            renderer = [str(exe)] if exe else None
+            if exe and renderer_stale(exe):
+                self.renderer_note = "渲染器比固件源码旧，预览可能和真屏不同；请重新编译（" + RENDER_BUILD_CMD + "）"
+        self.preview_ppm: bytes | None = None     # 最近一次渲染结果（1×）
+        self._preview_img = None                  # PhotoImage 要留引用，否则被回收
+        self._preview_job = None
         self.ota_running = False
         self.fw_version: str | None = None       # 本次连接上板子报的固件版本
         self._pair_hint_shown = False
@@ -800,6 +941,7 @@ class App:
         self._addr_map: dict[str, str] = {}
         self._searching = False
         self.events: queue.Queue = queue.Queue()
+        self.preview = PreviewRenderer(renderer, self.events) if renderer else None
         self.msgs: dict[str, dict] = {}
         self._closing = False
         self._user_stop = False
@@ -822,7 +964,19 @@ class App:
 
         root.title("墨水屏副屏 · 上位机")
         root.minsize(620, 640)
+        scale = cfg.get("preview_scale")
+        self.preview_scale = scale if scale in PREVIEW_SCALES else 1
+        self._setup_style()
         self._build()
+        self._show_placeholder("")
+        if scale not in PREVIEW_SCALES:
+            root.update_idletasks()
+            self.preview_scale = default_preview_scale(root, root.winfo_reqheight())
+            self.scale_var.set(self.preview_scale)
+            self._show_placeholder("")
+        root.update_idletasks()
+        if root.winfo_reqheight() > root.winfo_screenheight() - SCREEN_MARGIN:
+            self._fit_window()             # 矮屏幕：一开始就把窗口限制在屏幕里
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_ports(initial=True)
         self._refresh_addr_values()
@@ -836,13 +990,31 @@ class App:
         self._poll_job = root.after(POLL_MS, self._poll)
 
     # -- 构建界面 ----------------------------------------------------------
+    def _setup_style(self) -> None:
+        """字体和 ttk 样式：分组标题加粗、次要文字灰色、日志用等宽字体。"""
+        import tkinter.font as tkfont
+        root = self.root
+        base = tkfont.nametofont("TkDefaultFont", root=root)
+        self.ui_family, size = base.actual("family"), base.actual("size")
+        self.font_bold = tkfont.Font(root=root, family=self.ui_family, size=size, weight="bold")
+        self.font_status = tkfont.Font(root=root, family=self.ui_family, size=size + 1, weight="bold")
+        self.font_text = tkfont.Font(root=root, family=self.ui_family, size=size + 1)
+        mono = next((f for f in LOG_FONTS if f in tkfont.families(root)), None)
+        self.font_mono = tkfont.Font(root=root, family=mono, size=9) if mono else \
+            tkfont.nametofont("TkFixedFont", root=root)
+        style = self.ttk.Style(root)
+        style.configure("TLabelframe.Label", font=self.font_bold, foreground=HEADING)
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Status.TLabel", font=self.font_status)
+        style.configure("TNotebook.Tab", padding=(14, 3))
+
     def _build(self) -> None:
         tk, ttk = self.tk, self.ttk
         root = self.root
-        outer = ttk.Frame(root, padding=10)
+        outer = ttk.Frame(root, padding=(12, 10, 12, 12))
         outer.pack(fill="both", expand=True)
 
-        conn = ttk.LabelFrame(outer, text="连接", padding=8)
+        conn = ttk.LabelFrame(outer, text="连接", padding=(10, 6, 10, 8))
         conn.pack(fill="x")
         ttk.Label(conn, text="方式").grid(row=0, column=0, sticky="w")
         modes = ttk.Frame(conn)
@@ -857,35 +1029,37 @@ class App:
         ttk.Label(conn, textvariable=self.addr_label_var).grid(row=1, column=0, sticky="w")
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(conn, textvariable=self.port_var, width=44)
-        self.port_box.grid(row=1, column=1, sticky="ew", padx=6)
+        self.port_box.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
         self.addr_var = tk.StringVar(value=addr_for_display(self.cfg.get("wifi_addr") or ""))
         self.addr_box = ttk.Combobox(conn, textvariable=self.addr_var, width=44)
-        self.addr_box.grid(row=1, column=1, sticky="ew", padx=6)
+        self.addr_box.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
         self.refresh_btn = ttk.Button(conn, text="刷新", width=6, command=self.refresh_ports)
         self.refresh_btn.grid(row=1, column=2)
         self.search_btn = ttk.Button(conn, text="搜索", width=6, command=self.search_boards)
         self.search_btn.grid(row=1, column=2)
         self.conn_btn = ttk.Button(conn, text="连接", width=8, command=self.toggle_connection)
-        self.conn_btn.grid(row=1, column=3, padx=(8, 0))
-        self.dot = tk.Label(conn, text="●", fg=STATE_STYLE["idle"][0], font=("TkDefaultFont", 12))
-        self.dot.grid(row=2, column=0, sticky="e")
+        self.conn_btn.grid(row=1, column=3, sticky="ew", padx=(8, 0))
+        ttk.Separator(conn).grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 4))
+        self.dot = tk.Label(conn, text="●", fg=STATE_STYLE["idle"][0], font=(self.ui_family, 13))
+        self.dot.grid(row=3, column=0, sticky="w")
         self.status_var = tk.StringVar(value=STATE_STYLE["idle"][1])
-        ttk.Label(conn, textvariable=self.status_var).grid(row=2, column=1, sticky="w", padx=6)
+        ttk.Label(conn, textvariable=self.status_var, style="Status.TLabel").grid(row=3, column=1, sticky="w", padx=6)
         self.push_var = tk.StringVar(value="上次推送 --:--:--")
-        ttk.Label(conn, textvariable=self.push_var).grid(row=2, column=2, columnspan=2, sticky="e")
+        ttk.Label(conn, textvariable=self.push_var, style="Muted.TLabel").grid(
+            row=3, column=2, columnspan=2, sticky="e")
         self.wifi_var = tk.StringVar()
-        ttk.Label(conn, textvariable=self.wifi_var).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        ttk.Label(conn, textvariable=self.wifi_var).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.wifi_btn = ttk.Button(conn, text="配网…", width=8, command=self.open_wifi_dialog)
-        self.wifi_btn.grid(row=3, column=3, padx=(8, 0), pady=(4, 0))
+        self.wifi_btn.grid(row=4, column=3, sticky="ew", padx=(8, 0), pady=(4, 0))
         self.screen_var = tk.StringVar()
         self.screen_label = ttk.Label(conn, textvariable=self.screen_var)
-        self.screen_label.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.screen_label.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
         self.ota_btn = ttk.Button(conn, text="升级固件…", command=self.start_ota)
-        self.ota_btn.grid(row=4, column=3, padx=(8, 0), pady=(4, 0))
+        self.ota_btn.grid(row=5, column=3, sticky="ew", padx=(8, 0), pady=(4, 0))
         conn.columnconfigure(1, weight=1)
 
-        sets = ttk.LabelFrame(outer, text="显示设置", padding=8)
-        sets.pack(fill="x", pady=(8, 0))
+        sets = ttk.LabelFrame(outer, text="显示设置", padding=(10, 6, 10, 8))
+        sets.pack(fill="x", pady=(GAP, 0))
         ttk.Label(sets, text="主显示").grid(row=0, column=0, sticky="w")
         self.primary_var = tk.StringVar(value=self.opts["primary"])
         for i, key in enumerate(dashboard_v2.PRIMARIES):
@@ -902,22 +1076,53 @@ class App:
         ttk.Checkbutton(sets, text="读取鼠标电量（下次连接生效）", variable=self.mouse_var,
                         command=self.on_mouse).grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
-        data = ttk.LabelFrame(outer, text="数据（最近推送）", padding=8)
-        data.pack(fill="x", pady=(8, 0))
-        self.summary = tk.Text(data, height=22, wrap="word", relief="flat", state="disabled",
-                               font="TkFixedFont", background=root.cget("background"))
-        self.summary.pack(fill="x")
+        data = ttk.LabelFrame(outer, text="数据（最近推送）", padding=(10, 6, 10, 8))
+        data.pack(fill="x", pady=(GAP, 0))
+        self.data_tabs = ttk.Notebook(data)
+        self.data_tabs.pack(fill="x")
+
+        pv = ttk.Frame(self.data_tabs, padding=(8, 10, 8, 6))
+        self.data_tabs.add(pv, text="屏幕预览")
+        bezel = tk.Frame(pv, bg=BEZEL, padx=7, pady=7)     # 深色边框衬出白色的墨水屏
+        bezel.pack()
+        self.preview_label = tk.Label(bezel, bd=0, highlightthickness=0, compound="center", justify="center",
+                                      fg=MUTED, bg="#f4f4f1", font=self.font_text, anchor="n")  # 窗口太矮时先保住上半屏
+        self.preview_label.pack()
+        row = ttk.Frame(pv)
+        row.pack(fill="x", pady=(8, 0))
+        self.scale_var = tk.IntVar(value=self.preview_scale)
+        for s in reversed(PREVIEW_SCALES):
+            ttk.Radiobutton(row, text=f"{s}×", value=s, variable=self.scale_var,
+                            command=self.on_preview_scale).pack(side="right", padx=(8, 0))
+        ttk.Label(row, text="缩放", style="Muted.TLabel").pack(side="right")
+        self.preview_note_var = tk.StringVar()
+        ttk.Label(row, textvariable=self.preview_note_var, style="Muted.TLabel",
+                  wraplength=420).pack(side="left", fill="x", expand=True)
+
+        ds = ttk.Frame(self.data_tabs, padding=(8, 8, 8, 6))
+        self.data_tabs.add(ds, text="数据明细")
+        self.summary = tk.Text(ds, height=12, wrap="word", relief="flat", state="disabled", cursor="arrow",
+                               font="TkDefaultFont", background=root.cget("background"), spacing1=1, spacing3=1)
+        sb = ttk.Scrollbar(ds, command=self.summary.yview)
+        self.summary.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.summary.pack(side="left", fill="both", expand=True)
+        self.summary.tag_configure("h", font=self.font_bold, foreground=HEADING, spacing1=6)
+        self.summary.tag_configure("muted", foreground=MUTED)
+
         bar = ttk.Frame(data)
-        bar.pack(fill="x", pady=(6, 0))
+        bar.pack(fill="x", pady=(8, 0))
         self.resend_btn = ttk.Button(bar, text="立即重发", command=self.resend)
         self.resend_btn.pack(side="left")
-        ttk.Label(bar, foreground="#666666",
+        ttk.Label(bar, style="Muted.TLabel",
                   text="  下一轮重发全部 5 个数据块；固件自身仍限制整屏刷新至少间隔 180 秒"
                   ).pack(side="left")
 
-        logf = ttk.LabelFrame(outer, text="日志", padding=8)
-        logf.pack(fill="both", expand=True, pady=(8, 0))
-        self.log_text = tk.Text(logf, height=8, wrap="none", state="disabled", font="TkFixedFont")
+        logf = ttk.LabelFrame(outer, text="日志", padding=(10, 6, 10, 8))
+        logf.pack(fill="both", expand=True, pady=(GAP, 0))
+        self.log_text = tk.Text(logf, height=5, wrap="none", state="disabled", font=self.font_mono,
+                                relief="flat", padx=6, pady=4, background="#fbfbfb",
+                                highlightthickness=1, highlightbackground="#d5d5d5", highlightcolor="#d5d5d5")
         sb = ttk.Scrollbar(logf, command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -1277,6 +1482,7 @@ class App:
                 changed = True
             elif ev[0] == "link":
                 self.link_info = (ev[1], ev[2])
+                self._schedule_preview()          # 在线 / 离线图标跟着变
                 if ev[1] is None:
                     self.wifi_status, self.wifi_note = None, ""
                 elif self.link_info == ("tcp", "v2") and not self.cfg.get("ota_token") and not self._pair_hint_shown:
@@ -1308,6 +1514,8 @@ class App:
                     log.info("板子固件版本 %s", ev[1])
             elif ev[0] == "ota":
                 self._on_ota(ev)
+            elif ev[0] == "preview":
+                self._on_preview(ev[1], ev[2])
             elif ev[0] == "found":
                 self._on_found(ev[1])
             elif ev[0] == "found_error":
@@ -1321,6 +1529,7 @@ class App:
                 self._lock_inputs(False)
                 self._show_transport()
                 self._update_wifi_ui()
+                self._schedule_preview()
                 if self._user_stop:   # 非用户主动断开 = 会话异常退出，保留错误状态
                     self._set_status("idle")
         if changed:
@@ -1355,18 +1564,103 @@ class App:
             t.see("end")
 
     def _render_summary(self) -> None:
+        """数据明细（文字）立刻更新；屏幕预览稍等一下再渲染（见 _schedule_preview）。"""
         t = self.summary
         t.configure(state="normal")
         t.delete("1.0", "end")
-        t.insert("end", "\n".join(format_summary(self.msgs)))
+        for i, line in enumerate(format_summary(self.msgs)):
+            tag = "h" if line.startswith("【") else "muted" if "尚未推送" in line or "无数据" in line else ()
+            t.insert("end", "\n" if i else "")
+            t.insert("end", line, tag)
         t.configure(state="disabled")
+        self._schedule_preview()
+
+    # -- 屏幕预览 ------------------------------------------------------------
+    def _schedule_preview(self) -> None:
+        if self._closing:
+            return
+        if self._preview_job is not None:
+            self.root.after_cancel(self._preview_job)
+        self._preview_job = self.root.after(PREVIEW_DEBOUNCE_MS, self._start_preview)
+
+    def preview_online(self) -> bool:
+        """板子算在线 = 上位机正连着它推 v2。断开后板子过一会儿会画离线图标，预览直接画出那个样子。"""
+        return self.link_info[1] == "v2"
+
+    def _start_preview(self) -> None:
+        self._preview_job = None
+        if self.preview is None:
+            self._show_placeholder(RENDER_MISSING_TEXT)
+            self.preview_note_var.set("")
+        elif not self.msgs:
+            self._show_placeholder("还没有推送过数据。\n连上板子后，这里显示屏幕将要画出的内容。")
+            self.preview_note_var.set(self.renderer_note)
+        else:
+            self.preview.submit(preview_input(self.msgs), self.preview_online())
+
+    def _on_preview(self, ppm: bytes | None, note: str) -> None:
+        if ppm is None:                    # 渲染失败：旧图（如果有）留着，提示换成原因
+            log.warning("屏幕预览：%s", note)
+            if self.preview_ppm is None:
+                self._show_placeholder("预览渲染失败，原因见下方")
+            self.preview_note_var.set(note)
+            return
+        self.preview_ppm = ppm
+        self._show_preview_image()
+        bits = [note or f"{_hhmm_ts()} 按固件绘图代码渲染" + ("" if self.preview_online() else "（板子离线时的样子）")]
+        if self.renderer_note:
+            bits.append(self.renderer_note)
+        self.preview_note_var.set("；".join(bits))
+
+    def _show_preview_image(self) -> None:
+        img = self.tk.PhotoImage(master=self.root, data=self.preview_ppm, format="ppm")
+        if self.preview_scale > 1:
+            img = img.zoom(self.preview_scale)
+        self._preview_img = img
+        self.preview_label.configure(image=img, text="")
+
+    def _show_placeholder(self, text: str) -> None:
+        """还没有图时：和屏幕一样大的浅色底 + 一段说明文字。"""
+        w, h = 400 * self.preview_scale, 300 * self.preview_scale
+        img = self.tk.PhotoImage(master=self.root, width=w, height=h)
+        img.put("#f4f4f1", to=(0, 0, w, h))
+        self._preview_img = img
+        self.preview_label.configure(image=img, text=text, wraplength=w - 40)
+
+    def on_preview_scale(self) -> None:
+        scale = int(self.scale_var.get())
+        if scale == self.preview_scale:
+            return
+        self.preview_scale = scale
+        self.cfg["preview_scale"] = scale
+        self._save_top(preview_scale=scale)
+        if self.preview_ppm is not None:
+            self._show_preview_image()
+        else:
+            self._start_preview()
+        self._fit_window()
+
+    def _fit_window(self) -> None:
+        """窗口放不下内容时撑大，但不超出屏幕（必要时往上 / 往左挪）；用户拉大的窗口不缩回去。"""
+        root = self.root
+        root.update_idletasks()
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight() - SCREEN_MARGIN
+        mapped = bool(root.winfo_ismapped())
+        cur_w, cur_h = (root.winfo_width(), root.winfo_height()) if mapped else (0, 0)
+        need_w, need_h = root.winfo_reqwidth(), root.winfo_reqheight()
+        if need_w <= cur_w and need_h <= cur_h:
+            return
+        w, h = min(max(need_w, cur_w), sw), min(max(need_h, cur_h), sh)
+        x, y = (root.winfo_x(), root.winfo_y()) if mapped else ((sw - w) // 2, (sh - h) // 3)
+        root.geometry(f"{w}x{h}+{max(0, min(x, sw - w))}+{max(0, min(y, sh - h))}")
 
     # -- 关闭 --------------------------------------------------------------
     def on_close(self) -> None:
         self._closing = True
-        if self._spin_job is not None:
-            self.root.after_cancel(self._spin_job)
-            self._spin_job = None
+        for job in (self._spin_job, self._preview_job):
+            if job is not None:
+                self.root.after_cancel(job)
+        self._spin_job = self._preview_job = None
         if self._poll_job is not None:
             self.root.after_cancel(self._poll_job)
             self._poll_job = None
