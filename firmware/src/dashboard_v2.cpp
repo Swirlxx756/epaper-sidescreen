@@ -314,15 +314,12 @@ void drawHeatGrid(Painter& p, const Heat& h) {
     if (week < 0) continue;  // older than the shown weeks
     int x = x0 + week * HEAT_CELL, y = y0 + h.col(i) * HEAT_CELL;
     uint8_t v = h.days[i];
-    for (int j = y; j < y + HEAT_CELL; j++)
-      for (int k = x; k < x + HEAT_CELL; k++) {
-        if (v == UNKNOWN) {
-          if ((k + j) % 6 == 0 && (k & 1) == 0) p.g.drawPixel(k, j, BLACK);
-        } else if (v > 0) {
+    if (v != UNKNOWN && v > 0)  // unknown (no record yet) and 0 tokens both stay white
+      for (int j = y; j < y + HEAT_CELL; j++)
+        for (int k = x; k < x + HEAT_CELL; k++) {
           uint8_t c = heatInk(v, k, j);
           if (c) p.g.drawPixel(k, j, c == 1 ? p.style.accent : BLACK);
         }
-      }
     if (i == h.n - 1) {  // today: small black triangle right of the grid, pointing left
       int tx = x0 + HEAT_CAL_WEEKS * HEAT_CELL + 1, ty = y + HEAT_CELL / 2;
       p.g.fillTriangle(tx, ty, tx + 3, ty - 3, tx + 3, ty + 3, BLACK);
