@@ -200,9 +200,9 @@ static void test_strings() {
   CHECK(n[strlen(n) - 1] == '~');
 
   // Heat digits and trend alphabet.
-  CHECK(decodeHeat('0') == 0 && decodeHeat('5') == 5);
+  CHECK(decodeHeat('0') == 0 && decodeHeat('5') == 5 && decodeHeat('8') == 8);
   CHECK(decodeHeat('-') == UNKNOWN);
-  CHECK(decodeHeat('6') == BAD_CHAR && decodeHeat('a') == BAD_CHAR);
+  CHECK(decodeHeat('9') == BAD_CHAR && decodeHeat('a') == BAD_CHAR);
   CHECK(decodeTrend('A') == 0 && decodeTrend('Z') == 25);
   CHECK(decodeTrend('a') == 26 && decodeTrend('z') == 51);
   CHECK(decodeTrend('0') == 52 && decodeTrend('9') == 61);
@@ -438,8 +438,8 @@ static void test_v2() {
   CHECK(v.d.heat.days[4] == UNKNOWN && v.d.heat.totalRows() == 1);  // beyond n: unknown
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-28\",\"d\":\"5\"}");
   CHECK(r.ok && v.d.heat.n == 1 && v.d.heat.days[0] == 5 && v.d.heat.totalRows() == 1 && v.d.heat.col(0) == 2);
-  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"01234567\"}");
-  CHECK(r.ok == false);  // '6' and '7' are not density levels
+  r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-10-26\",\"d\":\"01234589\"}");
+  CHECK(r.ok == false);  // '9' is not a density level (0..8)
   // The old `rows` field is ignored (any value, even a bad one, is accepted and changes nothing).
   r = feed(v, "{\"v\":2,\"type\":\"heat\",\"start\":\"2026-09-28\",\"rows\":5,\"d\":\"" + rep('2', 35) + "\"}");
   CHECK(r.ok && v.d.heat.totalRows() == 5 && v.d.heat.col(7) == 0 && v.d.heat.row(7) == 1);
@@ -548,7 +548,7 @@ static void test_v2_errors() {
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"d\":\"\"}", "bad_field d");
   EXPECT_ERR("{\"v\":2,\"type\":\"heat\",\"t\":\"\"}", "bad_field t");
   EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('1', 30) + "\",\"t\":\"" + rep('A', 29) + "\"}"), "bad_field t");  // lengths differ
-  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('7', 30) + "\"}"), "bad_field d");
+  EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":\"" + rep('9', 30) + "\"}"), "bad_field d");
   EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"t\":\"" + rep('!', 30) + "\"}"), "bad_field t");
   EXPECT_ERR(("{\"v\":2,\"type\":\"heat\",\"d\":" + std::string("12") + "}"), "bad_field d");
   EXPECT_ERR("{\"v\":2,\"type\":\"mouse\",\"st\":\"weird\"}", "bad_field st");

@@ -227,14 +227,14 @@ class HeatTests(unittest.TestCase):
         m = dv.build_heat(snapshot(), NOW, 7, 4)     # 周三：3*7 + 3 = 24 天，从 10-05（周一）起
         self.assertEqual((m["start"], len(m["d"])), ("2026-10-05", 24))
         self.assertEqual(m["d"][:15], "-" * 15)      # 10-05..10-19 还没有记录
-        self.assertEqual(m["d"][15:], "112300035")
+        self.assertEqual(m["d"][15:], "123400048")
 
     def test_density_levels_unknown_and_zero_days(self):
         d = self.msg["d"]
         # 10-20 起有记录；10-24..26 所有设备都已在记录却没数据 = 真 0；10-20 之前没记录 = 未知
         self.assertEqual(d[:92], "-" * 92)
-        self.assertEqual(d[92:], "112300035")   # 10-20..10-28：ceil(v/peak*5)
-        self.assertEqual(set(d), set("-01235"))
+        self.assertEqual(d[92:], "123400048")   # 10-20..10-28：ceil(v/peak*8)
+        self.assertEqual(set(d), set("-012348"))
 
     def test_trend_heights_are_base64_chars_relative_to_peak(self):
         t = self.msg["t"]
@@ -243,17 +243,17 @@ class HeatTests(unittest.TestCase):
 
     def test_boundaries_exactly_on_a_level_edge(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-10-22",
-                                    daily={"2026-10-22": 100, "2026-10-23": 200, "2026-10-24": 201,
-                                           "2026-10-25": 400, "2026-10-26": 401, "2026-10-27": 1000})
+                                    daily={"2026-10-22": 125, "2026-10-23": 126, "2026-10-24": 250,
+                                           "2026-10-25": 251, "2026-10-26": 500, "2026-10-27": 1000})
         d = dv.build_heat(snap, NOW)["d"]
-        # 10-22..28：边界值 200/400 落在下一档之前（0.2、0.4 属于 1、2 档），10-28 没记录但各设备都已在记录 = 0
-        self.assertEqual(d[-7:], "1122350")
+        # 10-22..28：边界值 125/250 落在下一档之前（0.125、0.25 属于 1、2 档），10-28 没记录但各设备都已在记录 = 0
+        self.assertEqual(d[-7:], "1223480")
 
     def test_peak_and_active_cover_the_whole_window(self):
         snap = tm_source.TmSnapshot(observed_at=NOW.astimezone(timezone.utc), daily_known_from="2026-07-20",
                                     daily={"2026-07-20": 5, "2026-09-10": 1, "2026-10-28": 10})
         m = dv.build_heat(snap, NOW)
-        self.assertEqual((m["d"][0], m["d"][-1]), ("3", "5"))
+        self.assertEqual((m["d"][0], m["d"][-1]), ("4", "8"))
         self.assertEqual((m["active"], m["peak"]), (3, "10"))   # 最早一天（07-20 周一）也在窗口里
         snap.daily["2026-07-19"] = 999                           # 前一天（周日）落在窗口外
         self.assertEqual(dv.build_heat(snap, NOW)["peak"], "10")

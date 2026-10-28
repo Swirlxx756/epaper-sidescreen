@@ -23,6 +23,7 @@ namespace dash {
 constexpr int HEAT_MAX = 112;
 constexpr int HEAT_CAL_COLS = 7;
 constexpr int HEAT_CAL_ROWS = 5;
+constexpr int HEAT_LEVELS = 8;     // heat density 1..8 (0 = no use)
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
 constexpr int MAX_PROVIDERS = 4;
@@ -98,10 +99,10 @@ inline void setModelName(char* dst, size_t cap, const char* src) {
 // ---------------------------------------------------------------------
 // Heat / trend decoding
 // ---------------------------------------------------------------------
-// Heat digit '0'..'5' -> 0..5, '-' -> UNKNOWN. Anything else -> 0xFE.
+// Heat digit '0'..'8' -> 0..8, '-' -> UNKNOWN. Anything else -> 0xFE.
 constexpr uint8_t BAD_CHAR = 0xFE;
 inline uint8_t decodeHeat(char c) {
-  if (c >= '0' && c <= '5') return (uint8_t)(c - '0');
+  if (c >= '0' && c <= '0' + HEAT_LEVELS) return (uint8_t)(c - '0');
   if (c == '-') return UNKNOWN;
   return BAD_CHAR;
 }
@@ -248,7 +249,7 @@ struct Heat {
   Ymd start;              // date of day 0
   char peak[12] = "";
   int16_t active = -1;
-  uint8_t days[HEAT_MAX];   // 0..5 or UNKNOWN
+  uint8_t days[HEAT_MAX];   // 0..HEAT_LEVELS or UNKNOWN
   uint8_t trend[HEAT_MAX];  // 0..63 or UNKNOWN
   Heat() {
     memset(days, UNKNOWN, sizeof(days));

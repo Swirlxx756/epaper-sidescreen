@@ -16,6 +16,7 @@ MAX_LINE = 1024
 HEAT_WEEKS = (4, 26)  # 热图整周数的允许范围（默认 5 周 = 5 行 × 7 列，见 DEFAULT_V2）
 PRIMARIES = ("today", "total")
 HEAT_ROWS = (5, 7)  # 热图每列几格；7 = 按星期对齐（默认），5 = 不按星期
+HEAT_LEVELS = 8  # 热图密度档数（'1'–'8'；固件用 4×4 规则点阵，每档多 2/16 红点，8 档纯红）
 B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 MODEL_NAME_MAX = 18  # 固件显示上限；超过的部分固件也会截断，主机先截可省字节
 
@@ -286,7 +287,7 @@ def build_heat(snap: TmSnapshot | None, now: datetime, rows: int = 7, weeks: int
             d.append("0")
             t.append(B64[0])
         else:
-            d.append(str(min(5, -(-v * 5 // peak))))  # ceil(v/peak*5)，整数运算避免浮点边界
+            d.append(str(min(HEAT_LEVELS, -(-v * HEAT_LEVELS // peak))))  # ceil(v/peak*8)，整数运算避免浮点边界
             t.append(B64[min(63, math.floor(v * 63 / peak + 0.5))])
     msg.update(d="".join(d), t="".join(t))
     if known:

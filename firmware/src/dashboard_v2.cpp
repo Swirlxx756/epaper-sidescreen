@@ -5,7 +5,6 @@
 #include <string.h>
 
 #include "dither.h"
-#include "diffuse.h"
 
 using namespace dash;
 
@@ -301,33 +300,13 @@ void drawQuota(Painter& p, const Quota& q) {
 // Right column
 // ---------------------------------------------------------------------
 
-// Error-diffused fill of a rectangle with colours from diffuse::Px targets.
-// Red goes to the accent colour on a three-colour panel; on B/W panels red is
-// not available and the helper works on lightness only (greys).
-template <class TargetFn>
-void diffuseFill(Painter& p, int x, int y, int w, int h, TargetFn target, bool allowBlack = true) {
-  Adafruit_GFX& g = p.g;
-  uint16_t accent = p.style.accent;
-  diffuse::rect(x, y, w, h, p.style.tri, target, [&](int px, int py, diffuse::Color c) {
-    if (c == diffuse::RED) g.drawPixel(px, py, accent);
-    else if (c == diffuse::BLACK) g.drawPixel(px, py, BLACK);
-  }, allowBlack);
-}
-
-// Heat level 1..5 -> white -> red only (light red .. solid red); the outline
-// stays black, so black is not used for the fill.
-diffuse::Px heatTarget(uint8_t level) {
-  // Dense overall: level 1 is clearly light red, level 5 is almost solid red.
-  static const int RED_Q8[6] = {0, 80, 115, 155, 200, 244};
-  return diffuse::whiteToRed(RED_Q8[level > 5 ? 5 : level]);
-}
-
 // Heat calendar: 7 columns (Monday..Sunday, no labels), one row per week, left
 // to right and top to bottom, oldest week on top, today in the last row; the
 // last 5 weeks are shown. Square cells as large as the column allows. Every cell
-// has a solid black outline; level 1..5 is error-diffused inside it in white +
-// red (light red .. solid red at level 5); unknown = dashed outline with black
-// corners; today is marked by a small triangle under its cell.
+// has a solid black outline; level 1..8 fills it with a regular 4x4 pattern of
+// red dots, 2 more per 16 each level (level 8 = solid red); the pattern starts
+// at each cell's top-left, so equal levels look the same; unknown = dashed
+// outline with black corners; today is marked by a small triangle under its cell.
 void drawHeatGrid(Painter& p, const Heat& h) {
   const int firstRow = h.firstRow(), rows = h.shownRows();
   const HeatGeom geom = heatGeom(HEAT_CAL_COLS, rows, COL_W, HEAT_H);
@@ -342,12 +321,10 @@ void drawHeatGrid(Painter& p, const Heat& h) {
       dither::dashedRect(p.g, x, y, side, side, BLACK);
     } else {
       p.g.drawRect(x, y, side, side, BLACK);
-      if (v >= 5 && side > 2) {  // busiest level: solid red
-        p.g.fillRect(x + 1, y + 1, side - 2, side - 2, p.style.accent);
-      } else if (v > 0 && side > 2) {
-        diffuse::Px t = heatTarget(v);
-        diffuseFill(p, x + 1, y + 1, side - 2, side - 2, [&](int, int) { return t; }, false);
-      }
+      const int ink = v * 16 / HEAT_LEVELS;  // red dots per 16
+      for (int j = 0; j < side - 2; j++)
+        for (int k = 0; k < side - 2; k++)
+          if (dither::kBayer[j & 3][k & 3] < ink) p.g.drawPixel(x + 1 + k, y + 1 + j, p.style.accent);
     }
     if (i == h.n - 1) {  // today: small black triangle in the gap under the cell
       int cx = x + side / 2, ty = y + side + 1;
