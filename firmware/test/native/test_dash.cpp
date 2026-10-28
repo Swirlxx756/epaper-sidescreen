@@ -14,6 +14,7 @@
 #include "dither.h"
 #include "diffuse.h"
 #include "protocol.h"
+#include "snap_flush_policy.h"
 
 static int failures = 0, checks = 0;
 #define CHECK(cond)                                            \
@@ -891,6 +892,153 @@ static void test_dashed_and_trend() {
   CHECK(g0.count(BLACK) > 100 && g0.count(BLACK) < 156);
 }
 
+// ---------------------------------------------------------------------
+// Device commands (WiFi provisioning), `kind` reporting, snapshot flush policy
+// ---------------------------------------------------------------------
+static void test_commands() {
+  printf("handleLine device commands + kind\n");
+  ViewState v;
+  feed(v, DASH);
+  feed(v, QUOTA);
+  std::string before = v.signature().c_str();
+
+  struct {
+    const char* type;
+    Cmd cmd;
+  } simple[] = {{"wifi_scan", CMD_WIFI_SCAN},
+                {"wifi_status", CMD_WIFI_STATUS},
+                {"wifi_clear", CMD_WIFI_CLEAR},
+                {"reset_settings", CMD_RESET_SETTINGS}};
+  for (auto& s : simple) {
+    HandleResult r = feed(v, std::string("{\"v\":2,\"type\":\"") + s.type + "\"}");
+    CHECK(r.ok && r.cmd == s.cmd && r.kind == KIND_NONE && !r.forceFull && !r.blank);
+    // v1 or no version: refused
+    r = feed(v, std::string("{\"v\":1,\"type\":\"") + s.type + "\"}");
+    CHECK(!r.ok && strcmp(r.err, "bad_version") == 0 && r.cmd == CMD_NONE);
+    r = feed(v, std::string("{\"type\":\"") + s.type + "\"}");
+    CHECK(!r.ok && strcmp(r.err, "bad_version") == 0);
+  }
+
+  HandleResult r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"Home-2.4G\",\"pass\":\"secret pass\"}");
+  CHECK(r.ok && r.cmd == CMD_WIFI_SET);
+  CHECK_STR(r.ssid, "Home-2.4G");
+  CHECK_STR(r.pass, "secret pass");
+  // open network: empty or missing pass
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"Cafe\",\"pass\":\"\"}");
+  CHECK(r.ok && r.cmd == CMD_WIFI_SET);
+  CHECK_STR(r.pass, "");
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"Cafe\"}");
+  CHECK(r.ok && r.cmd == CMD_WIFI_SET);
+  CHECK_STR(r.ssid, "Cafe");
+  CHECK_STR(r.pass, "");
+  // UTF-8 SSID and JSON escapes survive; limits are in bytes
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"\xE5\xAE\xB6\\\"\xE7\xBD\x91\",\"pass\":\"p\\\\w\"}");
+  CHECK(r.ok);
+  CHECK_STR(r.ssid, "\xE5\xAE\xB6\"\xE7\xBD\x91");
+  CHECK_STR(r.pass, "p\\w");
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"" + rep('s', 32) + "\",\"pass\":\"" + rep('p', 63) + "\"}");
+  CHECK(r.ok && strlen(r.ssid) == 32 && strlen(r.pass) == 63);
+  // 11 three-byte characters = 33 bytes: too long although only 11 characters
+  std::string cjk33;
+  for (int i = 0; i < 11; i++) cjk33 += "\xE5\xAE\xB6";
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"" + cjk33 + "\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_field ssid") == 0);
+
+  // validation errors; nothing half-parsed is handed back
+  struct {
+    const char* line;
+    const char* err;
+  } bad[] = {
+      {"{\"v\":2,\"type\":\"wifi_set\"}", "missing_field ssid"},
+      {"{\"v\":2,\"type\":\"wifi_set\",\"ssid\":null}", "missing_field ssid"},
+      {"{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"\"}", "bad_field ssid"},
+      {"{\"v\":2,\"type\":\"wifi_set\",\"ssid\":5}", "bad_field ssid"},
+      {"{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"a\\u0000b\"}", "bad_field ssid"},
+      {"{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"ok\",\"pass\":12345678}", "bad_field pass"},
+      {"{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"ok\",\"pass\":\"short\\u0000x\"}", "bad_field pass"},
+  };
+  for (auto& b : bad) {
+    r = feed(v, b.line);
+    CHECK(!r.ok && r.cmd == CMD_NONE && strcmp(r.err, b.err) == 0);
+    if (strcmp(r.err, b.err) != 0) printf("    got \"%s\" for %s\n", r.err, b.line);
+    CHECK(r.ssid[0] == '\0' && r.pass[0] == '\0');
+  }
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"" + rep('s', 33) + "\",\"pass\":\"hunter2\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_field ssid") == 0 && r.ssid[0] == '\0');
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"ok\",\"pass\":\"" + rep('p', 64) + "\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_field pass") == 0 && r.ssid[0] == '\0' && r.pass[0] == '\0');
+  CHECK(strstr(r.err, "ppp") == nullptr);  // the password is never in an error text
+
+  // commands never touch the view
+  CHECK(std::string(v.signature().c_str()) == before);
+
+  // `kind` is reported for every accepted data block, and only for those
+  CHECK(feed(v, DASH).kind == KIND_DASH);
+  CHECK(feed(v, QUOTA).kind == KIND_QUOTA);
+  CHECK(feed(v, MODELS).kind == KIND_MODELS);
+  CHECK(feed(v, heatMsg(sampleHeatD(), sampleHeatT())).kind == KIND_HEAT);
+  CHECK(feed(v, MOUSE).kind == KIND_MOUSE);
+  CHECK(feed(v, "{\"v\":2,\"type\":\"ping\"}").kind == KIND_NONE);
+  CHECK(feed(v, "{\"v\":2,\"type\":\"full_refresh\"}").kind == KIND_NONE);
+  CHECK(feed(v, "{\"v\":1,\"type\":\"stats\",\"cpu\":5}").kind == KIND_NONE);
+  CHECK(feed(v, "{\"v\":2,\"type\":\"quota\",\"p\":5}").kind == KIND_NONE);  // rejected: nothing to store
+  CHECK(feed(v, "{\"v\":2,\"type\":\"mouse\",\"st\":\"na\"}").kind == KIND_MOUSE);  // valid, na is still stored
+  HandleResult blank = feed(v, "");
+  CHECK(blank.blank && blank.kind == KIND_NONE && blank.cmd == CMD_NONE);
+}
+
+static void test_snap_flush_policy() {
+  printf("SnapFlushPolicy\n");
+  const uint32_t GAP = 600000UL;
+  // Normal boot (something already saved): the gap counts from boot.
+  SnapFlushPolicy p(GAP);
+  p.begin(1000, false);
+  CHECK(!p.dirty() && !p.due(1000 + GAP + 5));  // nothing changed: never due
+  p.markDirty();
+  CHECK(p.dirty());
+  CHECK(!p.due(1000));
+  CHECK(!p.due(1000 + GAP - 1));  // changed but too soon
+  CHECK(p.due(1000 + GAP));       // changed and gap elapsed
+  p.noteFlushed(1000 + GAP + 20);
+  CHECK(!p.dirty() && !p.due(1000 + 10 * GAP));  // flushed: clean again
+  p.markDirty();
+  CHECK(!p.due(1000 + GAP + 20 + GAP - 1));
+  CHECK(p.due(1000 + GAP + 20 + GAP));  // gap counts from the last flush
+  // A failed flush keeps the data dirty but waits another gap.
+  p.noteFlushed(5000000, true);
+  CHECK(p.dirty() && !p.due(5000000 + GAP - 1) && p.due(5000000 + GAP));
+
+  // Empty store: the first write is not delayed, the next ones are.
+  SnapFlushPolicy q(GAP);
+  q.begin(2000, true);
+  CHECK(!q.due(2000));  // clean
+  q.markDirty();
+  CHECK(q.due(2000));  // immediately
+  q.noteFlushed(2500);
+  q.markDirty();
+  CHECK(!q.due(2500 + GAP - 1) && q.due(2500 + GAP));
+
+  // millis() wraps after 49 days: still correct
+  SnapFlushPolicy w(GAP);
+  w.begin(0xFFFFFFFFUL - 1000, false);
+  w.markDirty();
+  CHECK(!w.due(5000));  // 6 s after boot, counter wrapped
+  CHECK(!w.due((uint32_t)(0xFFFFFFFFUL - 1000 + GAP - 1)));
+  CHECK(w.due((uint32_t)(0xFFFFFFFFUL - 1000 + GAP)));
+  w.noteFlushed(0xFFFFFFF0UL);
+  w.markDirty();
+  CHECK(!w.due(100) && w.due((uint32_t)(0xFFFFFFF0UL + GAP)));
+
+  // restart() (factory reset): pending changes dropped, gap restarts.
+  SnapFlushPolicy r(GAP);
+  r.begin(0, true);
+  r.markDirty();
+  r.restart(7000);
+  CHECK(!r.dirty() && !r.due(7000 + GAP + 1));
+  r.markDirty();
+  CHECK(!r.due(7000 + GAP - 1) && r.due(7000 + GAP));
+}
+
 int main() {
   test_dither();
   test_strings();
@@ -898,6 +1046,8 @@ int main() {
   test_v2();
   test_v2_errors();
   test_signature();
+  test_commands();
+  test_snap_flush_policy();
   test_geometry();
   test_diffuse();
   test_dashed_and_trend();

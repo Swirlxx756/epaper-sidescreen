@@ -10,6 +10,8 @@ Hub file; see docs/dashboard-v2-protocol.md. v1 firmware keeps the v1 stats path
 
   python epaper_host.py                 # auto-detect port, run forever
   python epaper_host.py --port COM5     # fixed port
+  python epaper_host.py --port tcp://192.168.1.50   # over WiFi (firmware 1.3.0+)
+  python epaper_host.py --discover      # find boards on the LAN (UDP 7331)
   python epaper_host.py --dry-run --once
   python epaper_host.py --dry-run-v2    # print the five v2 messages, no serial
   python epaper_host.py --list-ports
@@ -26,10 +28,12 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import dashboard_v2
+import discovery
 import tm_source
 
 try:
@@ -45,7 +49,9 @@ MAX_LINE = 1024
 BAUD = 115200
 
 DEFAULT_CONFIG = {
-    "port": None,              # null = auto-detect
+    "port": None,              # null = auto-detect; "COM5", or "tcp://192.168.1.50[:7330]" over WiFi
+    "transport": "serial",     # GUI only: "serial" | "wifi"
+    "wifi_addr": None,         # GUI only: last used board address, e.g. "192.168.1.50"
     "handshake_timeout": 120,   # diagnostic deadline; no reset on silence
     "response_timeout": 180,   # silence warning interval during operation
     "reconnect_interval": 10,  # I/O failures only
@@ -628,12 +634,58 @@ def find_port(ports=None) -> str | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
+TCP_SCHEMES = ("tcp://", "socket://")
+
+
+def is_tcp_port(port) -> bool:
+    """True for 'tcp://HOST[:PORT]' / 'socket://HOST[:PORT]' (board over WiFi); COM3 etc. -> False."""
+    return isinstance(port, str) and port.strip().lower().startswith(TCP_SCHEMES)
+
+
+def parse_tcp_port(port: str) -> tuple[str, int]:
+    """'tcp://192.168.1.50' -> ('192.168.1.50', 7330). Raises ValueError when malformed."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(port.strip())
+    try:
+        tcp_port = parts.port
+    except ValueError as e:
+        raise ValueError(f"bad port in {port!r}") from e
+    if not parts.hostname:
+        raise ValueError(f"no host in {port!r}")
+    if tcp_port is None:
+        tcp_port = discovery.DEFAULT_TCP_PORT
+    if not 0 < tcp_port < 65536:
+        raise ValueError(f"port out of range in {port!r}")
+    return parts.hostname, tcp_port
+
+
+@dataclass
+class CommandResult:
+    """Outcome of Link.command(): the board's OK/ERR plus any WIFI lines seen while waiting."""
+    ok: bool = False
+    err: str = ""                       # "" when ok; else the ERR reason, "timeout" or "disconnected"
+    wifi_scan: list | None = None       # nets from a `WIFI scan` line printed before the OK
+    wifi_status: dict | None = None     # last `WIFI status` line seen during the wait
+
+    def as_dict(self) -> dict:
+        return {"ok": self.ok, "err": self.err, "scan": self.wifi_scan, "status": self.wifi_status}
+
+
 class Link:
-    """Main thread owns open/write/close; reader only reports state/events."""
+    """Main thread owns open/write/close; reader only reports state/events.
+
+    The port is a serial device ("COM5") or a WiFi board ("tcp://192.168.1.50[:7330]"); above
+    connect() the two behave the same (READY / OK / ERR lines, one JSON line per message)."""
 
     def __init__(self, port: str | None, baud: int, handshake_timeout=120,
                  response_timeout=180):
         self.fixed_port = port
+        self.transport = "tcp" if is_tcp_port(port) else "serial"   # of the current / next connection
+        self.wifi_status: dict | None = None   # last `WIFI {"type":"status",...}` line (USB serial only)
+        self.wifi_scan: list | None = None     # nets of the last `WIFI {"type":"scan",...}` line
+        self.on_wifi = None                    # optional callback(kind, data) from the reader thread
+        self._wifi_status_seq = 0
+        self._wifi_scan_seq = 0
         self.baud = baud
         self.handshake_timeout = handshake_timeout
         self.response_timeout = response_timeout
@@ -660,26 +712,43 @@ class Link:
     def connect(self) -> bool:
         self.close()
         if self._reader is not None:
-            log.error("previous serial reader has not stopped; refusing another reader")
+            log.error("previous %s reader has not stopped; refusing another reader", self.transport)
             return False
-        port = self.fixed_port or find_port()
-        if not port:
-            log.warning("no unique serial candidate; use --list-ports and --port (USB hints are not board identification)")
-            return False
+        tcp = is_tcp_port(self.fixed_port)
+        self.transport = "tcp" if tcp else "serial"
+        if tcp:
+            try:
+                addr_host, addr_port = parse_tcp_port(self.fixed_port)
+            except ValueError as e:
+                log.warning("bad tcp address: %s", e)
+                return False
+            port = f"{addr_host}:{addr_port}"
+        else:
+            port = self.fixed_port or find_port()
+            if not port:
+                log.warning("no unique serial candidate; use --list-ports and --port (USB hints are not board identification)")
+                return False
         s = None
         try:
-            s = serial.Serial()
-            s.port, s.baudrate, s.timeout, s.write_timeout = port, self.baud, 0.5, 2
-            s.dtr = False
-            s.rts = False
-            s.open()
+            if tcp:
+                url_host = f"[{addr_host}]" if ":" in addr_host else addr_host
+                s = serial.serial_for_url(f"socket://{url_host}:{addr_port}", timeout=0.5, write_timeout=2)
+            else:
+                s = serial.Serial()
+                s.port, s.baudrate, s.timeout, s.write_timeout = port, self.baud, 0.5, 2
+                s.dtr = False
+                s.rts = False
+                s.open()
         except (serial.SerialException, OSError) as e:
             if s is not None:
                 try:
                     s.close()
                 except (serial.SerialException, OSError):
                     pass
-            log.warning("open %s failed (missing/busy port or permissions): %s", port, e)
+            if tcp:
+                log.warning("connect tcp %s failed (board offline, wrong address, or another client connected): %s", port, e)
+            else:
+                log.warning("open %s failed (missing/busy port or permissions): %s", port, e)
             return False
         # Keep explicit port selection fixed; auto mode re-enumerates on reconnect.
         self.ser = s
@@ -693,8 +762,12 @@ class Link:
             self.ready_proto = self.proto = None
             self.last_err = ""
             self._next_probe = 0.0
-        log.info("serial port opened: %s @ %d; protocol response pending; display unverified", port, self.baud)
-        self._reader = threading.Thread(target=self._read_loop, args=(s,), daemon=True, name="serial-rx")
+            self.wifi_status = self.wifi_scan = None   # per connection: ask the board again
+        if tcp:
+            log.info("tcp connection opened: %s; protocol response pending; display unverified", port)
+        else:
+            log.info("serial port opened: %s @ %d; protocol response pending; display unverified", port, self.baud)
+        self._reader = threading.Thread(target=self._read_loop, args=(s,), daemon=True, name=f"{self.transport}-rx")
         self._reader.start()
         return self.send({"v": 1, "type": "ping"})
 
@@ -722,15 +795,55 @@ class Link:
                 log.info("board: %s", line)
         elif kind == "DISPLAY":
             log.info("firmware display diagnostic (reported, not visually verified): %s", line)
+        elif kind == "WIFI":
+            self._wifi_line(line[4:].strip())
         elif line:
             log.warning("unrecognized serial line (check port/baud/firmware): %.160s", line)
+
+    def _wifi_line(self, payload: str) -> None:
+        """`WIFI {json}`: type "status" -> wifi_status, type "scan" -> wifi_scan. Never raises."""
+        try:
+            data = json.loads(payload)
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+            kind = data.get("type")
+        except ValueError as e:
+            log.warning("bad WIFI line from board (%s): %.80s", e, payload)
+            return
+        if kind == "status":
+            with self._state:
+                self.wifi_status = data
+                self._wifi_status_seq += 1
+                self._state.notify_all()
+            parts = [str(data.get("st", "?")), *(str(data[k]) for k in ("ssid", "ip") if data.get(k))]
+            log.info("board wifi: %s", " ".join(parts))
+        elif kind == "scan":
+            nets = data.get("nets")
+            nets = [n for n in nets if isinstance(n, dict)] if isinstance(nets, list) else []
+            with self._state:
+                self.wifi_scan = nets
+                self._wifi_scan_seq += 1
+                self._state.notify_all()
+            log.info("board wifi: scan found %d networks", len(nets))
+            data = {**data, "nets": nets}
+        else:
+            log.warning("unknown WIFI line type from board: %.80s", payload)
+            return
+        callback = self.on_wifi
+        if callback is not None:
+            try:
+                callback(kind, data)
+            except Exception as e:  # noqa: BLE001 - a listener must not kill the reader
+                log.warning("wifi listener failed: %s", e)
 
     def _read_loop(self, s) -> None:
         buf = bytearray()
         dropping = False
+        # A socket read(256) keeps waiting until 256 bytes or the timeout; read what is there instead.
+        tcp = self.transport == "tcp"
         try:
             while not self._stop_rx.is_set() and s.is_open:
-                for byte in s.read(256):
+                for byte in s.read((s.in_waiting or 1) if tcp else 256):
                     if byte == 10:
                         if not dropping:
                             self._line(buf.decode("utf-8", "replace").strip())
@@ -741,13 +854,15 @@ class Link:
                         if len(buf) > MAX_LINE:
                             buf.clear()
                             dropping = True
-                            log.warning("overlong serial line discarded; check baud/port/firmware")
+                            log.warning("overlong %s line discarded; check baud/port/firmware", self.transport)
         except (serial.SerialException, OSError, TypeError, AttributeError) as e:
             if not self._stop_rx.is_set():
-                log.warning("serial read failed, reconnect scheduled: %s", e)
+                log.warning("%s read failed, reconnect scheduled: %s", self.transport, e)
         finally:
             if not self._stop_rx.is_set():
                 self._failed.set()
+                with self._state:
+                    self._state.notify_all()   # wake command()/wait_* so they notice the disconnect
 
     def diagnose(self, now=None) -> None:
         if not self.connected:
@@ -780,6 +895,28 @@ class Link:
         """Wait until more replies than `before` (ack_count) have arrived."""
         with self._state:
             return self._state.wait_for(lambda: self.ok_count + self.err_count > before, timeout)
+
+    def command(self, msg: dict, timeout: float = 5.0) -> CommandResult:
+        """Send one command and wait for its OK / ERR (count-based, like wait_ack). Call it only from
+        the thread that owns the link (the worker / main loop) so no other send interleaves. The
+        message is never logged: wifi_set carries the WiFi password."""
+        with self._state:
+            ack0, ok0 = self.ok_count + self.err_count, self.ok_count
+            scan0, status0 = self._wifi_scan_seq, self._wifi_status_seq
+        if not self.send(msg):
+            return CommandResult(False, "disconnected")
+        with self._state:
+            self._state.wait_for(
+                lambda: self.ok_count + self.err_count > ack0 or self._failed.is_set(), timeout)
+            answered = self.ok_count + self.err_count > ack0
+            if answered:
+                ok = self.ok_count > ok0
+                err = "" if ok else (self.last_err[3:].strip() or "error")
+            else:
+                ok, err = False, "disconnected" if self._failed.is_set() else "timeout"
+            scan = list(self.wifi_scan) if self._wifi_scan_seq != scan0 and self.wifi_scan is not None else None
+            status = dict(self.wifi_status) if self._wifi_status_seq != status0 and self.wifi_status is not None else None
+        return CommandResult(ok, err, scan, status)
 
     def negotiate(self, probe_timeout=3.0, retry=15.0) -> str | None:
         """Decide v1/v2 for this connection. None = undecided (no reply yet, or the v2 probe went
@@ -837,7 +974,7 @@ class Link:
                 raise OSError("short serial write")
             return True
         except (serial.SerialException, OSError) as e:
-            log.warning("serial write failed, reconnect scheduled: %s", e)
+            log.warning("%s write failed, reconnect scheduled: %s", self.transport, e)
             self._failed.set()
             return False
 
@@ -887,12 +1024,23 @@ def cmd_list_ports() -> int:
     for p in ports:
         print(describe_port(p))
     print(f"Unique USB-hint candidate (not board identification): {find_port(ports) or '(none)'}")
+    print("WiFi boards (firmware 1.3.0+): --discover to find them, --port tcp://<IP>[:7330] to use one.")
     return 0
+
+
+def cmd_discover(timeout: float = 1.5) -> int:
+    """Print the boards that answer a UDP broadcast: name id ip:port fw busy/free. 0 = found some."""
+    boards = discovery.discover(timeout)
+    for b in boards:
+        print(f"{b['name']} {b['id'] or '-'} {b['ip']}:{b['port']} {b['fw'] or '-'} {'busy' if b['busy'] else 'free'}")
+    if not boards:
+        print("No boards answered (board must be on WiFi; broadcasts may be blocked: use --port tcp://<IP>).")
+    return 0 if boards else 1
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ESP32 e-paper side screen host")
-    ap.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect)")
+    ap.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect), or tcp://HOST[:7330] for a WiFi board")
     ap.add_argument("--baud", type=int, help="serial baud rate (default 115200)")
     ap.add_argument("--interval", type=float, help="seconds between updates (default 10)")
     ap.add_argument("--config", type=Path, help="config JSON (default: config.json next to this script)")
@@ -905,6 +1053,8 @@ def main(argv=None) -> int:
     ap.add_argument("--v2", action="store_true",
                     help="skip v1/v2 detection and use v2 (with --once: send one v2 round and exit)")
     ap.add_argument("--list-ports", action="store_true", help="list serial ports and exit")
+    ap.add_argument("--discover", action="store_true",
+                    help="find WiFi boards on the LAN (UDP broadcast), print them and exit")
     ap.add_argument("--log", type=Path, help="also write the log to this file")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     args = ap.parse_args(argv)
@@ -921,6 +1071,8 @@ def main(argv=None) -> int:
     )
     if args.list_ports:
         return cmd_list_ports()
+    if args.discover:
+        return cmd_discover()
 
     try:
         cfg = load_config(args.config)

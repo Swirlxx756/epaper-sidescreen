@@ -71,6 +71,20 @@
 #define FULL_REFRESH_MS      (30UL * 60UL * 1000UL)
 #define OFFLINE_TIMEOUT_MS   60000UL    // no valid message for this long -> OFFLINE
 
+// WiFi transport + NVS persistence (docs/dashboard-v2-protocol.md, "WiFi
+// 传输"). Off by default; only env waveshare_esp32_42tri turns it on
+// (-DENABLE_WIFI=1). When 0, none of the WiFi / NVS code is compiled.
+#ifndef ENABLE_WIFI
+#define ENABLE_WIFI 0
+#endif
+#define WIFI_TCP_PORT        7330       // one TCP client at a time, same line protocol as serial
+#define WIFI_UDP_PORT        7331       // discovery: {"v":2,"type":"discover"} -> unicast "here"
+#define WIFI_CONNECT_MS      20000UL    // give up one connection attempt after this long
+#define WIFI_RETRY_MS        30000UL    // after "failed", try again this often
+#define SNAP_FLUSH_MIN_MS    600000UL   // min gap between two NVS snapshot writes (flash wear)
+#define RESET_HOLD_MS        5000UL     // BOOT (GPIO0) held this long at runtime = reset_settings
+#define BOOT_BUTTON_PIN      0
+
 // =====================================================================
 //  4. Three-colour 4.2" (EPD_PANEL == PANEL_WS42_TRI) — see README §9
 // =====================================================================
@@ -143,4 +157,6 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 // "DIAG fw version=... test_pattern=N" (READY itself is unchanged).
 //   1.1.0  production three-colour env pinned to v2_old / ry_invert 0
 //   1.2.0  dashboard v2: protocol v2 blocks + new 400x300 screen (READY says v2)
-#define FW_VERSION "1.2.0"
+//   1.3.0  WiFi transport (TCP 7330 + UDP discovery 7331), USB provisioning,
+//          NVS persistence of WiFi credentials and the last dashboard
+#define FW_VERSION "1.3.0"

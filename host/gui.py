@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """墨水屏副屏 · 上位机小窗口（tkinter）。
 
-把 epaper_host.py 的 v2 推送会话包进一个窗口：选串口、连接 / 断开、改显示设置、看最近
-推送的数据和日志。协议逻辑全部复用 epaper_host（Link / V2Pusher / push_v2），这里不重写。
+把 epaper_host.py 的 v2 推送会话包进一个窗口：选串口或 WiFi 板子、连接 / 断开、改显示设置、
+看最近推送的数据和日志；USB 连着时还能给板子配 WiFi（配网…）。协议逻辑全部复用 epaper_host
+（Link / V2Pusher / push_v2），这里不重写。
 
   py -3.14 host/gui.py      # 带控制台
   pyw -3.14 host/gui.py     # 无控制台
@@ -11,7 +12,7 @@
 文件分三层，前两层不依赖 tkinter，可无界面测试：
   1. 纯函数 / 小类：配置保存、摘要格式化、日志队列
   2. HostWorker：后台线程里跑一个 v2 会话（等价于 main() 的 v2 循环）
-  3. App：窗口，只管控件和轮询队列
+  3. App / WifiDialog：窗口，只管控件和轮询队列
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dashboard_v2  # noqa: E402
+import discovery  # noqa: E402
 import epaper_host as host  # noqa: E402
 import tm_source  # noqa: E402
 
@@ -37,6 +39,9 @@ LOG_MAX_LINES = 500
 POLL_MS = 200
 SPIN_DEBOUNCE_MS = 400
 CLOSE_JOIN_S = 8.0
+COMMAND_MAX_S = 15.0    # 一条命令最多让工作线程停多久
+SCAN_TIMEOUT_S = 10.0   # 板子扫描 WiFi 约 2–4 秒
+WIFI_PROBE_S = 2.0
 
 LABELS_CN = {"TODAY": "今日", "TOTAL": "累计"}
 PRIMARY_CN = {"today": "今日", "total": "累计"}
@@ -51,11 +56,17 @@ def default_config_path() -> Path:
     return base.with_name("config.json")
 
 
-def save_v2_config(path: Path, **updates) -> None:
-    """只更新 config.json 里 `v2` 下的这几个键，其余内容原样保留。文件不存在就新建；
+SECRET_KEYS = ("pass", "password", "wifi_pass", "wifi_password")   # WiFi 密码绝不写进配置文件
+
+
+def save_config(path: Path, updates: dict | None = None, *, v2: dict | None = None) -> None:
+    """更新 config.json：`updates` 改顶层键，`v2` 改 `v2` 对象下的键，其余内容原样保留。文件不存在就新建；
     已有文件读不懂（JSON 坏了）时抛 ValueError，不去覆盖用户的文件。先写临时文件再替换，
     命令行版同时读配置时不会读到半截。"""
     path = Path(path)
+    updates = dict(updates or {})
+    if any(k in SECRET_KEYS for k in (*updates, *(v2 or {}))):
+        raise ValueError("密码不能写进配置文件")
     data: dict = {}
     if path.exists():
         try:
@@ -64,14 +75,21 @@ def save_v2_config(path: Path, **updates) -> None:
             raise ValueError(f"{path.name} 无法解析，未保存：{e}") from e
         if not isinstance(data, dict):
             raise ValueError(f"{path.name} 顶层不是对象，未保存")
-    v2 = data.get("v2")
-    if not isinstance(v2, dict):
-        v2 = {}
-    v2.update(updates)
-    data["v2"] = v2
+    data.update(updates)
+    if v2 is not None:
+        section = data.get("v2")
+        if not isinstance(section, dict):
+            section = {}
+        section.update(v2)
+        data["v2"] = section
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def save_v2_config(path: Path, **updates) -> None:
+    """只更新 `v2` 下的这几个键（见 save_config）。"""
+    save_config(path, v2=updates)
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +189,67 @@ def format_summary(msgs: dict[str, dict]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# WiFi 辅助（纯函数）
+# ---------------------------------------------------------------------------
+WIFI_ST_CN = {"off": "未配置", "connecting": "连接中", "failed": "连接失败（密码错或找不到网络）"}
+CMD_ERR_CN = {
+    "timeout": "板子没有回应（超时）",
+    "usb_only": "这条命令只能走 USB 串口",
+    "disconnected": "连接已断开",
+    "not_connected": "没有连接到板子",
+    "stopped": "已断开连接",
+}
+PASS_MAX_BYTES, SSID_MAX_BYTES = 63, 32
+
+
+def format_wifi_status(st: dict | None) -> str:
+    """`WIFI status` 的 dict -> 一句中文：已连接 Home-2.4G · 192.168.1.50 / 未配置 / 连接中 / 连接失败。"""
+    if not st:
+        return "未知"
+    state = st.get("st")
+    ssid = st.get("ssid") or ""
+    if state == "connected":
+        return " · ".join(["已连接" + (f" {ssid}" if ssid else ""), *([st["ip"]] if st.get("ip") else [])])
+    if state == "connecting":
+        return "连接中" + (f" {ssid}" if ssid else "")
+    if state == "failed":
+        return "连接失败" + (f" {ssid}" if ssid else "") + "（密码错或找不到网络）"
+    return WIFI_ST_CN.get(state, str(state))
+
+
+def cmd_error_text(err: str) -> str:
+    return CMD_ERR_CN.get(err, f"板子返回错误：{err}")
+
+
+def signal_text(rssi) -> str:
+    if not isinstance(rssi, (int, float)) or isinstance(rssi, bool):
+        return "--"
+    return f"{int(rssi)} dBm（{'强' if rssi >= -60 else '中' if rssi >= -75 else '弱'}）"
+
+
+def wifi_url(addr: str) -> str:
+    """'192.168.1.50' -> 'tcp://192.168.1.50'（已带 tcp:// 的原样返回）。"""
+    addr = addr.strip()
+    return addr if host.is_tcp_port(addr) else f"tcp://{addr}"
+
+
+def board_addr(board: dict) -> str:
+    """发现到的板子 -> 地址串：默认端口只写 IP，其他端口写 ip:port。"""
+    return board["ip"] if board["port"] == discovery.DEFAULT_TCP_PORT else f"{board['ip']}:{board['port']}"
+
+
+def board_label(board: dict) -> str:
+    """下拉框里显示的文字：name (id) ip，占用中的加后缀。"""
+    return f"{board['name']} ({board['id']}) {board_addr(board)}" + ("  [占用]" if board.get("busy") else "")
+
+
+def addr_for_display(addr: str) -> str:
+    """配置里存的地址去掉 tcp:// 前缀，下拉框里好看。"""
+    addr = (addr or "").strip()
+    return addr.split("://", 1)[1] if host.is_tcp_port(addr) else addr
+
+
+# ---------------------------------------------------------------------------
 # 日志：logging.Handler -> 队列（线程安全），由窗口 after() 轮询取走
 # ---------------------------------------------------------------------------
 class QueueLogHandler(logging.Handler):
@@ -232,9 +311,13 @@ class HostWorker(threading.Thread):
     和界面只通过 `events` 队列和 request_* 交流：
       ("status", state, text)   state = connecting | v2 | v1 | error
       ("msg", kind, msg, ts)    一条消息已发出
+      ("link", transport, proto) 连接形态变了：transport = serial | tcp（没连上时 None），proto = v1 | v2 | None
+      ("wifi", kind, data)      板子在 USB 串口上发来 `WIFI {json}`：kind = status | scan
+      ("cmd", tag, result)      request_command 的结果：{"ok","err","scan","status"}
       ("done",)                 线程结束（串口和鼠标读取都已关闭）
-    request_options / request_reset 只记下请求并唤醒循环，真正的修改在工作线程里、两次推送之间做，
-    所以不会和正在进行的 push_v2 抢 pusher 状态。
+    request_options / request_reset / request_command 只记下请求并唤醒循环，真正的修改在工作线程里、
+    两次推送之间做，所以不会和正在进行的 push_v2 抢 pusher / link 状态；一条命令最多占用
+    它自己的 timeout（扫描约 10 秒）。命令内容（含 WiFi 密码）不写日志。
     """
 
     def __init__(self, cfg: dict, port: str | None, events: queue.Queue, *, link_factory=host.Link,
@@ -254,7 +337,9 @@ class HostWorker(threading.Thread):
         self._lock = threading.Lock()
         self._pending: dict = {}
         self._reset = False
+        self._commands: list[tuple[str, dict, float]] = []
         self._status: tuple[str, str] | None = None
+        self._link_info: tuple | None = None
 
     # -- 界面线程调用 ------------------------------------------------------
     def request_options(self, **opts) -> None:
@@ -267,6 +352,12 @@ class HostWorker(threading.Thread):
             self._reset = True
         self._wake.set()
 
+    def request_command(self, tag: str, msg: dict, timeout: float = 5.0) -> None:
+        """让工作线程在两次推送之间发一条命令并等它的 OK / ERR；结果以 ("cmd", tag, result) 回来。"""
+        with self._lock:
+            self._commands.append((tag, msg, min(max(float(timeout), 0.5), COMMAND_MAX_S)))
+        self._wake.set()
+
     def stop(self) -> None:
         self._stop_evt.set()
         self._wake.set()
@@ -277,8 +368,37 @@ class HostWorker(threading.Thread):
             self._status = (state, text)
             self.events.put(("status", state, text))
 
+    def _emit_link(self, transport: str | None, proto: str | None) -> None:
+        if self._link_info != (transport, proto):
+            self._link_info = (transport, proto)
+            self.events.put(("link", transport, proto))
+
     def _on_sent(self, kind: str, msg: dict) -> None:
         self.events.put(("msg", kind, msg, datetime.now()))
+
+    def _on_wifi(self, kind: str, data: dict) -> None:   # 读线程调用；队列线程安全
+        self.events.put(("wifi", kind, data))
+
+    def _run_commands(self, link) -> None:
+        with self._lock:
+            cmds, self._commands = self._commands, []
+        for tag, msg, timeout in cmds:
+            if self._stop_evt.is_set():
+                result = host.CommandResult(False, "stopped")
+            elif not link.connected:
+                result = host.CommandResult(False, "not_connected")
+            else:
+                log.info("发送命令 %s", msg.get("type"))    # 只记类型；wifi_set 的内容含密码
+                try:
+                    result = link.command(msg, timeout)
+                except Exception as e:  # noqa: BLE001 - 异常文字不带命令内容，只报类型
+                    result = host.CommandResult(False, type(e).__name__)
+            self.events.put(("cmd", tag, result.as_dict()))
+
+    def _probe_wifi(self, link) -> None:
+        """USB 串口连上并确认是 v2 后问一次板子的 WiFi 状态（开机那一行状态我们多半没赶上）。"""
+        result = link.command({"v": 2, "type": "wifi_status"}, WIFI_PROBE_S)
+        self.events.put(("cmd", "auto_status", result.as_dict()))
 
     def _apply_pending(self, pusher: host.V2Pusher) -> None:
         with self._lock:
@@ -302,13 +422,16 @@ class HostWorker(threading.Thread):
                 on_sent=self._on_sent)
             link = self._link_factory(self.port, int(cfg["baud"]), float(cfg["handshake_timeout"]),
                                       float(cfg["response_timeout"]))
+            link.on_wifi = self._on_wifi
+            tcp = host.is_tcp_port(self.port)
             retry = max(5.0, float(cfg["reconnect_interval"]))
-            next_retry, session = 0.0, None
+            next_retry, session, probed = 0.0, None, False
             self._emit_status("connecting", "连接中…")
             while not self._stop_evt.is_set():
                 t0 = time.monotonic()
                 self._wake.clear()          # 先清再处理：处理期间新来的请求会让下面的 wait 立刻返回
                 self._apply_pending(pusher)
+                self._run_commands(link)
                 if not link.connected and t0 >= next_retry:
                     self._emit_status("connecting", "连接中…")
                     link.connect()
@@ -316,25 +439,35 @@ class HostWorker(threading.Thread):
                     if link.connected:
                         link.wait_handshake(2.0)   # READY / OK 先到，免得第一轮还不知道 v1 还是 v2
                 if not link.connected:
-                    self._emit_status("error", f"无法打开串口 {self.port or '(自动检测)'}，稍后重试（详见日志）")
+                    self._emit_link(None, None)
+                    self._emit_status("error", f"无法连接 {self.port}，稍后重试（详见日志）" if tcp
+                                      else f"无法打开串口 {self.port or '(自动检测)'}，稍后重试（详见日志）")
                 else:
                     if session != link.opened_at:
-                        session = link.opened_at
+                        session, probed = link.opened_at, False
                         pusher.reset()
                     proto = link.negotiate()
+                    self._emit_link(getattr(link, "transport", "serial"), proto)
                     if proto == "v2":
                         self._emit_status("v2", "已连接 v2")
+                        if not probed and not tcp:
+                            probed = True
+                            self._probe_wifi(link)
                         host.push_v2(link, pusher, t0, self._now())
                     elif proto == "v1":
                         self._emit_status("v1", "已连接 v1（不支持）")
                     else:
-                        self._emit_status("connecting", "已打开串口，等待固件响应…")
+                        self._emit_status("connecting", "已连接，等待固件响应…" if tcp else "已打开串口，等待固件响应…")
                     link.diagnose()
                 self._wake.wait(max(0.0, interval - (time.monotonic() - t0)))
         except Exception as e:  # noqa: BLE001 - 线程不能悄悄死掉
             log.exception("上位机会话异常退出")
             self._emit_status("error", f"{type(e).__name__}: {e}")
         finally:
+            with self._lock:
+                leftover, self._commands = self._commands, []
+            for tag, _msg, _timeout in leftover:
+                self.events.put(("cmd", tag, host.CommandResult(False, "stopped").as_dict()))
             for closer in (pusher and pusher.close, link and link.close):
                 if closer is not None:
                     try:
@@ -363,9 +496,192 @@ def list_serial_ports() -> list:
     return list(host.list_ports.comports())
 
 
+class WifiDialog:
+    """配网窗口（只在 USB 串口连着 v2 板子时打开）。动作都经 app.send_command 交给工作线程，
+    结果和板子的 `WIFI status` 行由 App 转进 handle()。密码只在本窗口的输入框里，窗口关闭时清空；
+    不写日志、不写配置。"""
+
+    def __init__(self, app):
+        self.app = app
+        tk, ttk = app.tk, app.ttk
+        self.top = tk.Toplevel(app.root)
+        self.top.title("给板子配 WiFi")
+        self.top.minsize(480, 520)
+        self.top.transient(app.root)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.busy = False
+        self.connected = True
+        self.expect_connect = False       # 刚写入 WiFi，等 connected 状态
+        self.pending_ssid = ""
+
+        outer = ttk.Frame(self.top, padding=10)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, wraplength=440, foreground="#666666",
+                  text="板子只支持 2.4 GHz WiFi（电脑可以在同一路由器的 5 GHz 上）。访客网络 / AP 隔离会挡住连接。"
+                  ).pack(fill="x")
+
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x", pady=(8, 4))
+        self.scan_btn = ttk.Button(bar, text="扫描", width=8, command=self.scan)
+        self.scan_btn.pack(side="left")
+        ttk.Label(bar, text="  选一个网络，或在下面直接填名称（隐藏网络）").pack(side="left")
+
+        tree_frame = ttk.Frame(outer)
+        tree_frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tree_frame, columns=("ssid", "rssi", "sec"), show="headings",
+                                 height=8, selectmode="browse")
+        for col, text, width in (("ssid", "名称", 220), ("rssi", "信号", 120), ("sec", "加密", 60)):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, anchor="w")
+        sb = ttk.Scrollbar(tree_frame, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        form = ttk.Frame(outer)
+        form.pack(fill="x", pady=(8, 0))
+        ttk.Label(form, text="名称 SSID").grid(row=0, column=0, sticky="w")
+        self.ssid_var = tk.StringVar()
+        self.ssid_entry = ttk.Entry(form, textvariable=self.ssid_var, width=36)
+        self.ssid_entry.grid(row=0, column=1, sticky="ew", padx=6, pady=2)
+        ttk.Label(form, text="密码").grid(row=1, column=0, sticky="w")
+        self.pass_var = tk.StringVar()
+        self.pass_entry = ttk.Entry(form, textvariable=self.pass_var, show="*", width=36)
+        self.pass_entry.grid(row=1, column=1, sticky="ew", padx=6, pady=2)
+        self.show_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(form, text="显示密码", variable=self.show_var,
+                        command=self._toggle_show).grid(row=2, column=1, sticky="w", padx=6)
+        form.columnconfigure(1, weight=1)
+
+        btns = ttk.Frame(outer)
+        btns.pack(fill="x", pady=(8, 0))
+        self.write_btn = ttk.Button(btns, text="写入", width=8, command=self.write)
+        self.write_btn.pack(side="left")
+        self.clear_btn = ttk.Button(btns, text="清除 WiFi", command=self.clear)
+        self.clear_btn.pack(side="left", padx=6)
+        self.reset_btn = ttk.Button(btns, text="恢复出厂", command=self.reset)
+        self.reset_btn.pack(side="left")
+
+        self.status_var = tk.StringVar(value="板子 WiFi：" + app.wifi_text())
+        ttk.Label(outer, textvariable=self.status_var, wraplength=440).pack(fill="x", pady=(10, 0))
+        self.hint_var = tk.StringVar()
+        ttk.Label(outer, textvariable=self.hint_var, wraplength=440, foreground="#1a6a2c").pack(fill="x", pady=(4, 0))
+        self._buttons = (self.scan_btn, self.write_btn, self.clear_btn, self.reset_btn)
+
+    # -- 小工具 --------------------------------------------------------------
+    def _toggle_show(self) -> None:
+        self.pass_entry.configure(show="" if self.show_var.get() else "*")
+
+    def _on_select(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if sel:
+            self.ssid_var.set(self.tree.set(sel[0], "ssid"))
+
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        state = "disabled" if busy or not self.connected else "normal"
+        for b in self._buttons:
+            b.configure(state=state)
+
+    def set_connected(self, connected: bool) -> None:
+        self.connected = connected
+        if not connected:
+            self.status_var.set("USB 串口已断开，无法继续配网")
+        self._set_busy(self.busy)
+
+    def _send(self, tag: str, msg: dict, timeout: float, doing: str) -> None:
+        if self.busy:
+            return
+        if not self.app.send_command(tag, msg, timeout):
+            self.status_var.set("还没有连上板子")
+            return
+        self._set_busy(True)
+        self.status_var.set(doing)
+
+    # -- 动作 ----------------------------------------------------------------
+    def scan(self) -> None:
+        self._send("scan", {"v": 2, "type": "wifi_scan"}, SCAN_TIMEOUT_S, "扫描中…（最多约 10 秒）")
+
+    def write(self) -> None:
+        ssid, password = self.ssid_var.get().strip("\r\n"), self.pass_var.get()
+        if not ssid:
+            self.status_var.set("请先选一个网络或填写名称")
+            return
+        if len(ssid.encode("utf-8")) > SSID_MAX_BYTES:
+            self.status_var.set(f"名称太长（最多 {SSID_MAX_BYTES} 字节）")
+            return
+        if len(password.encode("utf-8")) > PASS_MAX_BYTES:
+            self.status_var.set(f"密码太长（最多 {PASS_MAX_BYTES} 字节）")
+            return
+        self.pending_ssid = ssid
+        self.expect_connect = True        # 板子会在 OK 之后马上发 status 行，先标记再发
+        self.hint_var.set("")
+        self._send("set", {"v": 2, "type": "wifi_set", "ssid": ssid, "pass": password}, 5.0, "写入中…")
+
+    def clear(self) -> None:
+        self.hint_var.set("")
+        self._send("clear", {"v": 2, "type": "wifi_clear"}, 5.0, "清除中…")
+
+    def reset(self) -> None:
+        if not self.app.ask_yes_no("恢复出厂", "清掉板子上保存的 WiFi 和最后一屏内容？\n此操作不能撤销。", self.top):
+            return
+        self.hint_var.set("")
+        self._send("reset", {"v": 2, "type": "reset_settings"}, 5.0, "恢复出厂中…")
+
+    # -- 结果 ----------------------------------------------------------------
+    def fill_networks(self, nets: list) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for n in nets:
+            self.tree.insert("", "end", values=(n.get("ssid", ""), signal_text(n.get("rssi")),
+                                                "是" if n.get("sec") else "否（开放）"))
+
+    def handle(self, ev: tuple) -> None:
+        """App 转进来的 ("wifi", kind, data) 和 ("cmd", tag, result) 事件。"""
+        if ev[0] == "wifi" and ev[1] == "status":
+            st = ev[2]
+            self.status_var.set("板子 WiFi：" + format_wifi_status(st))
+            if self.expect_connect and st.get("ssid") not in (None, "", self.pending_ssid):
+                return            # 上一个网络的旧状态，不是这次写入的结果
+            if self.expect_connect and st.get("st") == "connected":
+                self.expect_connect = False
+                self.app.on_board_connected(st.get("ip"), st.get("port"))
+                self.hint_var.set(f"已连上 WiFi，板子地址 {st.get('ip', '?')}。现在可以关掉本窗口、断开 USB 后"
+                                  "把「方式」切到 WiFi，再点连接（地址已填好）。")
+            elif self.expect_connect and st.get("st") == "failed":
+                self.expect_connect = False
+                self.hint_var.set("连接失败：检查密码，并确认这是 2.4 GHz 网络、不是访客网络。")
+            return
+        if ev[0] != "cmd" or ev[1] not in ("scan", "set", "clear", "reset"):
+            return
+        tag, res = ev[1], ev[2]
+        self._set_busy(False)
+        if not res.get("ok"):
+            if tag == "set":
+                self.expect_connect = False
+            self.status_var.set(cmd_error_text(res.get("err", "")))
+            return
+        if tag == "scan":
+            nets = res.get("scan") or []
+            self.fill_networks(nets)
+            self.status_var.set(f"找到 {len(nets)} 个网络" if nets else "没扫到网络（板子附近没有 2.4 GHz WiFi？）")
+        elif tag == "set":
+            self.status_var.set(f"已写入，板子正在连接 {self.pending_ssid}…")
+        elif tag == "clear":
+            self.status_var.set("已清除板子上保存的 WiFi")
+        elif tag == "reset":
+            self.status_var.set("已恢复出厂（WiFi 和保存的最后一屏已清除）")
+
+    def close(self) -> None:
+        self.pass_var.set("")                      # 密码不留在界面里
+        self.pass_entry.delete(0, "end")
+        self.app.wifi_dialog = None
+        self.top.destroy()
+
+
 class App:
     def __init__(self, root, cfg: dict | None = None, config_path: Path | None = None,
-                 ports_fn=list_serial_ports, worker_factory=HostWorker):
+                 ports_fn=list_serial_ports, worker_factory=HostWorker, discover_fn=discovery.discover):
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
@@ -373,7 +689,16 @@ class App:
         self.config_path = Path(config_path) if config_path else default_config_path()
         self._ports_fn = ports_fn
         self._worker_factory = worker_factory
+        self._discover_fn = discover_fn
         self.worker: HostWorker | None = None
+        self.wifi_dialog: WifiDialog | None = None
+        self.link_info: tuple = (None, None)     # (transport, proto) of the live connection
+        self.wifi_status: dict | None = None     # last `WIFI status` of the board (USB serial only)
+        self.wifi_note = ""                      # e.g. firmware too old for WiFi
+        self._connected_addr = ""
+        self._found: list[dict] = []
+        self._addr_map: dict[str, str] = {}
+        self._searching = False
         self.events: queue.Queue = queue.Queue()
         self.msgs: dict[str, dict] = {}
         self._closing = False
@@ -390,6 +715,7 @@ class App:
                 cfg = dict(host.DEFAULT_CONFIG)
         self.cfg = cfg
         self.opts = host.v2_options(cfg)
+        self.transport_var_init = cfg.get("transport") if cfg.get("transport") in ("serial", "wifi") else "serial"
 
         self.log_handler = QueueLogHandler()
         attach_log_handler(self.log_handler)
@@ -399,12 +725,15 @@ class App:
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_ports(initial=True)
+        self._refresh_addr_values()
+        self._show_transport()
+        self._update_wifi_ui()
         self._render_summary()
         if self.load_error:
             log.warning("%s", self.load_error)
         if host.serial is None:
             log.error("未安装 pyserial：pip install -r requirements.txt")
-        root.after(POLL_MS, self._poll)
+        self._poll_job = root.after(POLL_MS, self._poll)
 
     # -- 构建界面 ----------------------------------------------------------
     def _build(self) -> None:
@@ -415,19 +744,39 @@ class App:
 
         conn = ttk.LabelFrame(outer, text="连接", padding=8)
         conn.pack(fill="x")
-        ttk.Label(conn, text="串口").grid(row=0, column=0, sticky="w")
+        ttk.Label(conn, text="方式").grid(row=0, column=0, sticky="w")
+        modes = ttk.Frame(conn)
+        modes.grid(row=0, column=1, sticky="w", padx=6)
+        self.transport_var = tk.StringVar(value=self.transport_var_init)
+        self.mode_radios = [
+            ttk.Radiobutton(modes, text=text, value=key, variable=self.transport_var, command=self.on_transport)
+            for text, key in (("串口", "serial"), ("WiFi", "wifi"))]
+        for r in self.mode_radios:
+            r.pack(side="left", padx=(0, 12))
+        self.addr_label_var = tk.StringVar(value="串口")
+        ttk.Label(conn, textvariable=self.addr_label_var).grid(row=1, column=0, sticky="w")
         self.port_var = tk.StringVar()
         self.port_box = ttk.Combobox(conn, textvariable=self.port_var, width=44)
-        self.port_box.grid(row=0, column=1, sticky="ew", padx=6)
-        ttk.Button(conn, text="刷新", width=6, command=self.refresh_ports).grid(row=0, column=2)
+        self.port_box.grid(row=1, column=1, sticky="ew", padx=6)
+        self.addr_var = tk.StringVar(value=addr_for_display(self.cfg.get("wifi_addr") or ""))
+        self.addr_box = ttk.Combobox(conn, textvariable=self.addr_var, width=44)
+        self.addr_box.grid(row=1, column=1, sticky="ew", padx=6)
+        self.refresh_btn = ttk.Button(conn, text="刷新", width=6, command=self.refresh_ports)
+        self.refresh_btn.grid(row=1, column=2)
+        self.search_btn = ttk.Button(conn, text="搜索", width=6, command=self.search_boards)
+        self.search_btn.grid(row=1, column=2)
         self.conn_btn = ttk.Button(conn, text="连接", width=8, command=self.toggle_connection)
-        self.conn_btn.grid(row=0, column=3, padx=(8, 0))
+        self.conn_btn.grid(row=1, column=3, padx=(8, 0))
         self.dot = tk.Label(conn, text="●", fg=STATE_STYLE["idle"][0], font=("TkDefaultFont", 12))
-        self.dot.grid(row=1, column=0, sticky="e")
+        self.dot.grid(row=2, column=0, sticky="e")
         self.status_var = tk.StringVar(value=STATE_STYLE["idle"][1])
-        ttk.Label(conn, textvariable=self.status_var).grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(conn, textvariable=self.status_var).grid(row=2, column=1, sticky="w", padx=6)
         self.push_var = tk.StringVar(value="上次推送 --:--:--")
-        ttk.Label(conn, textvariable=self.push_var).grid(row=1, column=2, columnspan=2, sticky="e")
+        ttk.Label(conn, textvariable=self.push_var).grid(row=2, column=2, columnspan=2, sticky="e")
+        self.wifi_var = tk.StringVar()
+        ttk.Label(conn, textvariable=self.wifi_var).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        self.wifi_btn = ttk.Button(conn, text="配网…", width=8, command=self.open_wifi_dialog)
+        self.wifi_btn.grid(row=3, column=3, padx=(8, 0), pady=(4, 0))
         conn.columnconfigure(1, weight=1)
 
         sets = ttk.LabelFrame(outer, text="显示设置", padding=8)
@@ -496,6 +845,139 @@ class App:
             return None
         return self._port_map.get(text) or text.split()[0]
 
+    # -- 方式 / WiFi 地址 / 搜索 --------------------------------------------
+    def transport(self) -> str:
+        return "wifi" if self.transport_var.get() == "wifi" else "serial"
+
+    def _show_transport(self) -> None:
+        wifi = self.transport() == "wifi"
+        self.addr_label_var.set("地址" if wifi else "串口")
+        for show, hide in ((self.addr_box, self.port_box), (self.search_btn, self.refresh_btn)) if wifi else \
+                          ((self.port_box, self.addr_box), (self.refresh_btn, self.search_btn)):
+            hide.grid_remove()
+            show.grid()
+
+    def on_transport(self) -> None:
+        self._show_transport()
+        self.cfg["transport"] = self.transport()
+        self._save_top(transport=self.transport())
+
+    def _refresh_addr_values(self) -> None:
+        """下拉框内容：发现到的板子（name (id) ip）+ 上次用过的地址。"""
+        self._addr_map = {board_label(b): board_addr(b) for b in self._found}
+        last = addr_for_display(self.cfg.get("wifi_addr") or "")
+        values = list(self._addr_map)
+        if last and last not in self._addr_map.values():
+            values.append(last)
+            self._addr_map[last] = last
+        self.addr_box["values"] = values
+
+    def selected_addr(self) -> str | None:
+        text = self.addr_var.get().strip()
+        if not text:
+            return None
+        return self._addr_map.get(text) or text
+
+    def search_boards(self) -> None:
+        if self._searching or self.worker is not None:
+            return
+        self._searching = True
+        self.search_btn.configure(state="disabled", text="搜索中…")
+        self._set_status("connecting", "正在局域网里搜索板子…")
+
+        def run():
+            try:
+                self.events.put(("found", self._discover_fn()))
+            except Exception as e:  # noqa: BLE001 - 搜索失败只报告，不影响窗口
+                self.events.put(("found_error", f"{type(e).__name__}: {e}"))
+        threading.Thread(target=run, daemon=True, name="discover").start()
+
+    def _on_found(self, boards: list[dict] | None, error: str = "") -> None:
+        self._searching = False
+        self.search_btn.configure(state="disabled" if self.worker is not None else "normal", text="搜索")
+        idle = (lambda text: self._set_status("idle", text)) if self.worker is None else (lambda text: None)
+        if boards is None:
+            log.warning("搜索板子失败: %s", error)
+            idle("搜索失败（见日志），可以手动填 IP")
+            return
+        self._found = boards
+        self._refresh_addr_values()
+        if not boards:
+            log.warning("没有找到板子：确认板子已连上 WiFi，或手动填它的 IP（广播被路由器拦住时常见）")
+            idle("没找到板子，可以手动填 IP")
+            return
+        log.info("找到 %d 块屏：%s", len(boards), "；".join(board_label(b) for b in boards))
+        idle(f"找到 {len(boards)} 块屏")
+        saved = addr_for_display(self.cfg.get("wifi_addr") or "")
+        pick = next((b for b in boards if board_addr(b) == saved), None) or \
+            (boards[0] if len(boards) == 1 else None)
+        if pick is not None and (not self.addr_var.get().strip() or self.selected_addr() == saved):
+            self.addr_var.set(board_label(pick))
+
+    def on_board_connected(self, ip, port=None) -> None:
+        """配网成功：把板子的 IP 记成 wifi_addr（预填，不自动切方式）。"""
+        if not isinstance(ip, str) or not ip:
+            return
+        addr = ip if port in (None, discovery.DEFAULT_TCP_PORT) else f"{ip}:{port}"
+        self.cfg["wifi_addr"] = addr
+        self._save_top(wifi_addr=addr)
+        self._refresh_addr_values()
+        self.addr_var.set(addr)
+        log.info("板子已连上 WiFi：%s（已填入 WiFi 地址）", addr)
+
+    def auto_connect(self) -> None:
+        """启动时按保存的方式自动连接；WiFi 方式还没有地址就先搜索。"""
+        if self.worker is not None:
+            return
+        if self.transport() == "wifi" and not self.selected_addr():
+            self.search_boards()
+            return
+        self.toggle_connection()
+
+    # -- 配网 -----------------------------------------------------------------
+    def can_provision(self) -> bool:
+        transport, proto = self.link_info
+        return self.worker is not None and transport == "serial" and proto == "v2" and not self.wifi_unsupported()
+
+    def wifi_unsupported(self) -> bool:
+        return self.wifi_note.startswith("固件不支持")
+
+    def wifi_text(self) -> str:
+        transport, proto = self.link_info
+        if transport is None:
+            return "—"
+        if transport == "tcp":
+            return f"已通过 WiFi 连接 {self._connected_addr}"
+        if proto == "v1":
+            return "固件是 v1，不支持"
+        if self.wifi_note:
+            return self.wifi_note
+        return format_wifi_status(self.wifi_status) if self.wifi_status else "读取中…"
+
+    def _update_wifi_ui(self) -> None:
+        self.wifi_var.set("板子 WiFi：" + self.wifi_text())
+        self.wifi_btn.configure(state="normal" if self.can_provision() else "disabled")
+        if self.wifi_dialog is not None:
+            self.wifi_dialog.set_connected(self.can_provision())
+
+    def open_wifi_dialog(self) -> None:
+        if not self.can_provision():
+            return
+        if self.wifi_dialog is not None:
+            self.wifi_dialog.top.lift()
+            return
+        self.wifi_dialog = WifiDialog(self)
+
+    def send_command(self, tag: str, msg: dict, timeout: float = 5.0) -> bool:
+        if self.worker is None:
+            return False
+        self.worker.request_command(tag, msg, timeout)
+        return True
+
+    def ask_yes_no(self, title: str, message: str, parent=None) -> bool:
+        from tkinter import messagebox
+        return bool(messagebox.askyesno(title, message, parent=parent or self.root))
+
     # -- 连接 / 断开 -------------------------------------------------------
     def toggle_connection(self) -> None:
         if self.worker is not None:
@@ -507,7 +989,18 @@ class App:
         if host.serial is None:
             self._set_status("error", "未安装 pyserial")
             return
-        port = self.selected_port()
+        if self.transport() == "wifi":
+            addr = self.selected_addr()
+            if not addr:
+                self._set_status("error", "请先点「搜索」，或填写板子的 IP")
+                return
+            port = wifi_url(addr)
+            self._connected_addr = addr_for_display(addr)
+            if self.cfg.get("wifi_addr") != self._connected_addr:
+                self.cfg["wifi_addr"] = self._connected_addr
+                self._save_top(wifi_addr=self._connected_addr)
+        else:
+            port = self.selected_port()
         self._user_stop = False
         self.worker = self._worker_factory(
             self.cfg, port, self.events,
@@ -515,8 +1008,13 @@ class App:
                      "heat_weeks": self._weeks() or self.opts["heat_weeks"]})
         self.worker.start()
         self.conn_btn.configure(text="断开")
-        self.port_box.configure(state="disabled")
+        self._lock_inputs(True)
         self._set_status("connecting", "连接中…")
+
+    def _lock_inputs(self, locked: bool) -> None:
+        state = "disabled" if locked else "normal"
+        for w in (self.port_box, self.addr_box, self.search_btn, self.refresh_btn, *self.mode_radios):
+            w.configure(state=state)
 
     def _set_status(self, state: str, text: str | None = None) -> None:
         color, default = STATE_STYLE[state]
@@ -535,6 +1033,12 @@ class App:
     def _save(self, **updates) -> None:
         try:
             save_v2_config(self.config_path, **updates)
+        except (OSError, ValueError) as e:
+            log.error("保存设置失败: %s", e)
+
+    def _save_top(self, **updates) -> None:
+        try:
+            save_config(self.config_path, updates)
         except (OSError, ValueError) as e:
             log.error("保存设置失败: %s", e)
 
@@ -580,7 +1084,8 @@ class App:
             self._drain_events()
             self._drain_log()
         finally:
-            self.root.after(POLL_MS, self._poll)
+            if not self._closing:
+                self._poll_job = self.root.after(POLL_MS, self._poll)
 
     def _drain_events(self) -> None:
         changed = False
@@ -595,14 +1100,48 @@ class App:
                 self.msgs[ev[1]] = ev[2]
                 self.push_var.set("上次推送 " + _hhmm_ts(ev[3]))
                 changed = True
+            elif ev[0] == "link":
+                self.link_info = (ev[1], ev[2])
+                if ev[1] is None:
+                    self.wifi_status, self.wifi_note = None, ""
+                self._update_wifi_ui()
+            elif ev[0] == "wifi":
+                if ev[1] == "status":
+                    self.wifi_status, self.wifi_note = ev[2], ""
+                    self._update_wifi_ui()
+                if self.wifi_dialog is not None:
+                    self.wifi_dialog.handle(ev)
+            elif ev[0] == "cmd":
+                if ev[1] == "auto_status":
+                    self._on_auto_status(ev[2])
+                elif self.wifi_dialog is not None:
+                    self.wifi_dialog.handle(ev)
+            elif ev[0] == "found":
+                self._on_found(ev[1])
+            elif ev[0] == "found_error":
+                self._on_found(None, ev[1])
             elif ev[0] == "done":
                 self.worker = None
+                self.link_info, self.wifi_status, self.wifi_note = (None, None), None, ""
                 self.conn_btn.configure(state="normal", text="连接")
-                self.port_box.configure(state="normal")
+                self._lock_inputs(False)
+                self._show_transport()
+                self._update_wifi_ui()
                 if self._user_stop:   # 非用户主动断开 = 会话异常退出，保留错误状态
                     self._set_status("idle")
         if changed:
             self._render_summary()
+
+    def _on_auto_status(self, res: dict) -> None:
+        """连上 USB 后自动问的一次 wifi_status 的结果。"""
+        if res.get("ok"):
+            if res.get("status"):
+                self.wifi_status, self.wifi_note = res["status"], ""
+        elif any(k in res.get("err", "") for k in ("unknown", "bad_type", "unsupported")):
+            self.wifi_note = "固件不支持 WiFi（需 1.3.0 以上）"
+        elif res.get("err") not in ("stopped", "not_connected"):
+            self.wifi_note = f"读取失败（{cmd_error_text(res.get('err', ''))}）"
+        self._update_wifi_ui()
 
     def _drain_log(self) -> None:
         items = self.log_handler.drain()
@@ -634,6 +1173,11 @@ class App:
         if self._spin_job is not None:
             self.root.after_cancel(self._spin_job)
             self._spin_job = None
+        if self._poll_job is not None:
+            self.root.after_cancel(self._poll_job)
+            self._poll_job = None
+        if self.wifi_dialog is not None:
+            self.wifi_dialog.close()
         if self.worker is not None:
             self.worker.stop()
             self.worker.join(CLOSE_JOIN_S)
@@ -650,7 +1194,7 @@ def main() -> int:
         pass
     root = tk.Tk()
     app = App(root)
-    root.after(300, lambda: app.worker is None and app.toggle_connection())  # 打开即自动连接
+    root.after(300, app.auto_connect)  # 打开即按保存的方式（串口 / WiFi）自动连接
     root.mainloop()
     return 0
 

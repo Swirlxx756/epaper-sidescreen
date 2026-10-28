@@ -10,8 +10,10 @@ firmware/
 ├── include/config.h    选屏幕型号、引脚、刷新参数   ← 一般只改这里
 ├── VENDOR_SOURCES.md   三色驱动的厂商来源和逐项依据
 ├── src/
-│   ├── main.cpp        串口读行 + 刷新调度（只管切行、回 OK/ERR）
-│   ├── protocol.*      一行 JSON → 更新显示数据（与 Serial 无关，以后 WiFi / BLE 可共用）
+│   ├── main.cpp        串口 / TCP 读行 + 刷新调度 + 配网命令（回 OK/ERR）
+│   ├── protocol.*      一行 JSON → 更新显示数据 / 识别配网命令（与 Serial 无关，串口和 WiFi 共用）
+│   ├── net.*           WiFi 连接、TCP 7330、UDP 发现 7331（只在 ENABLE_WIFI=1 时编译）
+│   ├── settings.*      NVS：WiFi 密码、最后一屏（snap_flush_policy.h 是写入节奏，纯逻辑）
 │   ├── refresh_policy.h  何时刷新、全刷/局刷（纯逻辑，可在电脑上测试）
 │   ├── ui.cpp / ui.h   屏幕驱动初始化 + v1 布局绘制
 │   ├── dashboard_v2.*  v2 仪表盘（400×300）的绘制，只依赖 Adafruit_GFX + U8g2
@@ -39,7 +41,7 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.2.0，参数按实屏校准固定。详见第 9 节 | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.3.0，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
 | `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
@@ -224,7 +226,7 @@ pio device monitor -e waveshare_esp32_42tri    # 串口 115200
 
 烧录时用 `--upload-port COMx` 指定唯一的目标端口；端口号每次以 `python host/epaper_host.py --list-ports` 当场列出的为准，不要沿用旧记录里的 COM 号。
 
-上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.2.0 test_pattern=0`，然后是 `READY epaper-sidescreen v2 WS42TRI 400x300`（协议字段 `v1` 改为 `v2`，其余格式没变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
+上电后先打印 `DIAG epd config ...` 和 `DIAG fw version=1.3.0 test_pattern=0`，然后是 `READY epaper-sidescreen v2 WS42TRI 400x300`（协议字段 `v1` 改为 `v2`，其余格式没变）。`test_pattern=0` 表示正式构建，`1` 表示诊断构建。驱动板上的 1 号开关按板卡手册拨到 4.2 (B)/(C) 那一档（手册第 7 页列在 B 档）。注意中英文文档对 A/B 的标注相反，见 `docs/guide.md` 1.3；型号不明时不要盲目切换。
 
 ### 9.2 驱动路径（`EPD_TRI_PROFILE`）
 
@@ -279,7 +281,7 @@ build_flags =
 诊断行都以 `DIAG ` 开头，和 `OK`/`ERR`/`READY` 互不干扰（电脑端会忽略不认识的行），已有消息的字段和含义都没有改。
 
 ```
-DIAG fw version=1.2.0 test_pattern=0
+DIAG fw version=1.3.0 test_pattern=0
 DIAG epd probe cmd=0x2F reads=0x01,0x01,0x01 rule=0x01->v2_new,else->v2_old basis=read_0x01
 DIAG epd probe cmd=0x2F reads=0xFF,0xFF,0xFF rule=0x01->v2_new,else->v2_old basis=else_fallback note=0xFF_same_as_undriven_DIN
 DIAG epd config profile=auto_v2 path=v2_new ry_invert=1 reset_low_ms=2 busy_timeout_ms=5000 refresh_timeout_ms=45000
@@ -350,3 +352,16 @@ bash test/preview/run.sh        # 可加参数放大，如 bash test/preview/run
 - 软件 SPI 每次刷新要传约 30 KB，传输时间预计不到 1 秒（未实测），远小于约 15 秒的刷新时间。
 - 帧缓冲是两块 15000 字节的静态内存。
 - 只实现了 ESP32 驱动板的 env。S3 理论上可以通过 `-DEPD_PANEL=4` 使用，但没有提供 env，也没有测试过。
+
+## 10. WiFi（固件 1.3.0 起，只有 `waveshare_esp32_42tri` 带）
+
+完整契约见 [`docs/dashboard-v2-protocol.md`](../docs/dashboard-v2-protocol.md) 的「WiFi 传输」。这里只写固件怎么做。
+
+- 开关：`config.h` 的 `ENABLE_WIFI`，默认 0；只有 `waveshare_esp32_42tri` 在 `build_flags` 里写了 `-DENABLE_WIFI=1`。别的 env 不编译任何 WiFi / NVS 代码，收到配网命令回 `ERR unsupported`。
+- 端口：TCP `7330`（同时只服务一个客户端，新连接顶掉旧的，连上先发 `READY`）；UDP `7331`（收到 `{"v":2,"type":"discover"}` 就把 `here` 单播回去）。USB 和 WiFi 可以同时用，回复发回给发来那一行的连接。
+- 配网：用 USB 串口发 `wifi_scan`、`wifi_set`、`wifi_status`、`wifi_clear`、`reset_settings`。从 TCP 发这些命令回 `ERR usb_only`。SSID 和密码存在 NVS 的 `wifi` 命名空间，下次开机自动连。密码不会打印。
+- 状态：WiFi 状态变化时，固件在 USB 串口主动发一行 `WIFI {"type":"status",...}`；开机在 `READY` 之后也发一次。连不上（密码错、找不到）20 秒后记为 `failed`，之后每 30 秒重试；已连上的掉线会自动重连。
+- 断电保存：最近一次收到的 `dash` / `quota` / `models` / `heat` / `mouse` 原文存在 NVS 的 `snap` 命名空间。内容有变化且距上次写入满 10 分钟才写（保护闪存）；板子从没存过时第一次不等。开机先把存的几行重放一遍，开机画面直接是上次的仪表盘（显示离线）。
+- 恢复出厂：发 `reset_settings`，或开机后按住 BOOT 键（GPIO0）5 秒，串口打印 `DIAG settings cleared`。同时清掉 WiFi 和保存的最后一屏。
+- 刷新墨水屏的 23 秒里，串口、TCP、UDP 照常应答（忙等回调里会调 `pollAll()`）。唯一会卡住的是 `wifi_scan`（2–4 秒）；NVS 只在主循环里写，不在回调里写。
+- 测试：`test_dash` 里有命令解析、`kind`、写入节奏的检查；WiFi 本身（`net.cpp`）只能上板验证，电脑上没有测试。

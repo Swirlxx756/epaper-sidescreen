@@ -1,0 +1,50 @@
+#pragma once
+// WiFi transport: station connection management, the TCP line server and
+// the UDP discovery responder. Only built with ENABLE_WIFI. Everything is
+// non-blocking except printScan() (a few seconds). Safe to call poll() from
+// the display busy callback.
+//
+// Status changes are reported only from poll() (never from connect() /
+// disconnect()), so a command's "OK" is printed before its WIFI status line.
+
+#include <Arduino.h>
+#include <stddef.h>
+
+#include "config.h"
+
+#if ENABLE_WIFI
+namespace net {
+
+enum State : uint8_t { WST_OFF, WST_CONNECTING, WST_CONNECTED, WST_FAILED };
+
+struct Handlers {
+  void (*onStatus)();  // the public state (or IP) changed
+  void (*onLine)(const char* line, size_t len, bool tooLong);  // one TCP line, without '\n'
+  const char* ready;   // sent to every new TCP client
+};
+
+void begin(const Handlers& h);
+
+// Save credentials in RAM and start connecting (pass may be empty = open network).
+void connect(const char* ssid, const char* pass);
+// Forget credentials, close sockets, radio off.
+void disconnect();
+
+void poll();
+
+// "off" until credentials are set, "failed" also while silently retrying.
+State state();
+
+// Treat the current state as already reported (after the caller printed it itself).
+void markReported();
+
+// "WIFI {"type":"status",...}" + newline. Never contains the password.
+void printStatus(Print& out);
+// "WIFI {"type":"scan","nets":[...]}" + newline. Blocks 2-4 s. False if the scan failed.
+bool printScan(Print& out);
+
+// The current TCP client; only meaningful inside Handlers::onLine.
+Print& client();
+
+}  // namespace net
+#endif

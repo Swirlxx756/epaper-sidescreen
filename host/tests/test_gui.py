@@ -1,5 +1,6 @@
 """上位机 GUI 的非界面逻辑测试：配置保存、摘要格式化、日志队列、后台会话（假串口）。
 不导入 tkinter，不打开真实串口，不碰鼠标 HID。"""
+import io
 import json
 import logging
 import queue
@@ -17,6 +18,7 @@ import dashboard_v2 as dv
 import epaper_host as host
 import gui
 from test_dashboard_v2 import NOW, FakeMouse, FakeTm, V2Serial, reading, snapshot
+from test_wifi import SECRET, FakeBoard, WifiSerial
 
 READY_V2 = b"READY epaper-sidescreen v2 GDEY042T81 400x300\n"
 READY_V1 = b"READY epaper-sidescreen v1 WS42TRI 400x300\n"
@@ -59,6 +61,49 @@ class SaveConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui.save_v2_config(self.path, primary="total")
         self.assertEqual(self.path.read_text(encoding="utf-8"), "{ not json")
+
+    def test_top_level_keys_keep_everything_else(self):
+        self.path.write_text(json.dumps({
+            "_comment": "说明", "port": "COM9", "interval": 7,
+            "v2": {"enabled": True, "primary": "today"},
+        }, ensure_ascii=False), encoding="utf-8")
+        gui.save_config(self.path, {"transport": "wifi", "wifi_addr": "192.168.1.50"})
+        data = self.read()
+        self.assertEqual((data["transport"], data["wifi_addr"]), ("wifi", "192.168.1.50"))
+        self.assertEqual((data["_comment"], data["port"], data["interval"]), ("说明", "COM9", 7))
+        self.assertEqual(data["v2"], {"enabled": True, "primary": "today"})     # 没动 v2
+        gui.save_config(self.path, {"wifi_addr": "10.0.0.2"}, v2={"mouse": False})
+        data = self.read()
+        self.assertEqual(data["wifi_addr"], "10.0.0.2")
+        self.assertEqual(data["transport"], "wifi")
+        self.assertEqual(data["v2"], {"enabled": True, "primary": "today", "mouse": False})
+
+    def test_top_level_only_does_not_create_v2_section(self):
+        gui.save_config(self.path, {"transport": "serial"})
+        self.assertEqual(self.read(), {"transport": "serial"})
+
+    def test_broken_file_not_overwritten_by_top_level_save_either(self):
+        self.path.write_text("[1, 2", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            gui.save_config(self.path, {"transport": "wifi"})
+        self.path.write_text("[1, 2]", encoding="utf-8")     # 合法 JSON 但不是对象
+        with self.assertRaises(ValueError):
+            gui.save_config(self.path, {"transport": "wifi"})
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "[1, 2]")
+
+    def test_password_keys_are_refused(self):
+        for key in gui.SECRET_KEYS:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                gui.save_config(self.path, {key: SECRET})
+        with self.assertRaises(ValueError):
+            gui.save_config(self.path, v2={"pass": SECRET})
+        self.assertFalse(self.path.exists())
+
+    def test_new_keys_have_defaults_and_load_back(self):
+        self.assertEqual((host.DEFAULT_CONFIG["transport"], host.DEFAULT_CONFIG["wifi_addr"]), ("serial", None))
+        gui.save_config(self.path, {"transport": "wifi", "wifi_addr": "192.168.1.50"})
+        cfg = host.load_config(self.path)
+        self.assertEqual((cfg["transport"], cfg["wifi_addr"], cfg["interval"]), ("wifi", "192.168.1.50", 10))
 
     def test_saved_values_load_back_through_host(self):
         gui.save_v2_config(self.path, primary="total", heat_weeks=9)
@@ -256,6 +301,531 @@ class WorkerTests(unittest.TestCase):
         self.w.stop()
         self.w.join(10)
         self.assertFalse(self.w.is_alive())
+
+
+class WifiHelperTests(unittest.TestCase):
+    def test_format_wifi_status(self):
+        f = gui.format_wifi_status
+        self.assertEqual(f({"st": "connected", "ssid": "Home-2.4G", "ip": "192.168.1.50"}), "已连接 Home-2.4G · 192.168.1.50")
+        self.assertEqual(f({"st": "off"}), "未配置")
+        self.assertEqual(f({"st": "connecting", "ssid": "Home-2.4G"}), "连接中 Home-2.4G")
+        self.assertIn("连接失败", f({"st": "failed", "ssid": "Home-2.4G"}))
+        self.assertEqual(f(None), "未知")
+
+    def test_wifi_url_and_addresses(self):
+        self.assertEqual(gui.wifi_url(" 192.168.1.50 "), "tcp://192.168.1.50")
+        self.assertEqual(gui.wifi_url("tcp://h:9"), "tcp://h:9")
+        self.assertEqual(gui.addr_for_display("tcp://192.168.1.50"), "192.168.1.50")
+        board = {"name": "epaper-sidescreen", "id": "a1b2c3", "ip": "192.168.1.50", "port": 7330, "fw": "1.3.0", "busy": False}
+        self.assertEqual(gui.board_label(board), "epaper-sidescreen (a1b2c3) 192.168.1.50")
+        self.assertEqual(gui.board_addr({**board, "port": 9000}), "192.168.1.50:9000")
+        self.assertIn("[占用]", gui.board_label({**board, "busy": True}))
+
+    def test_signal_and_error_text(self):
+        self.assertEqual(gui.signal_text(-52), "-52 dBm（强）")
+        self.assertEqual(gui.signal_text(-90), "-90 dBm（弱）")
+        self.assertEqual(gui.signal_text(None), "--")
+        self.assertIn("超时", gui.cmd_error_text("timeout"))
+        self.assertIn("bad_field ssid", gui.cmd_error_text("bad_field ssid"))
+
+
+class WorkerWifiTests(unittest.TestCase):
+    """HostWorker 的 WiFi 部分：USB 串口上的命令流、WIFI 行事件、tcp 会话。"""
+
+    def setUp(self):
+        self.events = queue.Queue()
+        self.cfg = dict(host.DEFAULT_CONFIG, interval=1, baud=115200)
+        self.ser = WifiSerial()
+
+    def start(self, port="COM_TEST", ser=None, open_error=None, real_serial=False):
+        ser = ser or self.ser
+        if not real_serial:
+            def make_serial():
+                if open_error:
+                    raise open_error
+                return ser
+            p = patch.object(host, "serial", SimpleNamespace(Serial=make_serial, SerialException=OSError))
+            p.start()
+            self.addCleanup(p.stop)
+        opts = host.v2_options(self.cfg)
+        opts["mouse"] = False
+        self.w = gui.HostWorker(self.cfg, port, self.events, tm_factory=lambda _p: FakeTm(snapshot()),
+                                now_fn=lambda: NOW, options=opts)
+        self.addCleanup(self.stop_worker)
+        self.w.start()
+
+    def stop_worker(self):
+        self.w.stop()
+        self.w.join(10)
+
+    def cmd_event(self, tag, timeout=8):
+        seen = drain_until(self.events, lambda ev: any(e[:2] == ("cmd", tag) for e in ev), timeout)
+        return next((e[2] for e in seen if e[:2] == ("cmd", tag)), None), seen
+
+    def test_serial_v2_reports_link_and_probes_wifi_status_once(self):
+        self.start()
+        res, seen = self.cmd_event("auto_status")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"]["ip"], "192.168.1.50")
+        self.assertIn(("link", "serial", "v2"), seen)
+        self.assertTrue(any(e[:3] == ("wifi", "status", WifiSerial.STATUS) for e in seen))
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+        time.sleep(1.2)     # another tick: no second probe
+        self.assertEqual(sum(m.get("type") == "wifi_status" for m in self.ser.writes), 1)
+
+    def test_scan_result_event_and_pushes_continue(self):
+        self.start()
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+        n = len(self.ser.writes)
+        self.w.request_command("scan", {"v": 2, "type": "wifi_scan"}, 10)
+        res, _ = self.cmd_event("scan")
+        self.assertTrue(res["ok"])
+        self.assertEqual([x["ssid"] for x in res["scan"]], ["Home-2.4G", "Cafe"])
+        self.assertEqual(self.ser.writes[n]["type"], "wifi_scan")
+        self.w.request_reset()
+        self.assertTrue(wait_for(lambda: len([m for m in self.ser.writes[n:] if m.get("type") in dv.KINDS]) >= 5))
+
+    def test_set_and_clear_commands(self):
+        self.start()
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+        self.w.request_command("set", {"v": 2, "type": "wifi_set", "ssid": "Home-2.4G", "pass": SECRET}, 5)
+        res, _ = self.cmd_event("set")
+        self.assertTrue(res["ok"])
+        sent = next(m for m in self.ser.writes if m.get("type") == "wifi_set")
+        self.assertEqual((sent["ssid"], sent["pass"]), ("Home-2.4G", SECRET))
+        self.w.request_command("clear", {"v": 2, "type": "wifi_clear"}, 5)
+        res, _ = self.cmd_event("clear")
+        self.assertTrue(res["ok"])
+        self.ser.mode["reset_settings"] = "err:bad_field x"
+        self.w.request_command("reset", {"v": 2, "type": "reset_settings"}, 5)
+        res, _ = self.cmd_event("reset")
+        self.assertEqual((res["ok"], res["err"]), (False, "bad_field x"))
+
+    def test_unanswered_command_times_out_without_stalling_pushes(self):
+        self.start()
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+        n = len(self.ser.writes)
+        self.ser.mode["wifi_scan"] = "silent"
+        t0 = time.monotonic()
+        self.w.request_command("scan", {"v": 2, "type": "wifi_scan"}, 0.5)
+        res, _ = self.cmd_event("scan", timeout=4)
+        self.assertEqual((res["ok"], res["err"]), (False, "timeout"))
+        self.assertLess(time.monotonic() - t0, 3)
+        self.w.request_reset()
+        self.assertTrue(wait_for(lambda: len([m for m in self.ser.writes[n:] if m.get("type") in dv.KINDS]) >= 5))
+
+    def test_command_without_connection_reports_not_connected(self):
+        self.start(open_error=OSError("port busy"))
+        drain_until(self.events, lambda ev: any(e[:2] == ("status", "error") for e in ev))
+        self.w.request_command("scan", {"v": 2, "type": "wifi_scan"}, 2)
+        res, _ = self.cmd_event("scan")
+        self.assertEqual((res["ok"], res["err"]), (False, "not_connected"))
+
+    def test_password_never_logged_by_the_worker(self):
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        handler.setLevel(logging.DEBUG)
+        root = logging.getLogger()
+        old = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.removeHandler, handler)
+        self.addCleanup(root.setLevel, old)
+        qh = gui.QueueLogHandler()
+        gui.attach_log_handler(qh)
+        self.addCleanup(gui.detach_log_handler, qh)
+        self.start()
+        drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+        self.w.request_command("set", {"v": 2, "type": "wifi_set", "ssid": "Home-2.4G", "pass": SECRET}, 5)
+        self.cmd_event("set")
+        self.ser.mode["wifi_set"] = "err:bad_field pass"
+        self.w.request_command("set", {"v": 2, "type": "wifi_set", "ssid": "Home-2.4G", "pass": SECRET}, 5)
+        self.cmd_event("set")
+        self.assertNotIn(SECRET, stream.getvalue())
+        self.assertFalse([text for _lv, text in qh.drain() if SECRET in text])
+        self.assertIn("wifi_set", stream.getvalue())      # 记了命令类型，没记内容
+
+    def test_tcp_session_has_no_wifi_probe_and_reports_tcp_link(self):
+        board = FakeBoard()
+        self.addCleanup(board.close)
+        self.start(port=board.url, real_serial=True)
+        events = drain_until(self.events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5, timeout=10)
+        self.assertIn(("status", "v2", "已连接 v2"), events)
+        self.assertIn(("link", "tcp", "v2"), events)
+        self.assertEqual([m["type"] for m in board.received if m["type"] in dv.KINDS], list(dv.KINDS))
+        self.assertFalse(any(m["type"] == "wifi_status" for m in board.received))
+
+    def test_tcp_unreachable_reports_connect_error(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        self.start(port=f"tcp://127.0.0.1:{port}", real_serial=True)
+        events = drain_until(self.events, lambda ev: any(e[:2] == ("status", "error") for e in ev), timeout=10)
+        err = next(e for e in events if e[:2] == ("status", "error"))
+        self.assertIn("无法连接 tcp://127.0.0.1", err[2])
+
+
+class FakeWorker:
+    """App 测试用的假后台会话：记录请求，stop() 立刻发 done。"""
+    instances: list = []
+
+    def __init__(self, cfg, port, events, options=None, **_kw):
+        self.cfg, self.port, self.events, self.options = cfg, port, events, options
+        self.commands: list = []
+        self.started = False
+        FakeWorker.instances.append(self)
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.events.put(("done",))
+
+    def join(self, _t=None):
+        pass
+
+    def request_command(self, tag, msg, timeout=5.0):
+        self.commands.append((tag, msg, timeout))
+
+    def request_options(self, **_o):
+        pass
+
+    def request_reset(self):
+        pass
+
+
+BOARD = {"name": "epaper-sidescreen", "id": "a1b2c3", "ip": "192.168.1.50", "port": 7330, "fw": "1.3.0", "busy": False}
+
+
+class AppTests(unittest.TestCase):
+    """真实 tkinter 窗口（withdraw，不显示），假 worker / 假发现 / 空串口列表：不开任何串口或网络。"""
+
+    def setUp(self):
+        try:
+            import tkinter
+            self.root = tkinter.Tk()
+        except Exception as e:  # noqa: BLE001 - 没有显示环境时跳过
+            self.skipTest(f"tkinter 不可用：{e}")
+        self.root.withdraw()
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "config.json"
+        FakeWorker.instances = []
+        self.boards = [BOARD]
+        self.closed = False
+        self.addCleanup(self.shutdown)
+
+    def shutdown(self):
+        if not self.closed and hasattr(self, "app"):
+            self.app.on_close()
+        elif not hasattr(self, "app"):
+            self.root.destroy()
+
+    def make(self, **cfg_extra):
+        cfg = dict(host.DEFAULT_CONFIG, **cfg_extra)
+        self.app = gui.App(self.root, cfg=cfg, config_path=self.path, ports_fn=lambda: [],
+                           worker_factory=FakeWorker, discover_fn=lambda: list(self.boards))
+        self.root.update()
+        return self.app
+
+    def pump(self, cond=lambda: False, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.root.update()
+            self.app._drain_events()
+            if cond():
+                return True
+            time.sleep(0.01)
+        return cond()
+
+    def feed(self, *events):
+        for ev in events:
+            self.app.events.put(ev)
+        self.app._drain_events()
+        self.root.update()
+
+    def read(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_builds_headlessly_in_serial_mode_by_default(self):
+        app = self.make()
+        self.assertEqual(app.transport(), "serial")
+        self.assertEqual(app.port_box.winfo_manager(), "grid")
+        self.assertEqual(app.addr_box.winfo_manager(), "")
+        self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
+        self.assertEqual(app.wifi_var.get(), "板子 WiFi：—")
+        self.assertEqual(FakeWorker.instances, [])
+
+    def test_wifi_mode_shows_address_row_and_persists_choice(self):
+        self.path.write_text(json.dumps({"port": "COM9", "v2": {"mouse": True}}), encoding="utf-8")
+        app = self.make()
+        app.transport_var.set("wifi")
+        app.on_transport()
+        self.root.update()
+        self.assertEqual(app.addr_box.winfo_manager(), "grid")
+        self.assertEqual(app.port_box.winfo_manager(), "")
+        self.assertEqual(app.search_btn.winfo_manager(), "grid")
+        self.assertEqual(app.refresh_btn.winfo_manager(), "")
+        data = self.read()
+        self.assertEqual((data["transport"], data["port"], data["v2"]), ("wifi", "COM9", {"mouse": True}))
+        app.transport_var.set("serial")
+        app.on_transport()
+        self.assertEqual(self.read()["transport"], "serial")
+
+    def test_saved_wifi_settings_drive_auto_connect(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50")
+        self.assertEqual(app.transport(), "wifi")
+        self.assertEqual(app.addr_var.get(), "192.168.1.50")
+        app.auto_connect()
+        worker = FakeWorker.instances[0]
+        self.assertEqual(worker.port, "tcp://192.168.1.50")
+        self.assertTrue(worker.started)
+
+    def test_serial_stays_default_and_uses_serial_port(self):
+        app = self.make(port="COM_TEST")
+        app.auto_connect()
+        self.assertEqual(FakeWorker.instances[0].port, "COM_TEST")
+
+    def test_wifi_without_address_searches_instead_of_connecting(self):
+        app = self.make(transport="wifi")
+        app.auto_connect()
+        self.assertEqual(FakeWorker.instances, [])
+        self.assertTrue(self.pump(lambda: app._found))
+        self.assertEqual(app.selected_addr(), "192.168.1.50")       # 只有一块，自动选中
+        self.assertEqual(app.addr_var.get(), "epaper-sidescreen (a1b2c3) 192.168.1.50")
+
+    def test_connect_without_address_complains(self):
+        app = self.make(transport="wifi")
+        app.toggle_connection()
+        self.assertEqual(FakeWorker.instances, [])
+        self.assertIn("搜索", app.status_var.get())
+
+    def test_search_fills_combobox_with_boards_and_last_used(self):
+        self.boards = [BOARD, {**BOARD, "id": "ffeedd", "ip": "192.168.1.60", "busy": True}]
+        app = self.make(transport="wifi", wifi_addr="192.168.1.99")
+        app.search_boards()
+        self.assertEqual(str(app.search_btn.cget("state")), "disabled")
+        self.assertTrue(self.pump(lambda: app._found))
+        values = list(app.addr_box["values"])
+        self.assertEqual(values[0], "epaper-sidescreen (a1b2c3) 192.168.1.50")
+        self.assertIn("[占用]", values[1])
+        self.assertEqual(values[-1], "192.168.1.99")
+        self.assertEqual(str(app.search_btn.cget("state")), "normal")
+        app.addr_var.set(values[1])
+        self.assertEqual(app.selected_addr(), "192.168.1.60")
+        app.addr_var.set("  10.1.1.1  ")                              # 手填
+        self.assertEqual(app.selected_addr(), "10.1.1.1")
+
+    def test_search_with_no_boards_and_with_failure(self):
+        app = self.make(transport="wifi")
+        self.boards = []
+        app.search_boards()
+        self.assertTrue(self.pump(lambda: not app._searching))
+        self.assertIn("没找到", app.status_var.get())
+        app._discover_fn = lambda: (_ for _ in ()).throw(OSError("no network"))
+        app.search_boards()
+        self.assertTrue(self.pump(lambda: not app._searching))
+        self.assertIn("搜索失败", app.status_var.get())
+
+    def test_connecting_in_wifi_mode_remembers_the_address_and_locks_inputs(self):
+        app = self.make(transport="wifi")
+        app.addr_var.set("192.168.1.77")
+        app.toggle_connection()
+        self.assertEqual(self.read()["wifi_addr"], "192.168.1.77")
+        self.assertEqual(str(app.addr_box.cget("state")), "disabled")
+        self.assertEqual(str(app.mode_radios[0].cget("state")), "disabled")
+        app.toggle_connection()                                      # 断开
+        self.pump(lambda: app.worker is None)
+        self.assertEqual(str(app.addr_box.cget("state")), "normal")
+        self.assertEqual(str(app.conn_btn.cget("text")), "连接")
+
+    def test_wifi_label_and_provision_button_follow_link_and_status(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"))
+        self.assertEqual(app.wifi_var.get(), "板子 WiFi：读取中…")
+        self.assertEqual(str(app.wifi_btn.cget("state")), "normal")
+        for st, text in (({"type": "status", "st": "connected", "ssid": "Home-2.4G", "ip": "192.168.1.50"},
+                          "板子 WiFi：已连接 Home-2.4G · 192.168.1.50"),
+                         ({"type": "status", "st": "off"}, "板子 WiFi：未配置"),
+                         ({"type": "status", "st": "connecting", "ssid": "Home-2.4G"}, "板子 WiFi：连接中 Home-2.4G"),
+                         ({"type": "status", "st": "failed"}, "板子 WiFi：连接失败（密码错或找不到网络）")):
+            self.feed(("wifi", "status", st))
+            self.assertEqual(app.wifi_var.get(), text)
+        self.feed(("link", "serial", "v1"))
+        self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
+        self.feed(("link", "serial", "v2"))
+        self.feed(("link", "tcp", "v2"))
+        self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")      # WiFi 连接时不能配网
+        self.assertIn("已通过 WiFi 连接", app.wifi_var.get())
+
+    def test_tcp_label_shows_address_in_use(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50")
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        self.assertEqual(app.wifi_var.get(), "板子 WiFi：已通过 WiFi 连接 192.168.1.50")
+
+    def test_old_firmware_marks_wifi_unsupported(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"),
+                  ("cmd", "auto_status", {"ok": False, "err": "unknown_type", "scan": None, "status": None}))
+        self.assertIn("固件不支持", app.wifi_var.get())
+        self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
+
+    def test_disconnect_clears_wifi_state_and_closes_gate(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"), ("wifi", "status", {"type": "status", "st": "off"}))
+        app.toggle_connection()
+        self.pump(lambda: app.worker is None)
+        self.assertEqual(app.wifi_var.get(), "板子 WiFi：—")
+        self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
+
+    def open_dialog(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"), ("wifi", "status", {"type": "status", "st": "off"}))
+        app.open_wifi_dialog()
+        self.root.update()
+        self.assertIsNotNone(app.wifi_dialog)
+        return app, app.wifi_dialog, FakeWorker.instances[0]
+
+    def test_dialog_only_opens_over_usb_serial_v2(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50")
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        app.open_wifi_dialog()
+        self.assertIsNone(app.wifi_dialog)
+
+    def test_dialog_scan_lists_networks_and_selection_fills_ssid(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.scan()
+        self.assertEqual(worker.commands[-1][:2], ("scan", {"v": 2, "type": "wifi_scan"}))
+        self.assertEqual(worker.commands[-1][2], gui.SCAN_TIMEOUT_S)
+        self.assertEqual(str(dlg.scan_btn.cget("state")), "disabled")      # 扫描期间不能再点
+        self.feed(("cmd", "scan", {"ok": True, "err": "", "status": None, "scan": [
+            {"ssid": "Home-2.4G", "rssi": -52, "sec": True}, {"ssid": "Cafe", "rssi": -80, "sec": False}]}))
+        rows = [dlg.tree.item(i, "values") for i in dlg.tree.get_children()]
+        self.assertEqual(rows, [("Home-2.4G", "-52 dBm（强）", "是"), ("Cafe", "-80 dBm（弱）", "否（开放）")])
+        self.assertEqual(str(dlg.scan_btn.cget("state")), "normal")
+        first = dlg.tree.get_children()[0]
+        dlg.tree.selection_set(first)
+        self.root.update()
+        self.assertEqual(dlg.ssid_var.get(), "Home-2.4G")
+        dlg.ssid_var.set("Hidden-Net")                                     # 隐藏网络：直接改
+        self.assertEqual(dlg.ssid_var.get(), "Hidden-Net")
+
+    def test_dialog_scan_failure_shows_text(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.scan()
+        self.feed(("cmd", "scan", {"ok": False, "err": "timeout", "status": None, "scan": None}))
+        self.assertIn("超时", dlg.status_var.get())
+        self.assertEqual(str(dlg.scan_btn.cget("state")), "normal")
+
+    def test_dialog_write_sends_wifi_set_then_offers_wifi_mode_and_prefills_address(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.ssid_var.set("Home-2.4G")
+        dlg.pass_var.set(SECRET)
+        dlg.show_var.set(True)
+        dlg._toggle_show()
+        self.assertEqual(str(dlg.pass_entry.cget("show")), "")
+        dlg.write()
+        tag, msg, _timeout = worker.commands[-1]
+        self.assertEqual((tag, msg), ("set", {"v": 2, "type": "wifi_set", "ssid": "Home-2.4G", "pass": SECRET}))
+        self.feed(("cmd", "set", {"ok": True, "err": "", "status": None, "scan": None}))
+        self.assertIn("正在连接 Home-2.4G", dlg.status_var.get())
+        self.feed(("wifi", "status", {"type": "status", "st": "connecting", "ssid": "Home-2.4G"}))
+        self.assertEqual(dlg.hint_var.get(), "")
+        self.feed(("wifi", "status", {"type": "status", "st": "connected", "ssid": "Home-2.4G",
+                                      "ip": "192.168.1.50", "port": 7330}))
+        self.assertIn("已连接 Home-2.4G · 192.168.1.50", dlg.status_var.get())
+        self.assertIn("切到 WiFi", dlg.hint_var.get())
+        self.assertIn("192.168.1.50", dlg.hint_var.get())
+        self.assertEqual(app.addr_var.get(), "192.168.1.50")
+        data = self.read()
+        self.assertEqual(data["wifi_addr"], "192.168.1.50")
+        self.assertNotIn(SECRET, self.path.read_text(encoding="utf-8"))     # 密码绝不进配置
+        self.assertEqual(app.transport(), "serial")                          # 只预填，不自动切
+
+    def test_dialog_ignores_stale_status_of_previous_network(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.ssid_var.set("New-Net")
+        dlg.write()
+        self.feed(("cmd", "set", {"ok": True, "err": "", "status": None, "scan": None}),
+                  ("wifi", "status", {"type": "status", "st": "connected", "ssid": "Old-Net", "ip": "10.0.0.9"}))
+        self.assertEqual(dlg.hint_var.get(), "")
+        self.assertNotIn("wifi_addr", self.read() if self.path.exists() else {})
+
+    def test_dialog_failed_connection_hint_and_write_error(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.ssid_var.set("Home-2.4G")
+        dlg.write()
+        self.feed(("cmd", "set", {"ok": False, "err": "bad_field pass", "status": None, "scan": None}))
+        self.assertIn("bad_field pass", dlg.status_var.get())
+        dlg.write()
+        self.feed(("cmd", "set", {"ok": True, "err": "", "status": None, "scan": None}),
+                  ("wifi", "status", {"type": "status", "st": "failed", "ssid": "Home-2.4G"}))
+        self.assertIn("检查密码", dlg.hint_var.get())
+
+    def test_dialog_validates_before_sending(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.write()
+        self.assertIn("请先选", dlg.status_var.get())
+        dlg.ssid_var.set("x" * 33)
+        dlg.write()
+        self.assertIn("名称太长", dlg.status_var.get())
+        dlg.ssid_var.set("ok")
+        dlg.pass_var.set("p" * 64)
+        dlg.write()
+        self.assertIn("密码太长", dlg.status_var.get())
+        self.assertEqual(worker.commands, [])
+
+    def test_dialog_clear_and_factory_reset_confirm(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.clear()
+        self.assertEqual(worker.commands[-1][:2], ("clear", {"v": 2, "type": "wifi_clear"}))
+        self.feed(("cmd", "clear", {"ok": True, "err": "", "status": None, "scan": None}))
+        self.assertIn("已清除", dlg.status_var.get())
+        asked = []
+        with patch.object(app, "ask_yes_no", side_effect=lambda *a, **k: asked.append(a) or False):
+            dlg.reset()
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(len(worker.commands), 1)                           # 没确认就不发
+        with patch.object(app, "ask_yes_no", return_value=True):
+            dlg.reset()
+        self.assertEqual(worker.commands[-1][:2], ("reset", {"v": 2, "type": "reset_settings"}))
+        self.feed(("cmd", "reset", {"ok": True, "err": "", "status": None, "scan": None}))
+        self.assertIn("恢复出厂", dlg.status_var.get())
+
+    def test_dialog_status_line_tracks_board_and_close_clears_password(self):
+        app, dlg, worker = self.open_dialog()
+        self.assertIn("未配置", dlg.status_var.get())
+        self.feed(("wifi", "status", {"type": "status", "st": "connecting", "ssid": "X"}))
+        self.assertIn("连接中", dlg.status_var.get())
+        dlg.pass_var.set(SECRET)
+        dlg.close()
+        self.root.update()
+        self.assertEqual(dlg.pass_var.get(), "")
+        self.assertEqual(dlg.pass_entry.get() if dlg.top.winfo_exists() else "", "")
+        self.assertIsNone(app.wifi_dialog)
+
+    def test_dialog_disables_actions_when_usb_goes_away(self):
+        app, dlg, worker = self.open_dialog()
+        self.feed(("link", "tcp", "v2"))
+        for b in (dlg.scan_btn, dlg.write_btn, dlg.clear_btn, dlg.reset_btn):
+            self.assertEqual(str(b.cget("state")), "disabled")
+        self.assertIn("已断开", dlg.status_var.get())
+
+    def test_closing_the_app_closes_the_dialog_and_clears_password(self):
+        app, dlg, worker = self.open_dialog()
+        dlg.pass_var.set(SECRET)
+        self.closed = True
+        app.on_close()
+        self.assertIsNone(app.wifi_dialog)
+        self.assertEqual(dlg.pass_var.get(), "")
 
 
 if __name__ == "__main__":

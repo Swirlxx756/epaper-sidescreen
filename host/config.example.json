@@ -1,6 +1,8 @@
 {
   "_comment": "Copy to config.json (same folder) and edit. null = auto. Command-line flags override these.",
   "port": null,
+  "transport": "serial",
+  "wifi_addr": null,
   "baud": 115200,
   "interval": 10,
   "handshake_timeout": 120,

@@ -264,6 +264,33 @@ static bool parseMouse(JsonObjectConst o, Mouse& m, HandleResult& r) {
 }
 
 // ---------------------------------------------------------------------
+// Device commands (v2). Only parsed and validated here; the secret never
+// goes into an error text.
+// ---------------------------------------------------------------------
+// A JSON string of 0..maxLen bytes (no embedded NUL) copied into dst
+// (capacity maxLen + 1). `required`: null / missing is an error.
+static bool getWifiStr(JsonVariantConst v, const char* field, size_t minLen, size_t maxLen, bool required,
+                       char* dst, HandleResult& r) {
+  dst[0] = '\0';
+  if (v.isNull()) return required ? fail(r, "missing_field", field) : true;
+  if (!v.is<const char*>()) return fail(r, "bad_field", field);
+  JsonString js = v.as<JsonString>();
+  size_t n = js.size();
+  if (n < minLen || n > maxLen || memchr(js.c_str(), '\0', n) != nullptr) return fail(r, "bad_field", field);
+  memcpy(dst, js.c_str(), n);
+  dst[n] = '\0';
+  return true;
+}
+
+static bool parseWifiSet(JsonObjectConst o, HandleResult& r) {
+  if (getWifiStr(o["ssid"], "ssid", 1, PROTO_SSID_MAX, true, r.ssid, r) &&
+      getWifiStr(o["pass"], "pass", 0, PROTO_PASS_MAX, false, r.pass, r))
+    return true;
+  r.ssid[0] = r.pass[0] = '\0';  // nothing half-parsed is handed back
+  return false;
+}
+
+// ---------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------
 HandleResult tooLongResult() {
@@ -340,6 +367,23 @@ HandleResult handleLine(ViewState& view, const char* line, size_t len) {
     if (!ok) return r;
     view.hasData = true;
     view.v2 = true;
+    r.kind = strcmp(type, "dash") == 0     ? KIND_DASH
+             : strcmp(type, "quota") == 0  ? KIND_QUOTA
+             : strcmp(type, "models") == 0 ? KIND_MODELS
+             : strcmp(type, "heat") == 0   ? KIND_HEAT
+                                           : KIND_MOUSE;
+  } else if (strcmp(type, "wifi_scan") == 0 || strcmp(type, "wifi_set") == 0 || strcmp(type, "wifi_status") == 0 ||
+             strcmp(type, "wifi_clear") == 0 || strcmp(type, "reset_settings") == 0) {
+    if (ver != 2) return fail(r, "bad_version"), r;
+    if (strcmp(type, "wifi_set") == 0) {
+      if (!parseWifiSet(root, r)) return r;  // `view` is never touched by commands
+      r.cmd = CMD_WIFI_SET;
+    } else {
+      r.cmd = strcmp(type, "wifi_scan") == 0     ? CMD_WIFI_SCAN
+              : strcmp(type, "wifi_status") == 0 ? CMD_WIFI_STATUS
+              : strcmp(type, "wifi_clear") == 0  ? CMD_WIFI_CLEAR
+                                                 : CMD_RESET_SETTINGS;
+    }
   } else {
     fail(r, "unknown_type");
     return r;
