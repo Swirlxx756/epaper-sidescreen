@@ -127,7 +127,7 @@
 // Diagnostic build only: 1 = boot screen is the calibration frame
 // (src/tri_calib.h, three bands black | red/yellow | white) instead of the
 // normal boot text. The dashboard is unchanged. See env
-// waveshare_esp32_42tri_calib and docs/tricolor-red-screen-diagnosis.md.
+// waveshare_esp32_42tri_calib and firmware/README.md section 9.5a.
 #ifndef EPD_TRI_TEST_PATTERN
 #define EPD_TRI_TEST_PATTERN 0
 #endif
@@ -141,6 +141,6 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 #define FW_PROTO   "v2"  // protocol: v1 stats + v2 dashboard blocks
 // Firmware release. Three-colour builds print it before READY as
 // "DIAG fw version=... test_pattern=N" (READY itself is unchanged).
-//   1.1.0  P-29: production three-colour env pinned to v2_old / ry_invert 0
+//   1.1.0  production three-colour env pinned to v2_old / ry_invert 0
 //   1.2.0  dashboard v2: protocol v2 blocks + new 400x300 screen (READY says v2)
 #define FW_VERSION "1.2.0"

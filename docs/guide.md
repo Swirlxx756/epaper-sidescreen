@@ -5,10 +5,10 @@
 **先看你的屏幕：**
 
 - **黑白屏**（4.2 / 2.9 / 7.5 寸）：照本指南第 1 到 7 节做。
-- **4.2 寸三色屏**（黑白红或黑白黄）：**不要按本指南烧黑白固件**，改看 [三色屏上手入口](quickstart-42-tricolor.md)。那里有当前进度、未验收事项、烧录、选串口、运行和停止方法，不需要照片或型号证据。停机历史和证据边界见 [最终交接](tricolor-final-handoff.md)。
+- **4.2 寸三色屏**（黑白红或黑白黄）：**不要按本指南烧黑白固件**，改看仓库根目录的 [`README.md`](../README.md)（烧录、运行）和 [`firmware/README.md`](../firmware/README.md) 第 9 节（三色屏参数和刷新规则）。
 - 其他尺寸或颜色：本项目没有对应驱动，先不要烧录。
 
-本文命令里的 `C:\Lanes\P` 是仓库目录，换成你自己的路径。
+本文命令里的 `C:\Users\27189\Desktop\epaper-sidescreen` 是仓库目录，换成你自己的路径。
 
 ## 目录
 
@@ -72,7 +72,7 @@
 
 ## 1. 确认屏幕型号（本设备可跳过）
 
-**本文这台 4.2 寸三色设备已经确认是微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（WS42TRI）。不需要再做本节核对，也不需要照片或型号证据。** 下面只用于黑白屏或其他来源的屏幕。
+**本项目这台 4.2 寸三色设备是微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（WS42TRI），不需要做本节核对。** 下面只用于黑白屏或其他来源的屏幕。
 
 ### 1.1 去哪里看
 
@@ -101,10 +101,10 @@
 
 | 屏幕型号 | 尺寸 | 状态 |
 |---|---|---|
-| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 用独立 env `waveshare_esp32_42tri`，见 [三色屏上手入口](quickstart-42-tricolor.md) |
+| 4.2inch e-Paper (B) / (C) | 4.2 寸 400×300 | 用独立 env `waveshare_esp32_42tri`，见 [`README.md`](../README.md) |
 | 2.9 寸 (B)、7.5 寸 (B) 等 | — | **不支持**，不要烧录 |
 
-型号不在表里，先不要烧录：先确认驱动芯片和分辨率。4.2 寸三色按 [三色屏上手入口](quickstart-42-tricolor.md) 继续。
+型号不在表里，先不要烧录：先确认驱动芯片和分辨率。4.2 寸三色按 [`README.md`](../README.md) 继续。
 
 ### 1.3 微雪驱动板的两个拨码开关（路线 A）
 
@@ -322,7 +322,7 @@ env 是 `platformio.ini` 里的一套构建配置，对应一种板子。在 VS 
 |---|---|
 | `waveshare_esp32`（默认） | 路线 A：微雪驱动板 + 黑白屏 |
 | `esp32s3` | 路线 B：ESP32-S3 |
-| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏，见 [三色屏上手入口](quickstart-42-tricolor.md) |
+| `waveshare_esp32_42tri` | 微雪驱动板 + 4.2 寸三色屏，见 [`README.md`](../README.md) |
 
 选错 env，引脚就不对，屏幕不亮或串口没反应。
 
@@ -426,7 +426,7 @@ READY epaper-sidescreen v1 GDEY042T81 400x300
 - [ ] 看到 `READY ...`，或发 `ping` 收到 `OK`。
 - [ ] 屏幕显示 “Waiting for host...”（电脑端程序没跑时这是正常的）。
 
-> 注意区分：**收到 `OK` 只说明串口和固件正常，不说明屏幕已经显示。屏幕是否真的显示正确，要看实屏。**
+> 注意区分：**收到 `OK` 只说明串口和固件正常，不说明屏幕已经显示。屏幕是否显示正确，要看实屏。**
 
 ---
 
@@ -449,7 +449,7 @@ READY epaper-sidescreen v1 GDEY042T81 400x300
 ### 6.2 安装依赖
 
 ```bat
-cd C:\Lanes\P\host
+cd C:\Users\27189\Desktop\epaper-sidescreen\host
 python -m pip install -r requirements.txt
 python -c "import serial, psutil; print('ok')"
 ```
@@ -504,7 +504,7 @@ python epaper_host.py --port COM5
 | `-v` | 输出调试日志 |
 | `--log host.log` | 日志同时写入文件 |
 
-**三色屏**的运行和等待见 [三色屏上手入口](quickstart-42-tricolor.md) §3–§4。三色屏两次刷新至少隔 180 秒，不会每 10 秒更新。
+**三色屏**的运行见 [`README.md`](../README.md)。三色屏两次刷新至少隔 180 秒，不会每 10 秒更新。
 
 **看结果**：日志里应出现下面两行，Ctrl + C 停止程序。
 
@@ -513,7 +513,7 @@ connected to COM5 @ 115200
 board: OK
 ```
 
-黑白屏几秒内会从 “Waiting for host...” 变成仪表盘，右上角显示 `ONLINE`。这一步是**软件结果**（串口通、固件回复了）；屏幕画面是否正常要用眼睛看。
+黑白屏几秒内会从 “Waiting for host...” 变成仪表盘，右上角显示 `ONLINE`。这一步只说明串口通、固件回复了；屏幕画面是否正常要用眼睛看。
 
 ### 6.7 配置文件（可选）
 
@@ -544,7 +544,7 @@ board: OK
 
 ```bat
 schtasks /Create /TN "EpaperHost" /SC ONLOGON /RL LIMITED ^
-  /TR "\"C:\Users\你的用户名\AppData\Local\Programs\Python\Python312\pythonw.exe\" \"C:\Lanes\P\host\epaper_host.py\" --port COM5 --log C:\Lanes\P\host\host.log"
+  /TR "\"C:\Users\你的用户名\AppData\Local\Programs\Python\Python312\pythonw.exe\" \"C:\Users\27189\Desktop\epaper-sidescreen\host\epaper_host.py\" --port COM5 --log C:\Users\27189\Desktop\epaper-sidescreen\host\host.log"
 ```
 
 `pythonw.exe` 和 `epaper_host.py` 的路径换成你自己的（`where.exe pythonw` 可查；cmd 里 `where pythonw` 也行）。`pythonw` 没有窗口，**一定要加 `--log`**，否则出问题看不到原因。删除任务：
@@ -661,7 +661,7 @@ schtasks /Delete /TN "EpaperHost" /F
 6. PlatformIO 编译或上传的完整报错（从第一个 `error:` 开始）。
 7. 串口监视器里发 `ping` 后看到的内容。
 
-不需要照片，也不需要重新检查硬件型号。三色屏的边界和下一步见 [最终交接](tricolor-final-handoff.md)。
+文字描述就够，不需要照片。
 
 ---
 
@@ -705,7 +705,7 @@ schtasks /Delete /TN "EpaperHost" /F
 
 ### 9.4 已知限制
 
-- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立 env `waveshare_esp32_42tri`，见 [三色屏上手入口](quickstart-42-tricolor.md)；2.9 / 7.5 寸三色不支持。
+- 黑白屏只支持 4.2 寸 400×300、2.9 寸 296×128（横屏显示，固件把 128×296 旋转了）、7.5 寸 800×480。4.2 寸三色有独立 env `waveshare_esp32_42tri`，见 [`README.md`](../README.md)；2.9 / 7.5 寸三色不支持。
 - 屏幕标签是英文，固件没有中文字库。
 - 不是高刷屏：黑白最快 5 秒刷新一次，三色至少隔 180 秒（从上次刷新完成起算）。
 - token 依赖 tokscale 或 ccusage；GPU 依赖 `nvidia-smi`。

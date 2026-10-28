@@ -1,0 +1,96 @@
+# epaper-sidescreen
+
+ESP32 墨水屏副屏。电脑上的 Python 程序读 Token Monitor 的本机文件和 Rapoo 鼠标电量，通过 USB 串口一行一行发 JSON 给 ESP32，ESP32 把它画到 4.2 寸三色墨水屏上。
+
+```
+电脑 (host/) --USB 串口 115200，JSON 行--> ESP32 (firmware/) --SPI--> 墨水屏
+```
+
+## 目录
+
+```
+firmware/   ESP32 固件（PlatformIO + GxEPD2），含电脑端测试和离线预览
+host/       电脑端程序：epaper_host.py（命令行）、gui.py（小窗口）、测试
+tools/      串口抓取等辅助脚本
+docs/       使用指南和串口协议
+```
+
+## 当前状态
+
+- 屏幕：微雪 e-Paper ESP32 Driver Board + 4.2 寸 400×300 三色屏（黑 / 白 / 红）。
+- 固件 1.2.0，串口协议 v2，env 是 `waveshare_esp32_42tri`。
+- 仪表盘 v2 布局：
+  - 左栏：TOKENS（总量）、QUOTA（各家额度）。
+  - 右栏：ACTIVITY 日历热图、TREND 趋势、MODELS 模型排行。
+  - 右上角：鼠标电量和在线图标。左下角：数据时间。
+- 还保留旧的黑白屏 env（`waveshare_esp32`、`esp32s3`），用法见 `docs/guide.md`。
+
+## 刷新规则
+
+三色屏只做全屏刷新，一次约 15～25 秒。
+
+两次刷新之间，必须从上一次刷新结束起至少隔 180 秒。所以固件开机后先显示开机画面，第一个数据画面要等约 3 分钟才出现。
+
+电脑端每 10 秒发一次数据，这只是发送频率，不是屏幕刷新频率。
+
+## 编译和烧录
+
+先关掉电脑端程序和串口监视器，再在 `firmware/` 目录执行：
+
+```bash
+pio run -e waveshare_esp32_42tri -t upload --upload-port COM3
+```
+
+COM 号以 `py -3.14 host\epaper_host.py --list-ports` 当场列出的为准。
+
+PlatformIO 如果不在 PATH 里，用 `~/.platformio/penv/Scripts/pio.exe`。
+
+这个 env 固定用 `v2_old` 驱动路径和 `EPD_TRI_V2_OLD_RY_INVERT=0`。这块屏上实测这组参数显示正确，旧默认值会整屏变红。细节见 `firmware/README.md` 第 9 节。
+
+## 运行电脑端程序
+
+小窗口（推荐，打开后自动连接）：
+
+```bat
+pyw -3.14 host\gui.py
+```
+
+命令行：
+
+```bat
+py -3.14 host\epaper_host.py --port COM3
+```
+
+一个串口同一时间只能被一个程序打开。烧录前先关掉它们。
+
+## 配置
+
+把 `host/config.example.json` 复制成 `host/config.json` 再改。`config.json` 不进 git。
+
+常用键有 `port`、`interval`，以及 `v2` 下的 `primary`（今日 / 累计）和 `heat_weeks`。完整说明见 `host/README.md`。
+
+## 测试
+
+电脑端程序（在仓库根目录）：
+
+```bat
+py -3.14 -m unittest discover -s host/tests
+```
+
+固件电脑端测试（`test_tri`、`test_dash`）的命令见 `firmware/README.md` 第 9.7 节。
+
+离线预览屏幕（在 `firmware/` 目录，数字是放大倍数）：
+
+```bash
+bash test/preview/run.sh 3
+```
+
+预览图输出在 `firmware/test/preview/out/`。它只反映绘图代码，墨水屏上的对比度和红色要烧录后看实屏。
+
+## 文档
+
+- `docs/guide.md`：接线、装环境、烧录、运行、排错的完整指南（含黑白屏）。
+- `docs/dashboard-v2-protocol.md`：v2 串口协议。
+- `firmware/README.md`：固件参考手册（env、配置、协议、三色屏参数、测试）。
+- `firmware/VENDOR_SOURCES.md`：三色驱动对应的微雪厂商代码来源。
+- `host/README.md`：电脑端程序参考（数据来源、配置、v2、GUI、开机自启）。

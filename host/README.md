@@ -32,13 +32,19 @@ python epaper_host.py --list-ports
 run_host_tricolor.bat --port COM5
 ```
 
-等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 10 秒发送最新 stats。这是发送频率，不是屏幕刷新频率：**屏幕由三色固件控制，从上一次刷新完成起至少 180 秒才刷下一次**。批处理不改屏幕类型、不烧录。`OK` 只表示消息已收到，不代表画面已刷新。三色屏的进度、选口和等待见 [三色屏上手入口](../docs/quickstart-42-tricolor.md)。
+等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 10 秒发送最新 stats。这是发送频率，不是屏幕刷新频率：**屏幕由三色固件控制，从上一次刷新完成起至少 180 秒才刷下一次**。批处理不改屏幕类型、不烧录。`OK` 只表示消息已收到，不代表画面已刷新。三色屏的烧录和刷新规则见 [`README.md`](../README.md) 和 [`firmware/README.md`](../firmware/README.md) 第 9 节。
 
-不采集真实数据、只发固定示例的入口是 `dashboard_demo.py`，见 [dashboard-shell-demo.md](../docs/dashboard-shell-demo.md)。两个程序不能同时占用同一串口。
+不采集真实数据、只发固定示例（协议 v1，顶部显示 `DEMO 12:34`）的入口是 `dashboard_demo.py`。它不读 `config.json`，不调用 psutil、nvidia-smi、tokscale、ccusage。两个程序不能同时占用同一串口。
 
-**历史记录（2026-10-28）**：P-37 在 15:57 左右核对时，P-32 主机已退出；日志末行为 12:30:38 `bye`，最后已知刷新为 12:29:30，停止后的离线刷新未观测。这不是本次重新核对的运行状态。正式配置、已接受 bin 的完整 SHA、依赖限制和三个证据缺口见 [三色屏上手入口](../docs/quickstart-42-tricolor.md) 与 [最终交接](../docs/tricolor-final-handoff.md)；整体功能仍未验收。
+```bat
+python -S dashboard_demo.py --dry-run       只打印一条 JSON，不开串口
+python dashboard_demo.py --list-ports       只列端口
+python dashboard_demo.py --port COM5        持续发送；Ctrl+C 停止
+```
 
-**正常停止**：常驻模式按 `Ctrl+C`，批处理询问 `Terminate batch job (Y/N)?` 时选 `Y`。`tools/host_runner.py` 用 `--stop-file` 触发同一套正常退出；停止标记必须对应正在运行的 runner 和实际 stop 路径，不要按历史 PID 强杀，也不要在新工作区建一个同名文件就宣称停了。停止只表示不再发送 stats；屏幕可能还有一次离线刷新，串口关闭不等于刷新完成。
+发送模式只需要 pyserial，不要加 `-S`。
+
+**正常停止**：常驻模式按 `Ctrl+C`，批处理询问 `Terminate batch job (Y/N)?` 时选 `Y`。`tools/host_runner.py` 用 `--stop-file` 触发同一套正常退出。停止只表示不再发送 stats；屏幕可能还有一次离线刷新，串口关闭不等于刷新完成。
 
 批处理接受全部原参数，例如 `--config my-tricolor.json --port COM5`、`--baud 115200`、`--log host.log`。它不会创建或覆盖 `config.json`；没有配置文件时用内置默认值，有旧配置时仍读取它。需要独立配置时，将 `config.example.json` 复制到一个尚不存在的文件再编辑，用 `--config` 指定。`--port`、`--baud`、`--interval` 命令行值优先。
 
@@ -174,9 +180,9 @@ schtasks /Create /TN "EpaperHost" /SC ONLOGON /RL LIMITED ^
 python -m unittest discover -s host/tests -v
 ```
 
-测试使用模拟串口，覆盖长刷新期间持续应答、无回应、乱码/ERR、读写断连、恢复与资源回收、原入口 dry-run 的真实系统采集格式，以及 `dashboard_demo.py` 的固定示例。测试不打开真实设备、不安装驱动、不烧录。软件通过不代表实屏通过。
+测试使用模拟串口，覆盖长刷新期间持续应答、无回应、乱码/ERR、读写断连、恢复与资源回收、原入口 dry-run 的真实系统采集格式，以及 `dashboard_demo.py` 的固定示例。测试不打开真实设备、不安装驱动、不烧录。
 
-三色屏的实物联调（选 COM、等待、抓日志、断线恢复、停止条件）按 [联调交接](../docs/tricolor-production-handoff.md) 执行。`OK`/`refresh done` 都不代表画面通过。
+接真实三色屏时：先 `--list-ports` 选对 COM，再运行主机；烧录或重启后，屏幕要等 180 秒以上才会换成数据画面。`OK`/`refresh done` 只说明串口和驱动正常，画面要看实屏。
 
 ## 8. 仪表盘 v2（固件是 v2 时）
 

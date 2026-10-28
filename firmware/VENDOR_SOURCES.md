@@ -12,16 +12,16 @@
 | **GH-BC** | 同仓库 `RaspberryPi_JetsonNano/c/lib/e-Paper/EPD_4in2bc.c` | 同上提交 | 同上 |
 | **GH-PY** | 同仓库 `RaspberryPi_JetsonNano/python/lib/waveshare_epd/epd4in2b_V2.py` | 同上提交 | 同上 |
 | **GH-ARD** | 同仓库 `Arduino/epd4in2b_V2/epd4in2b_V2.cpp`、`epdif.cpp`（Copyright Waveshare, Nov 25 2020） | 同上提交 | 同上 |
-| **ESP32-PKG** | 微雪 E-Paper ESP32 Driver Board 官方示例包 `esp32-waveshare-epd`：`EPD_4in2b_V2.cpp`、`EPD_4in2b_V2_old.cpp`、`EPD_4in2bc.cpp`、`DEV_Config.cpp` | 本轮**没有**读取该包；只引用仓库内已有的逐行核查记录 `docs/local-demo-review.md`（P-12）。官方下载入口在微雪 Wiki 的 E-Paper ESP32 Driver Board 页面 | 同上（微雪示例） |
+| **ESP32-PKG** | 微雪 E-Paper ESP32 Driver Board 官方示例包 `esp32-waveshare-epd`：`EPD_4in2b_V2.cpp`、`EPD_4in2b_V2_old.cpp`、`EPD_4in2bc.cpp`、`DEV_Config.cpp` | 没有重新读取该包原文；下表中 ESP32-PKG 的行号来自早期的逐行核对。官方下载入口在微雪 Wiki 的 E-Paper ESP32 Driver Board 页面 | 同上（微雪示例） |
 | **WIKI** | 微雪 Wiki “4.2inch e-Paper Module (B) Manual”，<https://www.waveshare.com/wiki/4.2inch_e-Paper_Module_(B)_Manual> | 2026-10-28 访问 | — |
 
 ## 2. 行为与依据
 
 | 行为 | 实现 | 依据 |
 |---|---|---|
-| 引脚 SCK13 / DIN14 / CS15 / DC27 / RST26 / BUSY25 | `config.h` `BOARD_WAVESHARE_ESP32` | ESP32-PKG `DEV_Config.h:47-52`（见 local-demo-review §3.3） |
+| 引脚 SCK13 / DIN14 / CS15 / DC27 / RST26 / BUSY25 | `config.h` `BOARD_WAVESHARE_ESP32` | ESP32-PKG `DEV_Config.h:47-52` |
 | 软件 SPI，模式 0，MSB 先，每字节单独拉 CS | `EpdTri::writeByte` | GH-ARD `epdif.cpp` `EPD_SendData()`；ESP32-PKG `DEV_SPI_WriteByte()` |
-| 读回：DIN 切成输入，SCK 低电平期间采样，8 位 | `EpdTri::readByte` | GH-ARD `epdif.cpp` `EPD_ReadData()`；ESP32-PKG `DEV_SPI_ReadByte()`（local-demo-review §3.3） |
+| 读回：DIN 切成输入，SCK 低电平期间采样，8 位 | `EpdTri::readByte` | GH-ARD `epdif.cpp` `EPD_ReadData()`；ESP32-PKG `DEV_SPI_ReadByte()` |
 | 自动选择：复位 → DC=0 发 `0x2F` → 等 50 ms → DC=1 读 1 字节；`0x01` 走新路径，其他走旧路径 | `EpdTri::begin` / `probe` | GH-C `EPD_4IN2B_V2_Init()`；GH-ARD `Epd::Init()`；ESP32-PKG `EPD_4in2b_V2.cpp:185-209` |
 | 复位：高 200 ms → 低 N → 高 200 ms；V2 N=2 ms | `EpdTri::reset` | GH-C / GH-PY / GH-ARD `Reset()` |
 | B/C V1 复位低电平 200 ms | 同上 | ESP32-PKG `EPD_4in2bc.cpp:91-99`（GH-BC 为 2 ms，可用 `EPD_TRI_RESET_LOW_MS` 覆盖） |
@@ -50,11 +50,13 @@
 
 两种写法各自是自洽的：反相时“全白”对应 `0x00`，不反相时对应 `0xFF`。本固件只保留一份平面数据，发送时统一按同一个开关处理，所以不会出现“图像反相、背景不反相”的情况。
 
-默认值取 `1`（反相），理由是厂商 ESP32 主线文件 `EPD_4in2b_V2.cpp` 和 GitHub 上的两种参考实现（C、Python）都这样写。这只是选择了来源，**没有在实物上验证**。走 v2_old 路径时红/黄区域和白底颠倒，就把开关设为 `0`。固件不会根据 `_old` 文件名自动切换，也不会自动尝试另一种极性。
+`config.h` 的通用默认取 `1`（反相），理由是厂商 ESP32 主线文件 `EPD_4in2b_V2.cpp` 和 GitHub 上的两种参考实现（C、Python）都这样写。走 v2_old 路径时红/黄区域和白底颠倒，就把开关设为 `0`。固件不会根据 `_old` 文件名自动切换，也不会自动尝试另一种极性。
 
-### 3.1 实物反馈后的对照（P-20 → P-21）
+### 3.1 这块屏上的实测
 
-P-20 实测走的是 `v2_old`、`ry_invert=1`（读回 `0xFF` ×3，属于 else 兜底），用户反馈“整屏红色，没有图文”。白底时 RY 平面全是 `0xFF`，反相后 `0x13` 几乎全部送出 `0x00`。同样使用 `0x04`/`0x00 0F`/`0x10`/`0x13`/`0x12` 旧命令集的 `EPD_4in2bc` 和 `EPD_4in2b_V2_old` 都以 `0xFF` 作为 `0x13` 的白色清屏值。按它们的约定，这组字节恰好对应整屏着色，与反馈一致。这只是推断，**默认值没有改**，实屏结果也未确认；单次复测方案和诊断 env `waveshare_esp32_42tri_calib` 见 `docs/tricolor-red-screen-diagnosis.md`。
+这块屏用旧默认（`auto_v2`，读回 `0xFF` ×3 走 `v2_old` 兜底，`ry_invert=1`）时，显示整屏红色，没有图文。白底时 RY 平面全是 `0xFF`，反相后 `0x13` 几乎全部送出 `0x00`。同样使用 `0x04`/`0x00 0F`/`0x10`/`0x13`/`0x12` 旧命令集的 `EPD_4in2bc` 和 `EPD_4in2b_V2_old` 都以 `0xFF` 作为 `0x13` 的白色清屏值，按它们的约定，这组字节恰好对应整屏着色。
+
+改成固定 `v2_old` + `ry_invert=0` 后，校准图和仪表盘都显示正常。所以正式 env `waveshare_esp32_42tri` 用这一组参数。推测原因是这块屏的旧路径 RY 极性按原始 `ry` 解释，但没有进一步证实。诊断 env 是 `waveshare_esp32_42tri_calib`，见 `README.md` 9.5a。
 
 ## 4. 与厂商实现的差异
 

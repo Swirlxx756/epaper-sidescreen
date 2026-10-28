@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Passive serial capture for the P-32 production bring-up.
+"""Passive serial capture for the production bring-up.
 
 Modes (never writes data to the board):
   quiet  open with DTR/RTS inactive; PASS after SECONDS of continuous silence.
@@ -44,7 +44,7 @@ class Writer:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="P-32 passive serial capture")
+    ap = argparse.ArgumentParser(description="passive serial capture")
     ap.add_argument("port", help="COM port, e.g. COM3")
     ap.add_argument("seconds", type=float, help="silence window for quiet; capture length otherwise")
     ap.add_argument("mode", choices=("quiet", "reset", "listen"))

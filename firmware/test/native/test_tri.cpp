@@ -336,7 +336,7 @@ static void test_planes() {
   CHECK(p.black[3] == 0xFF && p.ry[3] == 0x00);
 }
 
-// P-21: the bring-up read 0xFF,0xFF,0xFF. That must be logged as the
+// Bring-up on the real panel read 0xFF,0xFF,0xFF. That must be logged as the
 // vendor's else branch, never as a confirmed old panel.
 static void test_probe_ff_fallback() {
   puts("auto_v2 reading 0xFF x3 -> v2_old, logged as fallback, not as identification");
@@ -388,7 +388,7 @@ static void test_planes_diag() {
 }
 
 // Calibration frame: expected bytes are written out by hand from the band
-// layout documented in tri_calib.h / docs/tricolor-red-screen-diagnosis.md.
+// layout documented in tri_calib.h.
 static void test_calibration(bool inv) {
   printf("calibration frame through v2_old, ry_invert=%d: exact bytes on the wire\n", inv);
   FakePanel f(FakePanel::OLD);
@@ -465,7 +465,7 @@ static void test_red_screen_model() {
 }
 
 // ---------------------------------------------------------------------
-// Production env (P-29). The flags live in platformio.ini, so read them
+// Production env. The flags live in platformio.ini, so read them
 // from there: run the test from firmware/ (see README §9.7).
 // ---------------------------------------------------------------------
 typedef std::map<std::string, std::vector<std::string>> EnvFlags;  // env -> -D tokens
@@ -518,7 +518,7 @@ static void test_env_flags() {
   const auto& prod = envs["waveshare_esp32_42tri"];
   CHECK(hasFlag(prod, "-DEPD_PANEL=4"));
   CHECK(hasFlag(prod, "-DEPD_TRI_PROFILE=2"));          // v2_old, no 0x2F read-back
-  CHECK(hasFlag(prod, "-DEPD_TRI_V2_OLD_RY_INVERT=0"));  // 0x13 = raw ry (P-24 result A)
+  CHECK(hasFlag(prod, "-DEPD_TRI_V2_OLD_RY_INVERT=0"));  // 0x13 = raw ry (calibrated on the real panel)
   CHECK(hasFlag(prod, "-DEPD_TRI_TEST_PATTERN=0"));      // normal boot screen, not calibration
   CHECK(countPrefix(prod, "-DEPD_TRI_MIN_REFRESH_MS") == 0);  // 180 s default kept
   CHECK(countPrefix(prod, "-DEPD_TRI_PROFILE") == 1 && countPrefix(prod, "-DEPD_TRI_V2_OLD_RY_INVERT") == 1 &&
@@ -536,8 +536,8 @@ static void test_env_flags() {
 // The production driver configuration (fixed v2_old, ry_invert 0) on a
 // dashboard-like frame, twice in a row (online, then with the OFFLINE
 // badge): no read-back, every refresh starts from reset, both planes go out
-// exactly as drawn. Under the H1 panel model (supported by the P-24 run,
-// still a model) the panel shows the frame as drawn: white background,
+// exactly as drawn. Under the H1 panel model (supported by the calibration
+// run on the real panel, still a model) the panel shows the frame as drawn: white background,
 // black text, colour only where drawn in colour.
 static void drawDashboardLike(bool offline) {
   planes.fill(TRI_WHITE);
@@ -783,7 +783,7 @@ static void test_boot_handoff_bw() {
 static void test_offline_recovery() {
   puts("host gone -> OFFLINE once; host back -> ONLINE with newest value; 180 s gaps kept");
   SimDevice d(TRI);
-  d.refreshMs = 23000;  // P-24 measured total_ms ~23 s
+  d.refreshMs = 23000;  // measured total_ms ~23 s on the real panel
   const uint32_t stop = 400000, resume = 1000000, end = 1600000;
   for (uint32_t t = 1000; t < stop; t += 10000) d.msgs.push_back({t, (int)t});
   for (uint32_t t = resume; t < end; t += 10000) d.msgs.push_back({t, (int)t});

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-owner serial capture for one controlled e-paper refresh window (P-40).
+"""One-owner serial capture for one controlled e-paper refresh window.
 
 The tool opens the port once, keeps DTR/RTS inactive before open (no reset),
 sends protocol-v1 ``stats`` lines and reads everything in the same process.
@@ -497,7 +497,7 @@ class Capture:
             serial_close_ok=close_ok,
             serial_close_error=close_error,
             frames_after_target_done=frames_after_b,
-            bye="not applicable: this is the P-40 controlled sender, not epaper_host.py",
+            bye="not applicable: this is the controlled sender, not epaper_host.py",
         )
         self.log.emit(
             "summary",
@@ -1036,7 +1036,7 @@ def run_real(args) -> int:
 
 
 def parse_args(argv: list[str] | None = None):
-    ap = argparse.ArgumentParser(description="P-40 single-owner serial refresh-window capture")
+    ap = argparse.ArgumentParser(description="single-owner serial refresh-window capture")
     ap.add_argument("port", nargs="?", help="COM port, e.g. COM3 (omit with --self-test)")
     ap.add_argument("--port", dest="port_opt", help="alternate way to pass the COM port")
     ap.add_argument("--log", type=Path, required=True, help="JSONL event log (raw, exact)")
