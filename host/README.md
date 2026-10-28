@@ -36,6 +36,10 @@ run_host_tricolor.bat --port COM5
 
 不采集真实数据、只发固定示例的入口是 `dashboard_demo.py`，见 [dashboard-shell-demo.md](../docs/dashboard-shell-demo.md)。两个程序不能同时占用同一串口。
 
+**历史记录（2026-10-28）**：P-37 在 15:57 左右核对时，P-32 主机已退出；日志末行为 12:30:38 `bye`，最后已知刷新为 12:29:30，停止后的离线刷新未观测。这不是本次重新核对的运行状态。正式配置、已接受 bin 的完整 SHA、依赖限制和三个证据缺口见 [三色屏上手入口](../docs/quickstart-42-tricolor.md) 与 [最终交接](../docs/tricolor-final-handoff.md)；整体功能仍未验收。
+
+**正常停止**：常驻模式按 `Ctrl+C`，批处理询问 `Terminate batch job (Y/N)?` 时选 `Y`。`tools/host_runner.py` 用 `--stop-file` 触发同一套正常退出；停止标记必须对应正在运行的 runner 和实际 stop 路径，不要按历史 PID 强杀，也不要在新工作区建一个同名文件就宣称停了。停止只表示不再发送 stats；屏幕可能还有一次离线刷新，串口关闭不等于刷新完成。
+
 批处理接受全部原参数，例如 `--config my-tricolor.json --port COM5`、`--baud 115200`、`--log host.log`。它不会创建或覆盖 `config.json`；没有配置文件时用内置默认值，有旧配置时仍读取它。需要独立配置时，将 `config.example.json` 复制到一个尚不存在的文件再编辑，用 `--config` 指定。`--port`、`--baud`、`--interval` 命令行值优先。
 
 无需硬件的真实采集检查（不打开任何串口）：
