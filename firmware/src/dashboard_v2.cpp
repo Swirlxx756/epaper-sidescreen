@@ -342,19 +342,15 @@ void splitTime(const char* s, char* date, char* time, size_t cap) {
 }
 
 // ACTIVITY / CALENDAR [STALE] on the left; at the right edge, in the title's font,
-// today's date (MM-DD) or, in the calendar style, the month (OCT).
+// today's date (MM-DD), in both the heat and the calendar style.
 void drawActivityRow(Painter& p, const Heat& h, const Top& t) {
-  static const char* const kMon[12] = {"JAN", "FEB", "MAR", "APR", "MAY", "JUN",
-                                       "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"};
   const char* label = h.calendar ? "CALENDAR" : "ACTIVITY";
   p.text(F_B8, COL_R0, ACT_ROW, label);
   if (h.got && h.st == ST_STALE)
     p.staleTag(COL_R0 + p.width(F_B8, label) + 5 + p.width(F_B8, "STALE") + 4, ACT_ROW);
   char date[12], time[12];
   splitTime((t.got && t.st != ST_NA) ? t.time : "", date, time, sizeof(date));
-  const Ymd today = h.n ? addDays(h.start, h.n - 1) : Ymd();
-  if (h.calendar && today.valid()) p.right(F_B8, COL_R1, ACT_ROW, kMon[today.m - 1]);
-  else if (date[0]) p.right(F_B8, COL_R1, ACT_ROW, date);
+  if (date[0]) p.right(F_B8, COL_R1, ACT_ROW, date);
 }
 
 // Bottom-left corner, below SEP_L2: time (HH:MM) on the left; mouse battery and
