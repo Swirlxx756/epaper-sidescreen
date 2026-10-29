@@ -8,7 +8,7 @@
 - **4.2 寸三色屏**（黑白红或黑白黄）：**不要按本指南烧黑白固件**，改看仓库根目录的 [`README.md`](../README.md)（烧录、运行）和 [`firmware/README.md`](../firmware/README.md) 第 9 节（三色屏参数和刷新规则）。
 - 其他尺寸或颜色：本项目没有对应驱动，先不要烧录。
 
-本文命令里的 `C:\Users\27189\Desktop\epaper-sidescreen` 是仓库目录，换成你自己的路径。
+本文命令里的 `C:\Users\27189\Desktop\Plugin\projects\epaper-sidescreen` 是仓库目录，换成你自己的路径。
 
 ## 目录
 
@@ -449,7 +449,7 @@ READY epaper-sidescreen v1 GDEY042T81 400x300
 ### 6.2 安装依赖
 
 ```bat
-cd C:\Users\27189\Desktop\epaper-sidescreen\host
+cd C:\Users\27189\Desktop\Plugin\projects\epaper-sidescreen\host
 python -m pip install -r requirements.txt
 python -c "import serial, psutil; print('ok')"
 ```
@@ -544,7 +544,7 @@ board: OK
 
 ```bat
 schtasks /Create /TN "EpaperHost" /SC ONLOGON /RL LIMITED ^
-  /TR "\"C:\Users\你的用户名\AppData\Local\Programs\Python\Python312\pythonw.exe\" \"C:\Users\27189\Desktop\epaper-sidescreen\host\epaper_host.py\" --port COM5 --log C:\Users\27189\Desktop\epaper-sidescreen\host\host.log"
+  /TR "\"C:\Users\你的用户名\AppData\Local\Programs\Python\Python312\pythonw.exe\" \"C:\Users\27189\Desktop\Plugin\projects\epaper-sidescreen\host\epaper_host.py\" --port COM5 --log C:\Users\27189\Desktop\Plugin\projects\epaper-sidescreen\host\host.log"
 ```
 
 `pythonw.exe` 和 `epaper_host.py` 的路径换成你自己的（`where.exe pythonw` 可查；cmd 里 `where pythonw` 也行）。`pythonw` 没有窗口，**一定要加 `--log`**，否则出问题看不到原因。删除任务：
