@@ -17,13 +17,14 @@ firmware/
 │   ├── refresh_policy.h  何时刷新、全刷/局刷（纯逻辑，可在电脑上测试）
 │   ├── ui.cpp / ui.h   屏幕驱动初始化 + v1 布局绘制
 │   ├── dashboard_v2.*  v2 仪表盘（400×300）的绘制，只依赖 Adafruit_GFX + U8g2
+│   ├── weather_*.{h,cpp} 离线天气：weather_model.h（数据）、weather_parse（Open-Meteo JSON → 数据 + 提醒，纯逻辑）、weather_policy.h（何时显示 / 何时取，纯逻辑）、weather_net（HTTPS 取数据，独立任务）、weather_page_b（画页面）
 │   ├── dash_model.h    v2 显示数据（紧凑、定长，约 1 KB）+ 内容签名
 │   ├── dither.h        4×4 Bayer 抖动（纯逻辑）
 │   ├── epd_tri.*       4.2 寸三色屏驱动（厂商时序，无 Arduino 依赖）
 │   ├── tri_planes.h    三色双平面帧缓冲
 │   └── model.h         显示数据结构（v1 的 Stats + v2 的 Dash）
 └── test/
-    ├── native/         电脑端测试：三色驱动/刷新策略（test_tri）、v2 协议/抖动/签名（test_dash）
+    ├── native/         电脑端测试：三色驱动/刷新策略（test_tri）、v2 协议/抖动/签名（test_dash）、离线天气（test_weather）
     ├── host_shim/      电脑上代替 Arduino.h 的最小替身（只给测试和预览用）
     └── preview/        离线预览：把 v2 界面画成 PPM 图片，见 9.7
 ```
@@ -41,7 +42,7 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.4.0，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.6.0，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
 | `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
@@ -181,7 +182,7 @@ VS Code 里：先在底部状态栏选 env，再点 ✓ 编译、→ 烧录、�
   - 只有显示内容变化时才刷新。默认用局部刷新，每 20 次局部刷新或每 30 分钟做一次全刷，以清除残影。
   - 两次刷新至少间隔 5 秒。
   - 收到 `full_refresh` 或从开机画面切到仪表盘时，做一次全刷。
-- **离线**：60 秒内没有收到任何合法消息（包括 ping）时显示 `OFFLINE`，其余数据保留最后一次的值。
+- **离线**：120 秒内没有收到任何合法消息（包括 ping）时显示 `OFFLINE`，其余数据保留最后一次的值。
 - **串口不阻塞**：
   - 串口接收缓冲区为 4 KB，墨水屏刷新时收到的数据先存在缓冲区里。
   - 等待屏幕 BUSY 的过程中，固件会通过 GxEPD2 的 busy 回调继续读取串口并回复 OK。
@@ -274,7 +275,7 @@ build_flags =
 - **节流**：只有内容变化、收到 `full_refresh`、或者超过 24 h 没刷新时才刷新。即便如此，也必须等上一次刷新**结束**满 `EPD_TRI_MIN_REFRESH_MS`（默认 180 s）。`full_refresh` 同样要遵守这个间隔，所以开机画面之后，第一次显示仪表盘最多要等 3 分钟左右。
 - **只显示最新数据**：等待期间收到的 stats 会直接覆盖旧数据，下一次刷新只显示最新的一份。
 - **串口不中断**：复位延时、写平面（每 50 字节一次）和等待 BUSY 时都会继续读串口并回复 `OK`。`OK` 只表示消息已收到，不表示已经显示到屏幕上。
-- **离线判断**和刷新无关：60 秒没收到合法消息就算离线，到下一次刷新时显示红/黄色的 `OFFLINE` 标记。
+- **离线判断**和刷新无关：120 秒没收到合法消息就算离线，到下一次刷新时显示红/黄色的 `OFFLINE` 标记。
 - **BUSY 和初始化都有超时**。超时或自动读回无法判定时，固件输出故障诊断行，此后不再刷新屏幕，但串口协议照常工作。要重试，请检查接线或修改配置后**重新上电/复位**，固件不会自动反复重试。
 
 ### 9.5 串口诊断行
@@ -338,6 +339,14 @@ bash test/preview/build.sh
 - 预览用示例消息生成：`normal`（正常）、`normal_bw`（黑白屏）、`alert`（额度告警 + 低电量 + OFFLINE）、`stale_off`（数据过期 + 鼠标 off）、`stale_mouse`、`charging`、`na_all`、`partial`（只收到 dash）、`missing`（全缺失）、`full_5w`（35 天全有数据）、`short_window`（12 天）、`long_window`（101 天，只显示最后 5 周）、`bignum_short` / `bignum_long`（大数字字号回退）、`old_dash`（旧格式 dash）、`stress`（4 家 × 3 项额度 + 文字行）。红色是强调色。预览每次运行还会自检告警画法（无告警时额度块没有红色；条形图已用部分是纯白；告警时整条条和百分比文字、`w:1` 段文字是红色实心，不含黑点）。预览只说明绘图代码画出什么，不是实屏照片：墨水屏的对比度、抖动观感、红 / 黄色都要烧录后看。
 - 注意：`ARDUINOJSON_ENABLE_*` 几个 `-D` 是因为电脑上用的是 `test/host_shim/Arduino.h` 这个最小替身，不是真正的 Arduino 核心。
 
+```bash
+# 离线天气测试（Open-Meteo JSON 解析、提醒、wx_cfg 校验、wx_status、显示 / 取数据规则；用真实返回样本 test/native/wx_open_meteo.inc）
+g++ -std=c++17 -Wall -Wextra -DARDUINO=100 -DARDUINOJSON_ENABLE_ARDUINO_STRING=0 -DARDUINOJSON_ENABLE_ARDUINO_STREAM=0 -DARDUINOJSON_ENABLE_PROGMEM=0 -DARDUINOJSON_ENABLE_ARDUINO_PRINT=0 -Itest/host_shim -Isrc -I.pio/libdeps/waveshare_esp32_42tri/ArduinoJson/src test/native/test_weather.cpp src/weather_parse.cpp src/protocol.cpp -o test_weather && ./test_weather
+
+# 天气页预览（6 个场景，输出 test/preview/out/b_wx_*.ppm）
+bash test/preview/build_weather_b.sh
+```
+
 下面是三色驱动测试（test_tri）。它用一块模拟屏幕：解码软件 SPI、回应 `0x2F`、驱动 BUSY。这只是软件模拟，不代替实屏。覆盖内容：
 
 - **驱动**：三条路径各自的命令序列、平面寄存器和红/黄极性；指定路径时不读回；读回结果不一致时报故障且不发送数据；BUSY 卡住时在超时内报故障，之后不再尝试；读回 `0xFF` 时日志标为兜底而不是识别。
@@ -370,3 +379,33 @@ bash test/preview/build.sh
 - WiFi 升级固件（1.3.1 起，`ota.cpp`）：USB 发 `pair` 拿配对码（第一次要时随机生成，存在 NVS 的 `ota` 命名空间）；TCP 上 `ota_begin` 带对配对码后，接下来的字节直接写进另一个 OTA 分区，收满校验 MD5 再切启动分区、重启。升级期间不刷新屏幕；断开、换客户端或 10 秒没数据就放弃，旧固件不动。新固件第一次启动处于"待确认"，有 TCP 客户端连上或收到有效消息才确认（`verifyRollbackLater()` 返回 true，确认时调 `esp_ota_mark_app_valid_cancel_rollback()`）；确认前重启会自动回到旧固件。每个新 TCP 客户端在 `READY` 后收到 `DIAG fw version=...`。
 - 刷新墨水屏的 23 秒里，串口、TCP、UDP 照常应答（忙等回调里会调 `pollAll()`）。唯一会卡住的是 `wifi_scan`（2–4 秒）；NVS 只在主循环里写，不在回调里写。
 - 测试：`test_dash` 里有命令解析（含 `pair` / `ota_begin`）、`kind`、写入节奏的检查；WiFi 和升级本身（`net.cpp`、`ota.cpp`）只能上板验证，电脑上没有测试。
+
+## 11. 离线天气（固件 1.5.0 起，同样只有 `waveshare_esp32_42tri`）
+
+契约见 [`docs/dashboard-v2-protocol.md`](../docs/dashboard-v2-protocol.md) 的「离线天气」。
+
+- 上位机离线满 `after_min` 分钟（默认 10，且不短于 `OFFLINE_TIMEOUT_MS` = 120 秒）、WiFi 已连上、天气已开启并有地点时，`main.cpp` 的 `wxService()` 启动取数据任务，取到后把 `ViewState` 切到天气页（`view.weather`）。任何有效的主机消息立刻切回仪表盘。判断规则都在 `weather_policy.h`（纯逻辑，`test_weather` 覆盖）。
+- 取数据在单独的 FreeRTOS 任务里（`weather_net.cpp`，栈 16 KB，每次取完自己退出），主循环、串口、TCP、刷屏回调不会被 DNS / TLS / 下载卡住。每 30 分钟一次，失败 5 分钟后重试，失败时保留上一份数据并标 `STALE` / `NO WIFI`。堆空闲小于 70 KB 时不取（错误 `low_mem`）。
+- TLS：`WiFiClientSecure::setCACert()` 校验服务器证书链，只信任 ISRG Root X1（`weather_net.cpp` 里的 PEM，到期 2035-06-04）。证书校验需要时间，所以任务先 SNTP 对时（最多等 15 秒，失败报 `sntp`）。页面上的时间用返回的当地时间，不依赖板子时区。
+- 解析：`weather_parse.cpp` 用 ArduinoJson 过滤文档只保留用到的字段，输出 `wxb::WeatherB`；提醒文字（雷暴 / 雪 / 暴雨 / 高温 / 低温）也在这里推出。
+- 页面只在内容签名变化时重画（`ViewState::signature()` 在天气模式下用 `wxb::signature(wx)`），走原来的 `RefreshScheduler`，所以两次刷新仍然至少隔 180 秒。
+- NVS 命名空间 `wx` 存 `on` / `place` / `lat` / `lon` / `after`；同样的 `wx_cfg` 重复发不会写 NVS。
+- 只能上板验证的部分：WiFi + TLS + SNTP 的实际握手、证书链（电脑上用 `openssl s_client -CAfile` 验过链能到 ISRG Root X1，但没有在 mbedTLS 上跑过）、任务栈够不够、与刷屏同时进行时的表现。
+
+## 12. 手动切页、待办页、立即刷新（固件 1.6.0 起）
+
+契约见 [`docs/dashboard-v2-protocol.md`](../docs/dashboard-v2-protocol.md) 的「手动切页、待办页、立即刷新」。
+
+- **切页**：`page` 把 `auto|dash|weather|todo` 存到 NVS 命名空间 `page`（`settings::pageSave`），`main.cpp` 的 `wxService()` 据此设置 `view.weather` / `view.todo`。强制 `weather` 时按 `page_policy.h` 的 `forcedFetchDue` 取数据（没有数据或超过 30 分钟，不要求 `wx_cfg` 开启），第一次取数据期间 `refreshIfNeeded()` 最多挂起 30 秒（`holdForFetch`）。`page_status` 回 `PAGE {...}`。
+- **待办图片**：`img_begin` / `img_chunk` / `img_end` 由 `img_rx.h` 的 `imgrx::Rx` 组装（暂存区是 `malloc(size)` 的堆缓冲，只在传输期间存在，20 秒没有新块就丢弃并发 `DIAG img timeout`），校验 crc32 和 RLE 之后才写入 `todo_store.cpp`：默认分区表里没用的 `spiffs` 数据分区（0x290000），直接 `esp_partition_*` 读写，16 字节头最后写。显示时 `ui.cpp` 的 `drawTodo()` 把压缩数据读进临时缓冲，直接解码进屏幕的两个平面再转成面板极性（`imgrx::hostToPanel`），不需要新字库、也没有额外的 30 KB 缓冲。没有图片画 `NO TODOS` 空状态页。
+- **立即刷新**：`refresh_now` 设 `RefreshScheduler::refreshNow`，`decideRefresh()` 看到它就跳过 `EPD_TRI_MIN_REFRESH_MS` 并且内容没变也重画，一次有效；刷新进行中收到的留到这次刷完立刻执行。自动更新仍然是 180 秒。厂商建议三色屏两次刷新至少隔 180 秒，频繁强刷由用户自己决定。
+- 这些命令都不算"上位机在线"。`reset_settings` / 长按 BOOT 会把页面清回 `auto` 并擦掉待办图片。
+- 测试（`firmware/` 下，需要先跑过一次 `pio run -e waveshare_esp32_42tri` 拉库；读 `../docs/todo-image-fixtures.json`，和上位机编码器共用）：
+
+```bash
+g++ -std=c++17 -Wall -Wextra -DARDUINO=100 -DARDUINOJSON_ENABLE_ARDUINO_STRING=0 -DARDUINOJSON_ENABLE_ARDUINO_STREAM=0 -DARDUINOJSON_ENABLE_ARDUINO_PRINT=0 -DARDUINOJSON_ENABLE_PROGMEM=0 -Itest/host_shim -Isrc -I.pio/libdeps/waveshare_esp32_42tri/ArduinoJson/src test/native/test_img.cpp src/protocol.cpp -o test_img && ./test_img
+```
+
+  `test_img` 覆盖：crc32 / base64、RLE 编码（规范）与解码（含非法流）、共享整页样例、分块重组（乱序、重复、越界、`bad_crc`、`incomplete`、`bad_rle`、超时、重新开始）、`page` / `page_status` / `refresh_now` / `img_*` 的解析和错误码、强制页规则、`refresh_now` 只绕过一次间隔。
+- 只能上板验证的部分：`esp_partition` 读写 `spiffs` 分区、屏幕上的实际画面、与刷屏同时收图片时的表现、`low_mem` 阈值。
+- 固件体积：1.5.0 → 1.6.0 增加约 5 KB flash、0.9 KB RAM；OTA 应用分区 1.31 MB，1.6.0 用 85.1%。

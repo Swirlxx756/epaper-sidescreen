@@ -12,6 +12,10 @@ namespace settings {
 static const char* NS_WIFI = "wifi";
 static const char* NS_SNAP = "snap";
 static const char* NS_OTA = "ota";
+static const char* NS_WX = "wx";
+static const char* NS_PAGE = "page";
+static pagep::Mode pageM = pagep::PG_AUTO;
+static wxp::Cfg wx;  // RAM copy
 // Index = Kind (KIND_NONE unused).
 static const char* const SNAP_KEY[KIND_COUNT] = {nullptr, "dash", "quota", "models", "heat", "mouse"};
 
@@ -32,6 +36,55 @@ void begin(uint32_t now) {
     p.end();
   }
   policy.begin(now, !any);
+
+  pageM = pagep::PG_AUTO;
+  if (p.begin(NS_PAGE, true)) {
+    uint8_t v = p.getUChar("p", 0);
+    if (pagep::validStored(v)) pageM = (pagep::Mode)v;
+    p.end();
+  }
+
+  wx = wxp::Cfg();
+  if (p.begin(NS_WX, true)) {
+    char place[WX_PLACE_MAX + 1] = "";
+    if (p.isKey("place")) p.getString("place", place, sizeof(place));
+    double lat = p.getDouble("lat", 1000), lon = p.getDouble("lon", 1000);
+    wx.on = p.getUChar("on", 0) != 0;
+    uint16_t am = p.getUShort("after", WX_AFTER_MIN_DEFAULT);
+    if (wxp::validAfter(am)) wx.afterMin = am;
+    if (wxp::validPlace(place, strlen(place)) && wxp::validLat(lat) && wxp::validLon(lon)) {
+      wx.hasLoc = true;
+      strlcpy(wx.place, place, sizeof(wx.place));
+      wx.lat = lat;
+      wx.lon = lon;
+    }
+    p.end();
+  }
+}
+
+pagep::Mode pageMode() { return pageM; }
+
+bool pageSave(pagep::Mode m) {
+  Preferences p;
+  if (!p.begin(NS_PAGE, false)) return false;
+  bool ok = p.putUChar("p", (uint8_t)m) == 1;
+  p.end();
+  if (ok) pageM = m;
+  return ok;
+}
+
+const wxp::Cfg& wxCfg() { return wx; }
+
+bool wxSave(const wxp::Cfg& c) {
+  Preferences p;
+  if (!p.begin(NS_WX, false)) return false;
+  bool ok = p.putUChar("on", c.on ? 1 : 0) == 1 && p.putUShort("after", c.afterMin) == 2;
+  if (ok && c.hasLoc)
+    ok = p.putString("place", c.place) == strlen(c.place) && p.putDouble("lat", c.lat) == 8 &&
+         p.putDouble("lon", c.lon) == 8;
+  p.end();
+  if (ok) wx = c;
+  return ok;
 }
 
 bool loadWifi(char* ssid, char* pass) {
@@ -119,12 +172,14 @@ void service(uint32_t now) {
 void resetAll(uint32_t now) {
   clearWifi();
   Preferences p;
-  for (const char* ns : {NS_SNAP, NS_OTA}) {
+  for (const char* ns : {NS_SNAP, NS_OTA, NS_WX, NS_PAGE}) {
     if (p.begin(ns, false)) {
       p.clear();
       p.end();
     }
   }
+  wx = wxp::Cfg();
+  pageM = pagep::PG_AUTO;
   memset(lines, 0, sizeof(lines));
   memset(lineDirty, 0, sizeof(lineDirty));
   policy.restart(now);

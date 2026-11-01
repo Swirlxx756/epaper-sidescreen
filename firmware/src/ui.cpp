@@ -6,6 +6,12 @@
 
 #include "config.h"
 #include "dashboard_v2.h"
+#include "weather_page_b.h"
+#if ENABLE_WIFI
+#include <stdlib.h>
+#include "img_rx.h"
+#include "todo_store.h"
+#endif
 
 // ---------------------------------------------------------------------
 // Panel driver selection (see config.h)
@@ -260,6 +266,11 @@ static void drawSystem(const Theme& t, const Stats& s, int16_t x, int16_t top, i
 }
 
 static void drawDashboard(const ViewState& v) {
+  // Host offline long enough and weather enabled: the weather page (400x300 only).
+  if (v.weather && display.width() == dashv2::WIDTH && display.height() == dashv2::HEIGHT) {
+    wxb::draw(display, u8g2, v.wx, ACCENT);
+    return;
+  }
   // Protocol v2 data -> the v2 screen (400x300 only); v2 needs that size.
   if (v.v2 && display.width() == dashv2::WIDTH && display.height() == dashv2::HEIGHT) {
     dashv2::draw(display, u8g2, v.d, v.online, dashv2::Style{ACCENT, EPD_TRICOLOR != 0});
@@ -297,6 +308,49 @@ static void drawBoot() {
 }
 
 #if EPD_TRICOLOR
+// TODO page without an image: same visual language as the other pages (bold uppercase title, dotted rule,
+// dotted frame). Latin text only: the real list is rendered on the PC.
+static void drawTodoEmpty() {
+  u8g2.setFontMode(1);
+  u8g2.setForegroundColor(GxEPD_BLACK);
+  u8g2.setBackgroundColor(GxEPD_WHITE);
+  u8g2.setFont(u8g2_font_helvB08_tf);
+  u8g2.drawUTF8(6, 15, "TODO");
+  for (int16_t x = 6; x < 394; x += 2) display.drawPixel(x, 22, GxEPD_BLACK);
+  int16_t fx = 50, fy = 90, fw = 300, fh = 100;
+  for (int16_t x = fx; x < fx + fw; x += 2) {
+    display.drawPixel(x, fy, GxEPD_BLACK);
+    display.drawPixel(x, fy + fh, GxEPD_BLACK);
+  }
+  for (int16_t y = fy; y <= fy + fh; y += 2) {
+    display.drawPixel(fx, y, GxEPD_BLACK);
+    display.drawPixel(fx + fw - 1, y, GxEPD_BLACK);
+  }
+  textCenter(u8g2_font_helvB12_tf, 200, 138, "NO TODOS");
+  textCenter(u8g2_font_helvR10_tf, 200, 162, "Add them in the PC app");
+}
+
+// The host-rendered image: decode the stored RLE straight into the two frame planes (no extra 30 KB buffer).
+static void drawTodo(const ViewState& v) {
+#if ENABLE_WIFI
+  uint32_t n = todostore::size();
+  if (v.todoCrc && n) {
+    uint8_t* buf = (uint8_t*)malloc(n);
+    bool ok = buf && todostore::load(buf, n) &&
+              imgrx::decodeImage(buf, n, display.planes.black, display.planes.ry);
+    free(buf);
+    if (ok) {
+      imgrx::hostToPanel(display.planes.black, display.planes.ry, sizeof(display.planes.black));
+      return;
+    }
+    display.fillScreen(GxEPD_WHITE);  // a half-decoded image must not stay
+  }
+#else
+  (void)v;
+#endif
+  drawTodoEmpty();
+}
+
 // Diagnostic build only (EPD_TRI_TEST_PATTERN=1): replaces the boot screen
 // with three byte-aligned bands (src/tri_calib.h) and black labels.
 static void drawCalibration() {
@@ -342,7 +396,9 @@ bool faulted() { return epd.faulted(); }
 void render(const ViewState& view, bool /*full: always full*/) {
   if (epd.faulted()) return;
   display.fillScreen(GxEPD_WHITE);
-  if (view.hasData) {
+  if (view.todo) {
+    drawTodo(view);
+  } else if (view.hasData || view.weather) {
     drawDashboard(view);
   } else if (EPD_TRI_TEST_PATTERN) {
     drawCalibration();
@@ -390,7 +446,7 @@ void render(const ViewState& view, bool full) {
   display.firstPage();
   do {
     display.fillScreen(GxEPD_WHITE);
-    if (view.hasData) {
+    if (view.hasData || view.weather) {
       drawDashboard(view);
     } else {
       drawBoot();

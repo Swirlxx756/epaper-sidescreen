@@ -316,6 +316,91 @@ static bool parseOtaBegin(JsonObjectConst o, HandleResult& r) {
   return true;
 }
 
+static bool parseWxCfg(JsonObjectConst o, HandleResult& r) {
+  JsonVariantConst on = o["on"];
+  if (on.isNull()) return fail(r, "missing_field", "on");
+  if (!on.is<bool>()) return fail(r, "bad_field", "on");
+  bool wxOn = on.as<bool>();
+  bool setLoc = false;
+  char place[WX_PLACE_MAX + 1] = "";
+  double lat = 0, lon = 0;
+  uint16_t after = 0;
+  if (wxOn) {
+    JsonVariantConst pl = o["place"], la = o["lat"], lo = o["lon"], am = o["after_min"];
+    if (!pl.isNull() || !la.isNull() || !lo.isNull()) {
+      if (pl.isNull()) return fail(r, "missing_field", "place");
+      if (la.isNull()) return fail(r, "missing_field", "lat");
+      if (lo.isNull()) return fail(r, "missing_field", "lon");
+      if (!pl.is<const char*>()) return fail(r, "bad_field", "place");
+      JsonString js = pl.as<JsonString>();
+      if (!wxp::validPlace(js.c_str(), js.size())) return fail(r, "bad_field", "place");
+      if (!la.is<double>() || !wxp::validLat(la.as<double>())) return fail(r, "bad_field", "lat");
+      if (!lo.is<double>() || !wxp::validLon(lo.as<double>())) return fail(r, "bad_field", "lon");
+      memcpy(place, js.c_str(), js.size());
+      place[js.size()] = '\0';
+      // ArduinoJson may keep the number as a float (31.23 -> 31.2299995): round to 1e-4 degree (11 m,
+      // all the forecast URL uses) so the stored / echoed value is the one the host sent.
+      lat = round(la.as<double>() * 1e4) / 1e4;
+      lon = round(lo.as<double>() * 1e4) / 1e4;
+      setLoc = true;
+    }
+    if (!am.isNull()) {
+      if (!am.is<int>() || !wxp::validAfter(am.as<int>())) return fail(r, "bad_field", "after_min");
+      after = (uint16_t)am.as<int>();
+    }
+  }
+  r.wxOn = wxOn;
+  r.wxSetLoc = setLoc;
+  memcpy(r.wxPlace, place, sizeof(place));
+  r.wxLat = lat;
+  r.wxLon = lon;
+  r.wxAfterMin = after;
+  return true;
+}
+
+static bool parseImgId(JsonObjectConst o, HandleResult& r) {
+  JsonVariantConst id = o["id"];
+  if (id.isNull()) return fail(r, "missing_field", "id");
+  if (!id.is<const char*>() || strcmp(id.as<const char*>(), "todo") != 0) return fail(r, "bad_field", "id");
+  return true;
+}
+
+static bool parsePage(JsonObjectConst o, HandleResult& r) {
+  JsonVariantConst p = o["p"];
+  if (p.isNull()) return fail(r, "missing_field", "p");
+  if (!p.is<const char*>() || !pagep::parseMode(p.as<const char*>(), r.pageMode)) return fail(r, "bad_field", "p");
+  return true;
+}
+
+static bool parseImg(JsonObjectConst o, const char* type, HandleResult& r) {
+  if (!parseImgId(o, r)) return false;
+  if (strcmp(type, "img_end") == 0) return true;
+  if (strcmp(type, "img_begin") == 0) {
+    JsonVariantConst sz = o["size"], crc = o["crc"];
+    if (sz.isNull()) return fail(r, "missing_field", "size");
+    if (!sz.is<uint32_t>() || sz.as<uint32_t>() == 0) return fail(r, "bad_field", "size");
+    if (sz.as<uint32_t>() > IMG_MAX_COMPRESSED) return fail(r, "too_big");
+    if (crc.isNull()) return fail(r, "missing_field", "crc");
+    if (!crc.is<uint32_t>()) return fail(r, "bad_field", "crc");
+    r.imgSize = sz.as<uint32_t>();
+    r.imgCrc = crc.as<uint32_t>();
+    return true;
+  }
+  static uint8_t chunk[IMG_CHUNK_MAX];  // handed to the caller through r.imgData
+  JsonVariantConst off = o["off"], d = o["d"];
+  if (off.isNull()) return fail(r, "missing_field", "off");
+  if (!off.is<uint32_t>()) return fail(r, "bad_field", "off");
+  if (d.isNull()) return fail(r, "missing_field", "d");
+  if (!d.is<const char*>()) return fail(r, "bad_field", "d");
+  JsonString js = d.as<JsonString>();
+  int n = imgrx::b64Decode(js.c_str(), js.size(), chunk, sizeof(chunk));
+  if (n < 1) return fail(r, "bad_field", "d");
+  r.imgOff = off.as<uint32_t>();
+  r.imgData = chunk;
+  r.imgLen = (uint16_t)n;
+  return true;
+}
+
 // ---------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------
@@ -410,6 +495,27 @@ HandleResult handleLine(ViewState& view, const char* line, size_t len) {
               : strcmp(type, "wifi_clear") == 0  ? CMD_WIFI_CLEAR
                                                  : CMD_RESET_SETTINGS;
     }
+  } else if (strcmp(type, "wx_cfg") == 0 || strcmp(type, "wx_status") == 0) {
+    if (ver != 2) return fail(r, "bad_version"), r;
+    if (strcmp(type, "wx_cfg") == 0) {
+      if (!parseWxCfg(root, r)) return r;
+      r.cmd = CMD_WX_CFG;
+    } else {
+      r.cmd = CMD_WX_STATUS;
+    }
+  } else if (strcmp(type, "page") == 0 || strcmp(type, "page_status") == 0 || strcmp(type, "refresh_now") == 0) {
+    if (ver != 2) return fail(r, "bad_version"), r;
+    if (strcmp(type, "page") == 0) {
+      if (!parsePage(root, r)) return r;
+      r.cmd = CMD_PAGE;
+    } else {
+      r.cmd = strcmp(type, "page_status") == 0 ? CMD_PAGE_STATUS : CMD_REFRESH_NOW;
+    }
+  } else if (strncmp(type, "img_", 4) == 0 &&
+             (strcmp(type, "img_begin") == 0 || strcmp(type, "img_chunk") == 0 || strcmp(type, "img_end") == 0)) {
+    if (ver != 2) return fail(r, "bad_version"), r;
+    if (!parseImg(root, type, r)) return r;
+    r.cmd = strcmp(type, "img_begin") == 0 ? CMD_IMG_BEGIN : strcmp(type, "img_chunk") == 0 ? CMD_IMG_CHUNK : CMD_IMG_END;
   } else if (strcmp(type, "pair") == 0 || strcmp(type, "ota_begin") == 0) {
     if (ver != 2) return fail(r, "bad_version"), r;
     if (strcmp(type, "ota_begin") == 0) {

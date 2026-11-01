@@ -9,7 +9,7 @@
 - **主机算好、固件只画**：所有数字由主机格式化成字符串；新鲜度、告警由主机判断后用状态字段告诉固件。固件没有时钟，不自己算时间。
 - **v2 消息带 `"v":2`**。固件收到任一 v2 消息后切到 v2 界面；之后再收到 v1 `stats` 就切回 v1 界面（便于回退）。
 - **分块、各自完整**：每种消息是该区块的完整快照，后到的覆盖先到的；某块从没收到过就显示占位（`--` / `NO DATA`）。不做多包组帧。
-- 主机每 10 秒发一轮 `dash` + `mouse`；`quota`、`models` 每 60 秒或内容变化时发；`heat` 每 10 分钟或内容变化时发。固件按「显示内容是否变化」决定刷新，三色屏仍是上次刷新结束后至少 180 秒、24 小时保底。
+- 主机每 30 秒发一轮 `dash` + `mouse`；`quota`、`models` 每 60 秒或内容变化时发；`heat` 每 10 分钟或内容变化时发。固件按「显示内容是否变化」决定刷新，三色屏仍是上次刷新结束后至少 180 秒、24 小时保底。
 - 缺失值一律 `null` 或省略，固件显示 `--`；`0` 是真实的 0。
 
 ## 状态字段 `st`
@@ -125,7 +125,7 @@ v2 消息与 v1 一样回 `OK` / `ERR <原因>`。`READY` 行改为 `READY epape
 | `{"v":2,"type":"wifi_set","ssid":"...","pass":"..."}` | 保存到 NVS 并马上去连 | `OK`（只表示已保存；连接结果看后面的 `WIFI status` 行） |
 | `{"v":2,"type":"wifi_status"}` | 查询 | 先一行 `WIFI status`，再 `OK` |
 | `{"v":2,"type":"wifi_clear"}` | 清掉保存的 WiFi 并断开 | `OK` |
-| `{"v":2,"type":"reset_settings"}` | 清掉 WiFi 和保存的最后一屏（恢复出厂） | `OK` |
+| `{"v":2,"type":"reset_settings"}` | 清掉 WiFi、保存的最后一屏、配对码和天气设置（恢复出厂） | `OK` |
 
 - `ssid` 1–32 字节，`pass` 0–63 字节（0 = 开放网络）；超出回 `ERR bad_field ssid` / `ERR bad_field pass`。
 - 板子的 WiFi 状态变化时（连上、断开、失败），会主动在 **USB 串口**上发一行：
@@ -141,9 +141,141 @@ WIFI {"type":"status","st":"connected","ssid":"Home-2.4G","ip":"192.168.1.50","r
 ### 断电保存（NVS）
 
 - 命名空间 `wifi`：`ssid`、`pass`。
+- 命名空间 `wx`：离线天气设置（`on`、`place`、`lat`、`lon`、`after`）。
+- 命名空间 `page`：手动切页设置（`p`，一个字节）。待办图片不在 NVS，见「待办页图片」。
 - 命名空间 `snap`：最近一次收到的 5 条 v2 消息原文（`dash` / `quota` / `models` / `heat` / `mouse` 各一条）。
   - 内容有变化、且距上次写入至少 10 分钟时才写，减少闪存磨损；断电最多丢最近 10 分钟的变化。
   - 开机时如果有保存的消息，先把它们重放进界面，开机画面直接画这份仪表盘（右上角显示离线），不再先画 waiting for host。之后按正常的 180 秒规则刷新。
+
+## 离线天气（固件 1.5.0 起）
+
+上位机离线一段时间后，板子自己联网取 Open-Meteo 天气，把屏幕换成天气页；上位机一发来有效消息就换回仪表盘。需要 WiFi 版固件（`waveshare_esp32_42tri`）。
+
+### 配置命令（USB 串口和 TCP 都接受，需要 `"v":2`）
+
+| 命令 | 作用 | 回复 |
+|---|---|---|
+| `{"v":2,"type":"wx_cfg","on":true,"place":"上海","lat":31.23,"lon":121.47,"after_min":10}` | 开启并保存地点 | `OK` |
+| `{"v":2,"type":"wx_cfg","on":false}` | 关闭（保留已存的地点） | `OK` |
+| `{"v":2,"type":"wx_status"}` | 查询 | 先一行 `WX {...}`，再 `OK` |
+
+- `on`：必填，布尔值。`false` 时其余字段被忽略。
+- `place` / `lat` / `lon`：要给就三个一起给（缺哪个回 `ERR missing_field <名>`）。`place` 1–23 字节 UTF-8（不能有控制字符、`"`、`\`），`lat` -90..90，`lon` -180..180；不合格回 `ERR bad_field place|lat|lon`。经纬度按 0.0001 度取整保存。都不给 = 沿用板子上已存的地点（还没有地点时，开启后天气页显示 `NO CITY SET`）。
+- `after_min`：上位机离线多少分钟后显示天气，1..240，不给 = 沿用已存的值（默认 10）。实际等待时间不会短于 `OFFLINE_TIMEOUT_MS`（120 秒）。回 `ERR bad_field after_min`。
+- 保存到 NVS 命名空间 `wx`；内容没变就不写。上位机每次（重新）连上都可以重发同一条，板子不会因此重取或重画。`reset_settings` / 长按 BOOT 恢复出厂会一并清掉。写 NVS 失败回 `ERR nvs_write`。这两条命令不算"上位机在线"，不影响离线计时。
+- `wx_status` 的 `WX` 行：
+
+```
+WX {"type":"status","on":true,"place":"上海","lat":31.23,"lon":121.47,"after_min":10,"mode":"dash","last":"11-02 01:15","err":null}
+```
+
+  `mode`：`dash` 或 `weather`（屏幕上现在是哪个）；`last`：最近一次取天气成功时的当地时间 `MM-DD HH:MM`，没取过为 `null`；`err`：最近一次失败的原因（成功后清空为 `null`）：`no_wifi` / `sntp`（对不上时间）/ `low_mem` / `tls`（连不上或证书不对）/ `http_<状态码>` / `too_big` / `empty` / `parse`；没有地点时 `lat`、`lon` 为 `null`，`place` 为 `""`。
+- 板子每次取完天气会在 USB 串口和 TCP 客户端上发一行 `DIAG wx fetch ok <MM-DD HH:MM>` 或 `DIAG wx fetch fail <原因>`。
+
+### 什么时候显示天气
+
+- 条件（全部满足）：天气已开启；上位机已有 `after_min` 分钟（且不少于 120 秒）没发有效消息（开机后从未收到时从开机算起）；WiFi 已连上；有地点。进入天气页还要手里有数据可画（第一次取到之前继续显示仪表盘 + OFFLINE）。
+- 没有地点：开启并过了离线时间后直接显示 `NO CITY SET` 页（不需要 WiFi）。天气关闭：行为和以前一样（仪表盘 + OFFLINE）。
+- 进入后每 30 分钟重取一次；失败时保留上一份好数据，页面标 `STALE`（WiFi 断了标 `NO WIFI`），5 分钟后重试。
+- 收到任何有效的 v1 / v2 数据或心跳消息就换回仪表盘。
+- 天气页只在内容变化（取到新数据、状态变化）时重画，走和仪表盘同一个刷新调度：两次刷新至少隔 180 秒。
+
+### 取数据
+
+- `GET https://api.open-meteo.com/v1/forecast?latitude=<lat>&longitude=<lon>&timezone=auto&forecast_days=4&forecast_hours=12&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day&hourly=temperature_2m,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset`，在单独的任务里做，不阻塞串口 / TCP / 刷屏。无需密钥。
+- 页面上的时间全部来自返回的当地时间（`current.time`），板子不需要知道时区；SNTP（`pool.ntp.org` 等）只用来让 TLS 证书校验有时间可用。
+- TLS 校验服务器证书链，信任根只有 ISRG Root X1（Let's Encrypt，2035-06-04 到期）。Open-Meteo 以后换了签发机构，取数据会报 `tls`，要换 `src/weather_net.cpp` 里的根证书。
+- 提醒文字（英文，一行内，红色）由板子按今天的数据推出，优先级从高到低：`THUNDERSTORM`（天气码 95–99）、`SNOW`（71–77、85、86）、`HEAVY RAIN <降水概率>%`（概率 >= 80）或 `HEAVY RAIN`（天气码 65、67、82）、`HIGH TEMP <最高>°C`（>= 35）、`LOW TEMP <最低>°C`（<= -5）；都不满足为空。
+
+## 手动切页、待办页、立即刷新（固件 1.6.0 起）
+
+这一节的命令都需要 `"v":2`，USB 串口和 TCP 都接受，不算"上位机在线"（不影响离线计时，也不会让板子离开天气页）。旧固件对它们回 `ERR unknown_type`。
+
+### `page`：手动切页
+
+```json
+{"v":2,"type":"page","p":"auto"}
+```
+
+- `p`：`auto` / `dash` / `weather` / `todo`。缺 → `ERR missing_field p`；其他值（含大小写不同）→ `ERR bad_field p`。成功回 `OK`。
+- `auto` = 原来的行为：上位机在线显示仪表盘，离线超过 `after_min` 且天气已配置则显示天气页。
+- `dash` / `weather` / `todo` = 不管上位机在不在线，一直显示该页，直到再发 `auto`。强制页下收到的 `dash` / `quota` / … 照常更新板子里的数据，只是不显示。强制 `dash` / `todo` 时离线天气规则不起作用，也不取天气。
+- 强制 `weather`：板子没有天气数据或数据超过 30 分钟时马上取（需要 WiFi 和地点，即使 `wx_cfg` 的 `on` 是 `false`；上次取失败则等 5 分钟重试间隔）。取不到时画天气页已有的 `STALE` / `NO WIFI` / `NO CITY SET`。第一次切到天气页且还没有数据、又有取数据任务在跑时，板子最多等 30 秒（取完为止）再画，避免先画一屏空占位。
+- 强制 `todo`：没有收到过待办图片时画空状态页：`TODO` 标题 + `NO TODOS` / `Add them in the PC app`。
+- 保存在 NVS 命名空间 `page`（键 `p`，一个字节），重启后保持；值没变不重复写。`reset_settings` / 长按 BOOT 恢复出厂会清回 `auto`（同时清掉已存的待办图片）。写 NVS 失败回 `ERR nvs_write`。
+- 切页本身只改板子内部状态；屏幕什么时候重画由刷新调度决定（见 `refresh_now`）。主机的手动操作应在 `page` 之后紧接着发 `refresh_now`；板子不会因为 `page` 自动绕过 180 秒。
+
+### `page_status`：查询
+
+```json
+{"v":2,"type":"page_status"}
+```
+
+回一行 `PAGE {...}`，再回 `OK`：
+
+```
+PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
+```
+
+- `p`：当前设置（`auto` / `dash` / `weather` / `todo`）。
+- `shown`：板子内部**将要**显示的页（`dash` / `weather` / `todo`）：`auto` 下就是离线规则的结果。它是内部状态，不是屏幕上已经画出来的页：刷新还没轮到（180 秒规则）时屏幕可能还是上一页。
+- `todo_crc`：板子里存着的待办图片的压缩数据 crc32（无符号整数，和 `img_begin` 的 `crc` 同一个值）；没有图片为 `null`。主机可以用它判断要不要重推。
+- `wx_status` 不变（它的 `mode` 仍只有 `dash` / `weather`，反映离线天气规则；强制页以 `page_status` 为准）。
+
+### `refresh_now`：立即刷新
+
+```json
+{"v":2,"type":"refresh_now"}
+```
+
+回 `OK`。下一次整屏刷新尽快做：**只这一次**绕过 `EPD_TRI_MIN_REFRESH_MS`（180 秒）的最短间隔；内容没变也会重画。正在刷新时，等这次刷完立刻再来一次（板子在刷屏的 23 秒左右仍然响应串口 / TCP）。驱动已故障时不刷新，请求保留。自动更新仍然遵守 180 秒规则。
+
+三色屏厂商建议两次刷新至少隔 180 秒；频繁手动强刷是用户自己的选择（增加残影和寿命损耗的风险），固件不做额外限制。
+
+### 待办页图片（`img_begin` / `img_chunk` / `img_end`）
+
+板子的中文字库只有大约 574 个字，待办文字由上位机画成 400×300 的两个 1 位平面发给板子，板子只负责解压和显示，不需要新字库。
+
+**平面**：黑平面 + 红平面，各 15000 字节（400/8 × 300），行优先，每行 50 字节，每字节最高位是最左的像素，`1` = 有墨。两个平面都置位的像素显示红色（红覆盖黑）。
+
+**压缩（PackBits RLE，每个平面单独压）**：
+
+- 压缩流里的控制字节 `c`：
+  - `0..127`：后面 `c+1` 个字节原样复制（字面量，1..128 字节）；
+  - `129..255`：把后面 **1** 个字节重复 `257-c` 次（2..128 次）；
+  - `128`：非法，固件拒绝（`ERR bad_rle`）。
+- 载荷 = `RLE(黑平面)` 紧接着 `RLE(红平面)`，没有头、没有分隔。固件按顺序解码：先解出 15000 字节作黑平面，再从接着的位置解出 15000 字节作红平面；一个 run 或字面量不能越过平面末尾（越界 = 非法）；两个平面解完后载荷必须正好用完，多一个字节也非法。
+- **规范编码器**（主机应这样编码，使输出字节固定，便于和 `docs/todo-image-fixtures.json` 逐字节比对；固件的解码器接受任何合法流）：
+  从 `i = 0` 开始，每步：令 `r` = 从 `i` 起连续相同字节的个数，最多取 128。
+  - `r >= 3`：写 `257-r` 和该字节，`i += r`；
+  - 否则写字面量：从 `j = i` 起向后扩展，直到到达 128 字节、数据结束，或者 `j > i` 且从 `j` 起有 **3 个以上**连续相同字节（同样不限长度地数）为止；写 `j-i-1` 和这些字节，`i = j`。
+  长度恰为 2 的相同字节只算字面量（不单独成 run）；超过 128 的 run 先写 128 再对剩余部分重新判断。
+- 压缩后载荷最大 `12288` 字节（`IMG_MAX_COMPRESSED`）。文字页通常几 KB；噪点类图像压不下来（最坏每 128 字节多 1 个字节），超限的在 `img_begin` 回 `ERR too_big`。
+
+**传输**（每行 ≤ 1024 字节，每条回 `OK` 或 `ERR <原因>`；三条都可以走 USB 或 TCP）：
+
+```json
+{"v":2,"type":"img_begin","id":"todo","size":2079,"crc":2132524130}
+{"v":2,"type":"img_chunk","id":"todo","off":0,"d":"<base64>"}
+{"v":2,"type":"img_end","id":"todo"}
+```
+
+- `id` 目前只有 `"todo"`（缺 → `ERR missing_field id`，其他 → `ERR bad_field id`）。
+- `size`：压缩载荷总字节数，1..12288 的整数（0 / 非整数 → `ERR bad_field size`，超过 → `ERR too_big`）。`crc`：整个压缩载荷的 crc32（zlib / PNG 的那一种：多项式 `0xEDB88320`，初值和结尾异或 `0xFFFFFFFF`；测试向量 `"123456789"` → `0xCBF43926` = 3421780262），0..4294967295 的整数。
+- `img_begin` 开始一次传输，**同时丢弃**还没完成的上一次传输；板子为它分配 `size` 字节暂存（堆不够回 `ERR low_mem`）。已存的好图片此时不动。
+- `img_chunk`：`off` = 这一块在载荷里的字节偏移，`d` = 该块字节的标准 base64（RFC 4648，字母表 `A-Za-z0-9+/`，**必须带 `=` 补齐**，不能有空白、换行）。解码后 1..720 字节；一整行不能超过 1024 字节，所以主机每块取 **≤ 600 字节**（编码后 ≤ 800 字符）。回复：
+  - 块必须按顺序（`off` 等于已收到的字节数）→ `OK`；
+  - 已收到范围内的重发（`off + 长度 ≤ 已收到`，比如上次的 `OK` 丢了）→ `OK`，不改动已收数据；
+  - 有空洞或和已收部分部分重叠 → `ERR bad_offset`；超出 `size`、或长度为 0 → `ERR bad_range`；没有进行中的传输 → `ERR no_transfer`；`d` 不是合法 base64 / 空 / 太长 → `ERR bad_field d`。
+  - 出错后传输仍然保留，主机可以重发正确的块，也可以重新 `img_begin`。
+- `img_end`：板子检查是否收满（`ERR incomplete`）、crc（`ERR bad_crc`）、整个载荷能否按上面的规则解码（`ERR bad_rle`）；都过了才写入保存，回 `OK`。无论成败，这次传输到此结束。没有进行中的传输 → `ERR no_transfer`。保存失败 → `ERR flash_write`。
+- **失败或中断的传输绝不替换上一份好图片**：任何 `ERR`、超时、断线、重新 `img_begin` 之后，已保存的图片和屏幕都不变。例外：保存这一步本身（`flash_write`）失败时旧图片已被擦掉，板子之后按"没有图片"处理。
+- **超时**：一次未完成的传输，20 秒没有收到新的（被接受的）`img_chunk` 就被丢弃，板子发一行 `DIAG img timeout`（不发 `ERR`，免得和命令回复错位）；之后再来的块回 `ERR no_transfer`。
+- 推送成功后，主机一般接着发 `page`（`todo`）和 `refresh_now`。板子不会因为 `img_end` 自动绕过 180 秒；待办页显示着时，新图片（crc 不同）让页面内容变化，和其他变化一样走 180 秒规则。`img_end` 收到的图片 crc 和已存的一样时，页面内容没变，不会自己重画（要重画请 `refresh_now`）。
+
+**保存**：压缩载荷连同 16 字节头（魔数、长度、crc32）存在默认分区表里本来没人用的 `spiffs` 数据分区（0x290000，1.4 MB，直接用 `esp_partition` 读写，不挂文件系统），先擦 16 KB 再写数据最后写头，所以写到一半断电只会变成"没有图片"。NVS 分区只有 20 KB，已经放了仪表盘快照，放不下 12 KB 的块。开机读头并校验 crc，通过才算有图片。显示时板子把压缩数据读进临时堆缓冲（`size` 字节）解码到屏幕缓冲，再释放；没有额外的 30 KB 图像缓冲。没有 `spiffs` 分区（自定义分区表去掉了它）时无处保存，`img_end` 回 `ERR flash_write`。
+
+**共享测试数据**：[`docs/todo-image-fixtures.json`](todo-image-fixtures.json)，主机编码器和固件解码器测试都读它：`crc32_vectors`（crc32 向量）、`rle_cases`（原始字节 ↔ 规范编码，两个方向都要对）、`rle_decode_only`（合法但非规范的流，只测解码）、`rle_invalid`（必须拒绝）、`frames`（整页：`black` / `red` 用 `"十六进制字节*次数"` 的序列描述 15000 字节平面，附 `payload_hex`、`payload_size`、`payload_crc32` 和按 `chunk_size` 切好的完整传输行 `lines`）。主机编码器要对 `rle_cases` 和每个 `frames` 项产生**逐字节相同**的载荷；固件测试（`firmware/test/native/test_img.cpp`）解码并重组这些行。
 
 ## WiFi 升级固件（固件 1.3.1 起）
 

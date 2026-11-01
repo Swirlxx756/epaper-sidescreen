@@ -765,7 +765,7 @@ class MainV2Tests(unittest.TestCase):
     def test_v2_config_merges_over_defaults(self):
         self.assertEqual(host.v2_options({"v2": {"mouse": False}}),
                          {"enabled": True, "tm_file": None, "mouse": False, "primary": "today",
-                          "heat_rows": 7, "heat_weeks": 10, "calendar": False, "refresh_min": 3})
+                          "heat_rows": 7, "heat_weeks": 10, "calendar": False, "refresh_min": 3, "weather": None})
         self.assertEqual(host.v2_options({}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": None}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": {"primary": "TOTAL", "heat_rows": 7}})["primary"], "total")

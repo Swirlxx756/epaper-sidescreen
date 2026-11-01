@@ -14,6 +14,12 @@
 #include "net.h"
 #include "ota.h"
 #include "settings.h"
+#include "weather_net.h"
+#include "weather_parse.h"
+#include "weather_policy.h"
+#include "img_rx.h"
+#include "page_policy.h"
+#include "todo_store.h"
 #endif
 
 static ViewState view;
@@ -57,10 +63,225 @@ static Print& sinkFor(Transport t) {
 #if ENABLE_WIFI
 // Factory reset: WiFi credentials + saved dashboard. `announce`: also print a
 // DIAG line (the BOOT button has no reply channel).
+static void wxReset();
+static void imgAbort();
 static void resetSettings(bool announce) {
   settings::resetAll(millis());
+  todostore::clear();
+  imgAbort();
+  wxReset();
   net::disconnect();
   if (announce) diag("DIAG settings cleared");
+}
+
+// ---------------------------------------------------------------------
+// Offline weather. Rules live in weather_policy.h (host-tested); here: the glue to settings, the fetch
+// task (weather_net) and the view. The page replaces the dashboard after `after_min` minutes without a
+// valid host message and goes away with the next one; it is redrawn only when its content changes, through
+// the normal refresh scheduler (so never faster than the panel allows).
+// ---------------------------------------------------------------------
+static wxp::Fetch wxFetch;
+static bool wxWanted = false;
+static char wxErr[24] = "";    // last failed fetch reason, "" after a good one
+static wxb::WeatherB wxData;   // last good answer
+static double wxReqLat, wxReqLon;
+static char wxReqPlace[WX_PLACE_MAX + 1];
+
+// ---------------------------------------------------------------------
+// Manual page override + TODO image. Rules in page_policy.h / img_rx.h (host-tested); here: NVS / flash glue.
+// ---------------------------------------------------------------------
+static uint32_t pageSetMs = 0;    // millis() of the last `page` message
+static imgrx::Rx imgRx;
+static uint8_t* imgBuf = nullptr; // staging buffer of the running transfer (heap, exactly `size` bytes)
+static const uint32_t PAGE_FETCH_HOLD_MS = 30000;
+
+static void imgAbort() {
+  imgRx.abort();
+  free(imgBuf);
+  imgBuf = nullptr;
+}
+
+static void runPage(const HandleResult& r, Print& out) {
+  if (r.pageMode != settings::pageMode() && !settings::pageSave(r.pageMode)) {
+    out.println("ERR nvs_write");
+    return;
+  }
+  pageSetMs = millis();
+  out.println("OK");
+}
+
+static void runPageStatus(Print& out) {
+  char buf[96];
+  const pagep::Shown sh = view.todo ? pagep::SH_TODO : view.weather ? pagep::SH_WEATHER : pagep::SH_DASH;
+  int n = snprintf(buf, sizeof(buf), "PAGE {\"type\":\"status\",\"p\":\"%s\",\"shown\":\"%s\",\"todo_crc\":",
+                   pagep::modeName(settings::pageMode()), pagep::shownName(sh));
+  if (todostore::has())
+    snprintf(buf + n, sizeof(buf) - n, "%lu}", (unsigned long)todostore::crc());
+  else
+    snprintf(buf + n, sizeof(buf) - n, "null}");
+  out.println(buf);
+  out.println("OK");
+}
+
+static void runImg(const HandleResult& r, Print& out) {
+  const char* err = nullptr;
+  switch (r.cmd) {
+    case CMD_IMG_BEGIN:
+      imgAbort();  // a new begin replaces an unfinished transfer
+      imgBuf = (uint8_t*)malloc(r.imgSize);
+      if (!imgBuf) {
+        err = "low_mem";
+        break;
+      }
+      err = imgRx.begin(imgBuf, r.imgSize, r.imgCrc, millis());
+      if (err) imgAbort();
+      break;
+    case CMD_IMG_CHUNK:
+      err = imgRx.chunk(r.imgOff, r.imgData, r.imgLen, millis());
+      break;
+    default: {  // CMD_IMG_END
+      uint32_t size = imgRx.size, crc = imgRx.crc;
+      err = imgRx.end();
+      if (!err && !todostore::save(imgBuf, size, crc)) err = "flash_write";
+      if (!imgRx.active) {
+        free(imgBuf);
+        imgBuf = nullptr;
+      }
+      break;
+    }
+  }
+  if (err) {
+    out.print("ERR ");
+    out.println(err);
+  } else {
+    out.println("OK");
+  }
+}
+
+static void wxReset() {
+  wxFetch = wxp::Fetch();
+  wxWanted = false;
+  wxErr[0] = '\0';
+  view.weather = false;
+}
+
+static bool wxSameCfg(const wxp::Cfg& a, const wxp::Cfg& b) {
+  return a.on == b.on && a.hasLoc == b.hasLoc && a.afterMin == b.afterMin &&
+         (!a.hasLoc || (a.lat == b.lat && a.lon == b.lon && strcmp(a.place, b.place) == 0));
+}
+
+static void runWxCfg(const HandleResult& r, Print& out) {
+  wxp::Cfg c = settings::wxCfg();
+  c.on = r.wxOn;
+  if (r.wxSetLoc) {
+    c.hasLoc = true;
+    strlcpy(c.place, r.wxPlace, sizeof(c.place));
+    c.lat = r.wxLat;
+    c.lon = r.wxLon;
+  }
+  if (r.wxAfterMin) c.afterMin = r.wxAfterMin;
+  const wxp::Cfg old = settings::wxCfg();
+  if (!wxSameCfg(c, old)) {  // the host re-sends the same config on every connect: no NVS write then
+    if (!settings::wxSave(c)) {
+      out.println("ERR nvs_write");
+      return;
+    }
+    bool moved = c.hasLoc != old.hasLoc || (c.hasLoc && (c.lat != old.lat || c.lon != old.lon || strcmp(c.place, old.place) != 0));
+    if (moved) wxFetch = wxp::Fetch();  // data of the old place is useless
+  }
+  out.println("OK");
+}
+
+static void runWxStatus(Print& out) {
+  char buf[200];
+  if (!wxb::statusJson(settings::wxCfg(), view.weather, wxFetch.haveData ? wxData.updated_at : "", wxErr, buf,
+                       sizeof(buf))) {
+    out.println("ERR too_long");
+    return;
+  }
+  out.print("WX ");
+  out.println(buf);
+  out.println("OK");
+}
+
+// Loop only. Decides the mode, runs the fetch task and keeps view.weather / view.wx current.
+static void wxService(uint32_t now) {
+  const wxp::Cfg& c = settings::wxCfg();
+  bool wifiUp = net::state() == net::WST_CONNECTED;
+  const pagep::Mode pm = settings::pageMode();
+  // The offline rules only run in auto; a forced page is not "offline weather".
+  wxWanted = pm == pagep::PG_AUTO && wxp::wantWeather(c, wxWanted, lastMsgMs, now, wifiUp, OFFLINE_TIMEOUT_MS);
+
+  bool ok;
+  wxb::WeatherB fresh;
+  char err[24];
+  if (wxnet::take(ok, fresh, err, sizeof(err))) {
+    bool same = c.hasLoc && c.lat == wxReqLat && c.lon == wxReqLon && strcmp(c.place, wxReqPlace) == 0;
+    if (!same) {
+      wxFetch.everTried = false;  // the place changed while fetching: ask again for the new one
+    } else if (ok) {
+      wxData = fresh;
+      wxFetch.haveData = true;
+      wxFetch.okMs = now;
+      wxFetch.lastFailed = false;
+      wxErr[0] = '\0';
+      char line[64];
+      snprintf(line, sizeof(line), "DIAG wx fetch ok %s", wxData.updated_at);
+      diag(line);
+    } else {
+      wxFetch.lastFailed = true;
+      strlcpy(wxErr, err, sizeof(wxErr));
+      char line[64];
+      snprintf(line, sizeof(line), "DIAG wx fetch fail %s", err);
+      diag(line);
+    }
+  }
+  bool fetchNeeded = pm == pagep::PG_WEATHER ? pagep::forcedFetchDue(wxFetch, now)
+                                             : (wxWanted && wxp::fetchDue(wxFetch, now));
+  if (fetchNeeded && c.hasLoc && wifiUp && !wxnet::busy() && !ui::faulted()) {
+    if (wxnet::start(c.lat, c.lon, c.place)) {
+      wxReqLat = c.lat;
+      wxReqLon = c.lon;
+      strlcpy(wxReqPlace, c.place, sizeof(wxReqPlace));
+      wxFetch.everTried = true;
+      wxFetch.tryMs = now;
+    }
+  }
+
+  view.todo = pm == pagep::PG_TODO;
+  view.todoCrc = todostore::crc();
+  if (pm == pagep::PG_DASH || pm == pagep::PG_TODO) {
+    view.weather = false;
+    return;
+  }
+  if (pm == pagep::PG_WEATHER) {  // always the weather page; no data yet = the existing placeholder states
+    view.weather = true;
+    if (!c.hasLoc) {
+      memset(&view.wx, 0, sizeof(view.wx));
+      view.wx.status = wxb::WX_NO_LOCATION;
+      return;
+    }
+    if (wxFetch.haveData) {
+      view.wx = wxData;
+    } else {
+      memset(&view.wx, 0, sizeof(view.wx));
+      strlcpy(view.wx.place, c.place, sizeof(view.wx.place));
+    }
+    view.wx.status = !wifiUp ? wxb::WX_NO_WIFI : (wxFetch.lastFailed || !wxp::dataFresh(wxFetch, now)) ? wxb::WX_STALE : wxb::WX_OK;
+    return;
+  }
+  if (!wxp::showWeather(c, wxFetch, wxWanted, wifiUp, now)) {
+    view.weather = false;
+    return;
+  }
+  view.weather = true;
+  if (!c.hasLoc) {
+    memset(&view.wx, 0, sizeof(view.wx));
+    view.wx.status = wxb::WX_NO_LOCATION;
+    return;
+  }
+  view.wx = wxData;
+  view.wx.status = !wifiUp ? wxb::WX_NO_WIFI : (wxFetch.lastFailed || !wxp::dataFresh(wxFetch, now)) ? wxb::WX_STALE : wxb::WX_OK;
 }
 
 // A firmware written over WiFi stays "pending verify" until the host can
@@ -103,6 +324,31 @@ static void runOtaBegin(Transport t, const HandleResult& r, Print& out) {
 static void runCommand(Transport t, const HandleResult& r, Print& out) {
   if (r.cmd == CMD_OTA_BEGIN) {
     runOtaBegin(t, r, out);
+    return;
+  }
+  if (r.cmd == CMD_WX_CFG) {
+    runWxCfg(r, out);
+    return;
+  }
+  if (r.cmd == CMD_WX_STATUS) {
+    runWxStatus(out);
+    return;
+  }
+  if (r.cmd == CMD_PAGE) {
+    runPage(r, out);
+    return;
+  }
+  if (r.cmd == CMD_PAGE_STATUS) {
+    runPageStatus(out);
+    return;
+  }
+  if (r.cmd == CMD_REFRESH_NOW) {
+    sched.refreshNow = true;
+    out.println("OK");
+    return;
+  }
+  if (r.cmd == CMD_IMG_BEGIN || r.cmd == CMD_IMG_CHUNK || r.cmd == CMD_IMG_END) {
+    runImg(r, out);
     return;
   }
   if (t != TR_SERIAL) {  // provisioning is USB-only: nobody on the network may change WiFi settings
@@ -307,6 +553,10 @@ static void refreshIfNeeded() {
   if (ota::active() || rebootAtMs) return;  // no 23 s refresh in the middle of an upgrade
 #endif
 
+#if ENABLE_WIFI
+  // Forced weather page with no data yet and a fetch under way: draw once it has finished (or after 30 s).
+  if (pagep::holdForFetch(settings::pageMode(), wxFetch.haveData, wxnet::busy(), now, pageSetMs, PAGE_FETCH_HOLD_MS)) return;
+#endif
   sched.policy.dataIntervalMs = (uint32_t)view.d.top.everyS * 1000UL;  // the host's refresh interval
   // Renders a snapshot of `view`; data arriving during the refresh (busy
   // callback) stays pending and only the newest is shown on the next pass.
@@ -330,6 +580,7 @@ void setup() {
     const char* saved = settings::snapLine((Kind)k);
     if (saved[0]) handleLine(view, saved, strlen(saved));
   }
+  todostore::begin();
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
 #endif
 
@@ -378,6 +629,11 @@ void loop() {
   pollAll();
 #if ENABLE_WIFI
   settings::service(millis());
+  wxService(millis());
+  if (imgRx.idle(millis(), IMG_IDLE_MS)) {  // unfinished TODO transfer: drop it, the last good image stays
+    imgAbort();
+    diag("DIAG img timeout");
+  }
   if (rebootAtMs && (int32_t)(millis() - rebootAtMs) >= 0) {  // after the OK / DIAG lines went out
     net::dropClient();
     delay(100);

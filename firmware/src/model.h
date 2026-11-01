@@ -2,6 +2,7 @@
 #include <Arduino.h>
 
 #include "dash_model.h"
+#include "weather_model.h"
 
 // Everything the dashboard shows, already formatted for display.
 // Missing / null fields are stored as "--" (strings) or -1 (percentages).
@@ -25,9 +26,24 @@ struct ViewState {
   Stats s;            // protocol v1 (stats)
   bool v2 = false;    // true: the last data message was v2 -> draw the v2 dashboard
   dash::Dash d;       // protocol v2 blocks
+  bool weather = false;  // host offline long enough: show the weather page (wx) instead
+  wxb::WeatherB wx{};
+  bool todo = false;     // TODO page (host-rendered image) instead of everything else
+  uint32_t todoCrc = 0;  // crc32 of the stored compressed image; 0 = none stored (empty-state page)
 
   // Used to detect "content changed".
   String signature() const {
+    if (todo) {
+      char buf[24];
+      snprintf(buf, sizeof(buf), "td|%08lx", (unsigned long)todoCrc);
+      return String(buf);
+    }
+    if (weather) {
+      char buf[24];
+      uint64_t h = wxb::signature(wx);
+      snprintf(buf, sizeof(buf), "wx|%08lx%08lx", (unsigned long)(h >> 32), (unsigned long)(h & 0xFFFFFFFFUL));
+      return String(buf);
+    }
     if (!hasData) return "boot";
     if (v2) {
       char buf[24];

@@ -10,7 +10,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "img_rx.h"
 #include "model.h"
+#include "page_policy.h"
+#include "weather_policy.h"
 
 // One line (without the trailing '\n') may be at most this long. Keep in
 // step with MAX_LINE_LEN in config.h (the serial buffer).
@@ -30,7 +33,15 @@ enum Cmd : uint8_t {
   CMD_WIFI_CLEAR,
   CMD_RESET_SETTINGS,
   CMD_PAIR,
-  CMD_OTA_BEGIN
+  CMD_OTA_BEGIN,
+  CMD_WX_CFG,    // offline weather settings (USB or TCP)
+  CMD_WX_STATUS, // reply: one "WX {...}" line, then OK
+  CMD_PAGE,         // manual page override (USB or TCP)
+  CMD_PAGE_STATUS,  // reply: one "PAGE {...}" line, then OK
+  CMD_REFRESH_NOW,  // next refresh bypasses the minimum interval once
+  CMD_IMG_BEGIN,    // TODO image transfer (USB or TCP)
+  CMD_IMG_CHUNK,
+  CMD_IMG_END
 };
 
 #define PROTO_SSID_MAX 32         // bytes
@@ -50,6 +61,20 @@ struct HandleResult {
   uint32_t otaSize = 0;                    // CMD_OTA_BEGIN only: image bytes that follow the OK
   char md5[33] = "";                       // CMD_OTA_BEGIN only: lowercase hex
   char token[PROTO_TOKEN_MAX + 1] = "";    // CMD_OTA_BEGIN only: pairing code
+  // CMD_WX_CFG only. wxOn = enable flag; wxSetLoc: place/lat/lon were given (all three, validated);
+  // wxAfterMin 0 = not given (keep the stored value).
+  bool wxOn = false;
+  bool wxSetLoc = false;
+  char wxPlace[WX_PLACE_MAX + 1] = "";
+  double wxLat = 0, wxLon = 0;
+  uint16_t wxAfterMin = 0;
+  // CMD_PAGE only.
+  pagep::Mode pageMode = pagep::PG_AUTO;
+  // CMD_IMG_BEGIN: imgSize / imgCrc. CMD_IMG_CHUNK: imgOff + imgLen bytes at imgData, which points into a static
+  // buffer that is valid until the next handleLine() call.
+  uint32_t imgSize = 0, imgCrc = 0, imgOff = 0;
+  const uint8_t* imgData = nullptr;
+  uint16_t imgLen = 0;
 };
 
 // Parse `line` and, if valid, update `view` (hasData / v2 / stats / blocks).
@@ -60,7 +85,11 @@ struct HandleResult {
 // reset_settings need "v":2 (else bad_version); wifi_set validates ssid
 // (1..32 bytes, required) and pass (0..63 bytes, missing = empty). pair
 // takes no fields; ota_begin needs size (1..16777215), md5 (32 hex digits,
-// returned lowercase) and token (1..32 bytes).
+// returned lowercase) and token (1..32 bytes). wx_cfg (v2): "on" (bool, required); when on, optional
+// place (1..23 bytes) + lat (-90..90) + lon (-180..180) which must come together, and after_min (1..240);
+// wx_status (v2) takes no fields. page (v2): p = auto|dash|weather|todo; page_status / refresh_now take no fields.
+// img_begin (v2): id "todo", size (1..IMG_MAX_COMPRESSED, larger = too_big), crc (uint32); img_chunk: id, off (uint32),
+// d (base64, 1..IMG_CHUNK_MAX bytes); img_end: id. Wrong id = bad_field id.
 HandleResult handleLine(ViewState& view, const char* line, size_t len);
 
 // The transport dropped an oversized line before it got here.

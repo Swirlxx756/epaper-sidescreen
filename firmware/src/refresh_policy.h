@@ -26,10 +26,12 @@ struct RefreshState {
 };
 
 // changed: what should be shown differs from what is shown.
-// forceFull: host sent full_refresh. faulted: driver gave up.
+// forceFull: host sent full_refresh. faulted: driver gave up. refreshNow: host sent refresh_now: refresh even
+// if nothing changed and without waiting for the minimum interval (once; the caller clears it).
 inline RefreshKind decideRefresh(const RefreshPolicy& p, const RefreshState& s, uint32_t now, bool changed,
-                                 bool forceFull, bool hasData, bool faulted) {
+                                 bool forceFull, bool hasData, bool faulted, bool refreshNow = false) {
   if (faulted) return REFRESH_NONE;
+  if (refreshNow) return REFRESH_FULL;
   bool stale = p.maxIdleMs && now - s.lastDoneMs >= p.maxIdleMs;
   if (!changed && !forceFull && !stale) return REFRESH_NONE;
   uint32_t gap = p.minIntervalMs;
@@ -69,6 +71,7 @@ struct RefreshScheduler {
   RefreshState state;
   Sig shownSig{};
   bool forceFull = false;  // set by the protocol on full_refresh
+  bool refreshNow = false;  // set by the protocol on refresh_now: bypasses the minimum interval once
 
   // Boot screen: unconditional full refresh (skipped if the driver faulted).
   template <class Render, class Clock>
@@ -84,10 +87,12 @@ struct RefreshScheduler {
     // Nothing can change `live` before the copy below, so deciding on `live` is the same as
     // deciding on the snapshot; copy only when we actually draw (the v2 view is ~1 KB).
     Sig sig = live.signature();
-    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, live.hasData, faulted);
+    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, live.hasData, faulted,
+                                    refreshNow);
     if (kind == REFRESH_NONE) return kind;
     View snap = live;
     forceFull = false;  // a full_refresh arriving during render stays pending
+    refreshNow = false;  // so does a refresh_now: it runs right after this refresh
     render(snap, kind);
     shownSig = sig;
     noteRefresh(state, kind, clock(), snap.hasData);

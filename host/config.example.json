@@ -4,7 +4,7 @@
   "transport": "serial",
   "wifi_addr": null,
   "baud": 115200,
-  "interval": 10,
+  "interval": 30,
   "handshake_timeout": 120,
   "response_timeout": 180,
   "reconnect_interval": 10,
@@ -25,6 +25,7 @@
     "heat_rows": 7,
     "heat_weeks": 10,
     "calendar": false,
-    "refresh_min": 3
+    "refresh_min": 3,
+    "weather": {"on": false, "place": "上海", "lat": 31.23, "lon": 121.47, "after_min": 10}
   }
 }

@@ -69,7 +69,7 @@
 #define MIN_REFRESH_MS       5000UL     // min gap between two refreshes
 #define FULL_REFRESH_EVERY   20         // full refresh after N partial ones
 #define FULL_REFRESH_MS      (30UL * 60UL * 1000UL)
-#define OFFLINE_TIMEOUT_MS   60000UL    // no valid message for this long -> OFFLINE
+#define OFFLINE_TIMEOUT_MS   120000UL   // (host sends every 30 s) no valid message for this long -> OFFLINE
 
 // WiFi transport + NVS persistence (docs/dashboard-v2-protocol.md, "WiFi
 // 传输"). Off by default; only env waveshare_esp32_42tri turns it on
@@ -164,4 +164,8 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 //   1.3.1  DIAG lines (display faults, refresh done) also go to the TCP client
 //          + firmware upgrade over WiFi (pair / ota_begin, rollback until confirmed)
 //   1.4.0  heat calendar: 7 rows x 10 weeks, no outline / gap, 12 levels (red, then black dots)
-#define FW_VERSION "1.4.0"
+//   1.5.0  offline weather: wx_cfg / wx_status, Open-Meteo fetch over HTTPS, weather page after the host
+//          has been silent for after_min minutes
+//   1.6.0  manual page override (page / page_status), TODO page from a host-rendered RLE image
+//          (img_begin / img_chunk / img_end, kept in the spiffs partition), refresh_now
+#define FW_VERSION "1.6.0"

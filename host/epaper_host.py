@@ -39,6 +39,8 @@ from pathlib import Path
 import dashboard_v2
 import discovery
 import tm_source
+import weather
+from weather import WxSync
 
 try:
     import serial
@@ -61,7 +63,7 @@ DEFAULT_CONFIG = {
     "response_timeout": 180,   # silence warning interval during operation
     "reconnect_interval": 10,  # I/O failures only
     "baud": BAUD,
-    "interval": 10,            # seconds between stats messages
+    "interval": 30,            # seconds between stats messages
     "token_source": "tokscale",  # "tokscale" (all tools + Claude limits) or "ccusage"
     "token_interval": 60,      # seconds between token refreshes
     "token_timeout": 45,       # seconds before a CLI call is abandoned
@@ -83,6 +85,7 @@ DEFAULT_V2 = {
     "heat_weeks": 10,          # heat map length in whole weeks, 4-26 (live); the board shows the last 10
     "calendar": False,         # true = the ACTIVITY block as this month's calendar (heat `view`:"cal", live)
     "refresh_min": 3,          # screen refresh at most every N minutes: 3/5/10/15/30/60 (dash `every`, live)
+    "weather": None,           # offline weather page: {"on","place","lat","lon","after_min"}, see weather.py
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -432,7 +435,7 @@ def build_stats(sysc: SystemCollector, tokc: TokenCollector) -> dict:
 # Dashboard v2 (Token Monitor Hub file + mouse battery)
 # ---------------------------------------------------------------------------
 V2_EVAL_INTERVAL = {"dash": 0.0, "mouse": 0.0, "quota": 60.0, "models": 60.0, "heat": 60.0}
-V2_KEEPALIVE = 30.0   # ping when nothing else was sent for this long (< 60 s)
+V2_KEEPALIVE = 30.0   # ping when nothing else was sent for this long (< 120 s firmware offline timeout)
 V2_ACK_WAIT = 2.0     # after each line, wait this long for OK/ERR before the next one
 
 
@@ -763,6 +766,7 @@ class Link:
         self.on_diag = None                    # optional callback(kind, line) from the reader thread, see diag_kind()
         self.display_fault: str | None = None  # firmware's display-fault DIAG line on this connection
         self.pair_info: dict | None = None     # last `WIFI {"type":"pair",...}` line: token + board id
+        self.wx_status: dict | None = None     # last `WX {"type":"status",...}` line (offline weather page, see weather.py)
         self.fw_version: str | None = None     # from `DIAG fw version=...` on this connection (TCP, 1.3.1+)
         self._wifi_status_seq = 0
         self._wifi_scan_seq = 0
@@ -851,6 +855,7 @@ class Link:
             self.last_err = ""
             self._next_probe = 0.0
             self.wifi_status = self.wifi_scan = None   # per connection: ask the board again
+            self.wx_status = None
             self.display_fault = None                  # a faulted board repeats it on every TCP connect
             self.fw_version = None                     # likewise sent after READY on every TCP connect
         if tcp:
@@ -887,6 +892,8 @@ class Link:
             log.info("firmware display diagnostic (reported, not visually verified): %s", line)
         elif kind == "WIFI":
             self._wifi_line(line[4:].strip())
+        elif kind == "WX":
+            self._wx_line(line[2:].strip())
         elif kind == "DIAG":
             self._diag_line(line)
         elif line:
@@ -957,6 +964,15 @@ class Link:
             log.warning("unknown WIFI line type from board: %.80s", payload)
             return
         self._notify_wifi(kind, data)
+
+    def _wx_line(self, payload: str) -> None:
+        """`WX {json}` (reply to wx_status). Never raises."""
+        data = weather.parse_wx_status(payload)
+        if data is None:
+            log.warning("bad WX line from board: %.80s", payload)
+            return
+        with self._state:
+            self.wx_status = data
 
     def _notify_wifi(self, kind: str, data: dict) -> None:
         callback = self.on_wifi
@@ -1345,7 +1361,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ESP32 e-paper side screen host")
     ap.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect), or tcp://HOST[:7330] for a WiFi board")
     ap.add_argument("--baud", type=int, help="serial baud rate (default 115200)")
-    ap.add_argument("--interval", type=float, help="seconds between updates (default 10)")
+    ap.add_argument("--interval", type=float, help="seconds between updates (default 30)")
     ap.add_argument("--config", type=Path, help="config JSON (default: config.json next to this script)")
     ap.add_argument("--dry-run", action="store_true", help="don't open serial, print JSON to stdout")
     ap.add_argument("--once", action="store_true", help="send a single update and exit")
@@ -1449,6 +1465,7 @@ def main(argv=None) -> int:
                       mouse_factory=load_mouse_source if v2["mouse"] else None,
                       primary=args.primary or v2["primary"], heat_rows=v2["heat_rows"], heat_weeks=v2["heat_weeks"],
                       calendar=v2["calendar"], refresh_min=v2["refresh_min"], options_loader=reload_v2_options) if use_v2 else None
+    wx = WxSync(lambda: weather.weather_options(load_config(args.config))) if use_v2 else None
     link = None
     next_retry = 0.0
     session = None  # link.opened_at of the connection the pusher state belongs to
@@ -1503,6 +1520,11 @@ def main(argv=None) -> int:
                         pusher.reset()
                     proto = ("v2" if args.v2 else link.negotiate()) if use_v2 else "v1"
                     if proto == "v2":
+                        if link.connected:
+                            try:
+                                wx.sync(link)    # offline weather settings: once per connection / change
+                            except Exception as e:  # noqa: BLE001 - optional feature, never break the host
+                                log.warning("weather sync failed: %s", e)
                         push_v2(link, pusher, t0, datetime.now().astimezone())
                     elif proto == "v1" or not link.has_response:
                         # v1 firmware, or a board that has not answered anything (original behaviour)

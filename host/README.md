@@ -1,6 +1,6 @@
 # 墨水屏副屏 · 电脑端程序
 
-Windows 上运行的 Python 程序。它每 10 秒采集一次系统状态（CPU、内存、磁盘、网速、NVIDIA GPU）和 AI token 用量（默认通过 tokscale 获取，也可以改用 ccusage），然后按协议 v1 通过 USB 串口发送给 ESP32。协议说明见 `firmware/README.md` 第 6 节。固件是 v2 时，程序改发仪表盘 v2 消息，见第 8 节。
+Windows 上运行的 Python 程序。它每 30 秒采集一次系统状态（CPU、内存、磁盘、网速、NVIDIA GPU）和 AI token 用量（默认通过 tokscale 获取，也可以改用 ccusage），然后按协议 v1 通过 USB 串口发送给 ESP32。协议说明见 `firmware/README.md` 第 6 节。固件是 v2 时，程序改发仪表盘 v2 消息，见第 8 节。
 
 ## 1. 安装
 
@@ -32,7 +32,7 @@ python epaper_host.py --list-ports
 run_host_tricolor.bat --port COM5
 ```
 
-等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 10 秒发送最新 stats。这是发送频率，不是屏幕刷新频率：**屏幕由三色固件控制，从上一次刷新完成起至少 180 秒才刷下一次**。批处理不改屏幕类型、不烧录。`OK` 只表示消息已收到，不代表画面已刷新。三色屏的烧录和刷新规则见 [`README.md`](../README.md) 和 [`firmware/README.md`](../firmware/README.md) 第 9 节。
+等价命令为 `python epaper_host.py --port COM5`。三色入口沿用原采集与配置，约每 30 秒发送最新 stats。这是发送频率，不是屏幕刷新频率：**屏幕由三色固件控制，从上一次刷新完成起至少 180 秒才刷下一次**。批处理不改屏幕类型、不烧录。`OK` 只表示消息已收到，不代表画面已刷新。三色屏的烧录和刷新规则见 [`README.md`](../README.md) 和 [`firmware/README.md`](../firmware/README.md) 第 9 节。
 
 不采集真实数据、只发固定示例（协议 v1，顶部显示 `DEMO 12:34`）的入口是 `dashboard_demo.py`。它不读 `config.json`，不调用 psutil、nvidia-smi、tokscale、ccusage。两个程序不能同时占用同一串口。
 
@@ -74,7 +74,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 
 - **端口发现**：只枚举系统报告的端口、VID:PID 和描述，不打开或发送探测数据。VID `303A` / `1A86` / `10C4` 或 CH343 等名称仅是 USB 候选提示，不能证明 MCU、板卡或屏幕型号。只有一个候选才自动选择；多个候选时不发送，要求 `--port`（与旧版按 VID 优先级选取的行为不同）。自动模式每次重连重新枚举，可恢复拔插后的 COM 号变化，每次最多打开一个唯一候选。显式 `--port` 或配置 `port` 时只重连指定端口；这种情况下端口号改变需用新端口重启。
 - **三层状态**：`serial port opened` 仅表示串口句柄打开；`protocol response received` 表示收到 READY/OK/ERR；`OK` 仅表示消息接收，**不表示实际画面已显示**。ERR 明确记录为协议错误。实际画面必须后续人工联调确认。
-- **握手/无响应**：打开时只发一次 JSON v1 ping。常驻模式继续约每 10 秒发 stats；120 秒内未收到 READY/OK/ERR 时给出握手告警，已有响应但静默 180 秒时给出无响应告警（这里的 180 秒是主机静默告警阈值，和固件的屏幕刷新间隔是两回事；刷新间隔见上一节）。检查端口、波特率和固件；长刷新也可能导致延迟。静默仅限频告警，不自动复位或反复开关串口。乱码/未知行与超长行也有诊断，接收缓冲有上限。配置可调长超时。
+- **握手/无响应**：打开时只发一次 JSON v1 ping。常驻模式继续约每 30 秒发 stats；120 秒内未收到 READY/OK/ERR 时给出握手告警，已有响应但静默 180 秒时给出无响应告警（这里的 180 秒是主机静默告警阈值，和固件的屏幕刷新间隔是两回事；刷新间隔见上一节）。检查端口、波特率和固件；长刷新也可能导致延迟。静默仅限频告警，不自动复位或反复开关串口。乱码/未知行与超长行也有诊断，接收缓冲有上限。配置可调长超时。
 - **断线恢复**：读/写失败或串口关闭后，关闭旧串口、停止并回收旧 reader 后才重连。重试至少间隔 `reconnect_interval`（默认 10 秒，受采样间隔影响），不轮流试多个设备。若长刷新期间固件不读串口而导致发送缓冲阻塞，2 秒 `write_timeout` 抛出的写超时也会触发上述重连；仅未收到回复但写入正常时仍不重开。DTR/RTS 保持低，不主动触发复位。
 - **单次发送**：串口 `--once` 最多等 `handshake_timeout` 得到 ping 的 OK，随后发送一次 stats，再最多等 `response_timeout` 得到后续 OK；超时、ERR 或断线返回退出码 2。串口单次模式退出码 0 仅表示收到 OK，仍不表示刷新。JSON v1 无消息 ID，无法严格逐条关联 OK；常驻模式不要求每条确认。dry-run 完成输出返回 0，配置/依赖错误返回 1。任何 `--once` 模式（含 dry-run）在等待 token、等待 OK 或其他完成前阶段按 Ctrl+C，返回 130，表示单次操作中断；常驻模式 Ctrl+C 正常退出仍返回 0。
 - **日志**：输出到 stderr，可用 `--log host.log` 留存。READY/OK/ERR 保持兼容；可选独立 `DISPLAY ...` 行原样记录为“固件报告的显示诊断”，不据此宣称实屏通过，不影响协议应答超时。该行非必需，主机不依赖它。
@@ -91,7 +91,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 | `wifi_addr` | `null` | 只给图形界面用：上次连过的板子地址，例如 `"192.168.1.50"`，自动保存 |
 | `ota_token` | `null` | 板子的配对码，WiFi 升级固件用。USB 连上时图形界面自动保存，命令行用 `--pair` |
 | `baud` | `115200` | 波特率，必须和固件一致 |
-| `interval` | `10` | 采样发送间隔（秒），不是屏幕刷新间隔 |
+| `interval` | `30` | 采样发送间隔（秒），不是屏幕刷新间隔 |
 | `handshake_timeout` | `120` | 初始协议响应诊断期限；once 等 ping OK 上限（秒） |
 | `response_timeout` | `180` | 响应静默告警间隔；once 等 stats OK 上限（秒） |
 | `reconnect_interval` | `10` | I/O 断线重连最小间隔（秒，最低 5） |
@@ -104,7 +104,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 | `ccusage_cmd` | `null` | ccusage 的路径。`null` 表示在 PATH 里查找 `ccusage.cmd` |
 | `disk` | `null` | 统计哪个盘的占用率，例如 `"D:\\"`。`null` 表示系统盘 |
 | `gpu` | `true` | 是否调用 `nvidia-smi` |
-| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse`、`primary`、`heat_rows`、`heat_weeks`、`calendar`、`refresh_min` |
+| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse`、`primary`、`heat_rows`、`heat_weeks`、`calendar`、`refresh_min`、`weather` |
 
 ## 4. 发送的数据
 
@@ -218,6 +218,10 @@ Token Monitor 是 Hub，大约每分钟把两台电脑的数据写进这个文�
 | `heat_weeks` | `10`（默认），范围 4–26 | 热图和趋势取最近几个整周（屏上日历 7 行 × 最多 10 列，多于 10 周只显示最后 10 周） |
 | `calendar` | `false`（默认）/ `true` | `true`：ACTIVITY 块画成当月日历，标题变成 CALENDAR（`heat` 消息带 `"view":"cal"`）。图形界面的「活动显示为日历」就是它，改了立即重发 |
 | `refresh_min` | `3`（默认），可选 3 / 5 / 10 / 15 / 30 / 60 | 屏幕最多几分钟刷新一次（`dash` 消息带 `every` 秒数）。3 = 三色屏最短间隔，也就是原来的行为；画面没变化时不会刷新。开机后第一个数据画面不受它影响。图形界面的「屏幕刷新」就是它，改了立即发给板子 |
+| `weather` | 不设 = 不管天气 | 离线天气页：`{"on", "place", "lat", "lon", "after_min"}`（`after_min` 1–240）。图形界面「离线天气页」里搜城市、勾选即写入；每次（重）连接和改动后，GUI 与 `epaper_host.py` 都会发 `wx_cfg` 给板子（`on:false` 或没位置时只发关闭）。旧固件回 `ERR` 时只记一条日志、不再重试。城市搜索用 Open-Meteo 地理编码，逻辑在 `weather.py` |
+| `todo` | 不设 = 空列表 | 待办页内容：`{"items":[{"text","done","important"}]}`。图形界面「待办」标签里增删改、排序、勾选完成 / 重要；`page` 记住上次选的页面（`auto`/`dash`/`weather`/`todo`，只用来显示单选按钮，不会在连接时重发）。渲染、PackBits 压缩和分块都在 `todo_page.py`（Pillow，中文用 Windows 自带的微软雅黑 / 黑体，二值化、无抗锯齿） |
+
+**页面、待办、立即刷新（固件 1.6.0 起）**：「页面」里选 自动 / 仪表盘 / 天气 / 待办，会依次发 `page` 和 `refresh_now`；「立即刷新屏幕」只发 `refresh_now`，绕过固件 180 秒的最短间隔（刷新太勤由用户自己决定，Waveshare 建议三色屏至少间隔 180 秒）。「待办」标签的「推送待办」把待办整页渲染成 400×300 黑 / 红两个位平面，每个平面做 PackBits，两段首尾相接，base64 分块（每块 600 字节）用 `img_begin` / `img_chunk` / `img_end` 发出，最后发 `refresh_now`；「预览」不连板子也能看。命令都走工作线程的命令通道（两次推送之间，`HostWorker.request_command` 的 `msg` 可以是一个列表，按顺序发、第一条失败就停）。旧固件回 `ERR unknown_type` 时只在界面上显示「板子固件太旧」一行，不弹窗、不重试。PackBits 测试向量在 `tests/fixtures/packbits_vectors.json`。
 
 `--once` 默认仍然发 v1。要发一轮 v2 就加 `--v2`：`python epaper_host.py --once --v2 --port COM5`。`--v2` 也可以不加 `--once`，表示不判断版本、一直用 v2。
 
@@ -288,7 +292,7 @@ epaper_render.exe < lines.txt > screen.ppm
 
 ### 多久发一次
 
-- 每 10 秒检查 `dash` 和 `mouse`；`quota`、`models`、`heat` 每 60 秒检查一次。
+- 每 30 秒检查 `dash` 和 `mouse`；`quota`、`models`、`heat` 每 60 秒检查一次。
 - 内容和上次发出去的一样就不重发。`dash` 里的时间是数据更新时间，Token Monitor 约每分钟更新一次，所以 `dash` 大约每分钟发一次。改了 `primary` / `heat_rows` 后，相关的几条马上重发。
 - 超过 30 秒什么都没发，就发一条 v2 `ping` 保活。
 - 每条发出后等板子回 `OK`（最多 2 秒）再发下一条；没等到就先停，没发的下一轮补。

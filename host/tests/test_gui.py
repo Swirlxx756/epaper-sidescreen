@@ -108,7 +108,7 @@ class SaveConfigTests(unittest.TestCase):
         self.assertEqual((host.DEFAULT_CONFIG["transport"], host.DEFAULT_CONFIG["wifi_addr"]), ("serial", None))
         gui.save_config(self.path, {"transport": "wifi", "wifi_addr": "192.168.1.50"})
         cfg = host.load_config(self.path)
-        self.assertEqual((cfg["transport"], cfg["wifi_addr"], cfg["interval"]), ("wifi", "192.168.1.50", 10))
+        self.assertEqual((cfg["transport"], cfg["wifi_addr"], cfg["interval"]), ("wifi", "192.168.1.50", 30))
 
     def test_saved_values_load_back_through_host(self):
         gui.save_v2_config(self.path, primary="total", heat_weeks=9)
@@ -754,6 +754,9 @@ class FakeWorker:
     def request_ota(self, image, token):
         self.otas.append((image, token))
 
+    def request_weather(self, opts):
+        self.weather = getattr(self, "weather", []) + [opts]
+
 
 BOARD = {"name": "epaper-sidescreen", "id": "a1b2c3", "ip": "192.168.1.50", "port": 7330, "fw": "1.3.0", "busy": False}
 
@@ -782,9 +785,10 @@ class AppTestBase(unittest.TestCase):
         elif not hasattr(self, "app"):
             self.root.destroy()
 
-    def make(self, file_dialog=None, renderer=None, **cfg_extra):
+    def make(self, file_dialog=None, renderer=None, geocode_fn=None, **cfg_extra):
         cfg = dict(host.DEFAULT_CONFIG, **cfg_extra)
         self.app = gui.App(self.root, cfg=cfg, config_path=self.path, ports_fn=lambda: [],
+                           geocode_fn=geocode_fn or (lambda name: []),
                            worker_factory=FakeWorker, discover_fn=lambda: list(self.boards),
                            file_dialog=file_dialog, renderer=renderer)
         self.root.update()
@@ -1233,6 +1237,54 @@ class AppTests(AppTestBase):
         self.assertEqual(dlg.pass_var.get(), "")
 
 
+class AppWeatherTests(AppTestBase):
+    RESULTS = [{"place": "上海", "lat": 31.2222, "lon": 121.4581, "label": "上海 · 中国  (31.22, 121.46)"},
+               {"place": "Shanghai", "lat": 31.2, "lon": 121.5, "label": "Shanghai"}]
+
+    def test_search_off_tk_thread_pick_saves_and_syncs(self):
+        import threading
+        threads = []
+        app = self.make(geocode_fn=lambda name: threads.append((name, threading.current_thread())) or self.RESULTS)
+        app.toggle_connection()
+        app.wx_city_var.set("上海")
+        app.search_city()
+        self.assertTrue(self.pump(lambda: app._wx_results))
+        self.assertEqual(threads[0][0], "上海")
+        self.assertIsNot(threads[0][1], threading.main_thread())
+        self.assertEqual(str(app.wx_search_btn.cget("state")), "normal")
+        app.wx_pick_box.current(0)
+        app.on_wx_pick()
+        saved = self.read()["v2"]["weather"]
+        self.assertEqual(saved, {"on": False, "place": "上海", "lat": 31.2222, "lon": 121.4581, "after_min": 10})
+        app.wx_on_var.set(True)
+        app.on_wx_toggle()
+        app.wx_after_var.set("30")
+        app.on_wx_after()
+        self.assertEqual(self.read()["v2"]["weather"]["after_min"], 30)
+        self.assertTrue(self.read()["v2"]["weather"]["on"])
+        sent = FakeWorker.instances[0].weather
+        self.assertEqual(sent[-1]["after_min"], 30)
+        self.assertTrue(sent[-1]["on"])
+        self.assertIn("上海", app.wx_place_var.get())
+
+    def test_search_failure_is_quiet(self):
+        def boom(name):
+            raise OSError("offline")
+        app = self.make(geocode_fn=boom)
+        app.wx_city_var.set("x")
+        app.search_city()
+        self.assertTrue(self.pump(lambda: "失败" in app.wx_status_var.get()))
+        self.assertEqual(str(app.wx_search_btn.cget("state")), "normal")
+
+    def test_loads_saved_config_and_shows_board_status(self):
+        app = self.make(v2={"weather": {"on": True, "place": "北京", "lat": 39.9, "lon": 116.4, "after_min": 5}})
+        self.assertTrue(app.wx_on_var.get())
+        self.assertEqual(app.wx_after_var.get(), "5")
+        self.assertIn("北京", app.wx_place_var.get())
+        self.feed(("wx", "unsupported", "unknown_type"))
+        self.assertIn("不支持", app.wx_status_var.get())
+
+
 class AppPreviewTests(AppTestBase):
     """窗口里的屏幕预览：假渲染器子进程，等它时都有超时。"""
 
@@ -1388,10 +1440,10 @@ class FakeTray:
 
 
 class AppTrayTests(AppTestBase):
-    def make_tray(self, autostart=None, start_hidden=False, tray_factory=FakeTray):
+    def make_tray(self, autostart=None, start_hidden=False, tray_factory=FakeTray, renderer=None):
         FakeTray.instances = []
         self.app = gui.App(self.root, cfg=dict(host.DEFAULT_CONFIG), config_path=self.path, ports_fn=lambda: [],
-                           worker_factory=FakeWorker, discover_fn=lambda: [], renderer=None,
+                           worker_factory=FakeWorker, discover_fn=lambda: [], renderer=renderer,
                            tray_factory=tray_factory, autostart=autostart, start_hidden=start_hidden)
         self.root.update()
         return self.app
@@ -1414,6 +1466,24 @@ class AppTrayTests(AppTestBase):
         app._drain_events()
         self.assertTrue(app._closing)
         self.assertTrue(tray.stopped)
+
+    def test_preview_paused_in_tray_and_rendered_on_show(self):
+        self.root.deiconify()
+        with patch.object(gui, "PREVIEW_DEBOUNCE_MS", 0):
+            record = Path(self.dir.name) / "record.jsonl"
+            app = self.make_tray(renderer=fake_render_cmd(record))
+            app.on_window_close()
+            msgs = dv.build_all(snapshot(), reading(pct=68), NOW)
+            self.feed(*[("msg", k, m, datetime(2026, 10, 29, 20, 20)) for k, m in msgs.items()])
+            self.pump(lambda: False, 0.5)
+            self.assertEqual(read_records(record), [])           # 藏在托盘：不跑渲染器
+            self.assertEqual(set(app.msgs), set(msgs))           # 消息照常保留
+            self.feed(("tray", "show"))
+            self.assertTrue(self.pump(lambda: app.preview_ppm is not None, RENDER_WAIT_S))
+            self.assertEqual(len(read_records(record)), 1)       # 显示时补渲染一次
+        self.closed = True
+        app.events.put(("tray", "quit"))
+        app._drain_events()
 
     def test_status_goes_to_tray_tooltip_and_start_hidden(self):
         self.root.deiconify()

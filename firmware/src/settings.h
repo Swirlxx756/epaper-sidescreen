@@ -3,6 +3,8 @@
 //   namespace "wifi": ssid, pass
 //   namespace "snap": raw text of the last accepted dash / quota / models /
 //                     heat / mouse line (one key each)
+//   namespace "wx":   offline weather config (on, place, lat, lon, after_min)
+//   namespace "page": manual page override (one byte)
 //   namespace "ota":  token (WiFi firmware upgrade pairing code, 16 hex)
 // Nothing here prints; the password and the token are never logged.
 
@@ -10,7 +12,9 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "page_policy.h"
 #include "protocol.h"
+#include "weather_policy.h"
 
 #if ENABLE_WIFI
 namespace settings {
@@ -33,6 +37,15 @@ void service(uint32_t now);
 // Pairing code for WiFi upgrades into `out` (17 bytes). `create`: make and
 // save a random one if none exists. False (out = "") if none / not saved.
 bool otaToken(char* out, bool create);
+
+// Offline weather configuration (RAM copy loaded by begin()). wxSave() stores and updates the copy;
+// false if the NVS write failed (the copy is then unchanged).
+const wxp::Cfg& wxCfg();
+bool wxSave(const wxp::Cfg& c);
+
+// Manual page override (RAM copy loaded by begin()). pageSave() false if the NVS write failed.
+pagep::Mode pageMode();
+bool pageSave(pagep::Mode m);
 
 // Factory reset: wipes all namespaces and the RAM copies.
 void resetAll(uint32_t now);

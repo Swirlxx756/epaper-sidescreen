@@ -9,3 +9,4 @@ test_dash
 test_dash.exe
 test/preview/out/
 test/preview/build/
+test/preview/build_weather_b/

@@ -228,6 +228,13 @@ class LinkTests(unittest.TestCase):
         self.assertFalse(self.link.wait_response(0.1, after_ok=0))
 
 
+class DefaultIntervalTests(unittest.TestCase):
+    def test_default_send_interval_is_30s_and_example_matches(self):
+        self.assertEqual(host.DEFAULT_CONFIG["interval"], 30)
+        example = json.loads((Path(__file__).resolve().parents[1] / "config.example.json").read_text("utf-8"))
+        self.assertEqual(example["interval"], 30)
+
+
 class MainTests(unittest.TestCase):
     def token(self):
         tok = Mock()
