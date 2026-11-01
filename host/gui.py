@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """墨水屏副屏 · 上位机小窗口（tkinter）。
 
-把 epaper_host.py 的 v2 推送会话包进一个窗口：选串口或 WiFi 板子、连接 / 断开、改显示设置、
-看最近推送的数据（墨水屏预览 + 明细）和日志；USB 连着时还能给板子配 WiFi（配网…）。协议逻辑全部复用
+把 epaper_host.py 的 v2 推送会话包进一个窗口：选串口或 Wi-Fi 板子、连接 / 断开、改显示设置、
+看最近推送的数据（墨水屏预览 + 明细）和日志；USB 连着时还能给板子配 Wi-Fi（配网…）。协议逻辑全部复用
 epaper_host（Link / V2Pusher / push_v2），这里不重写。屏幕预览由固件自己的绘图代码离线编出的
 epaper_render.exe 画（firmware/test/preview/build.sh），所以和真屏不会走样。
 
@@ -17,6 +17,9 @@ epaper_render.exe 画（firmware/test/preview/build.sh），所以和真屏不�
   1. 纯函数 / 小类：配置保存、摘要格式化、预览渲染、日志队列
   2. HostWorker：后台线程里跑一个 v2 会话（等价于 main() 的 v2 循环）
   3. App / WifiDialog：窗口，只管控件和轮询队列
+
+窗口分两列：左 = 连接 / 板子 / 页面，右 = 标签页（屏幕预览 / 数据明细 / 待办 / 设置）+ 日志。装了 sv-ttk 就用
+Windows 11 风格并跟随系统明暗，没装用原生主题；颜色全部从主题取，不写死。
 """
 from __future__ import annotations
 
@@ -36,17 +39,16 @@ import epaper_host as host  # noqa: E402
 import tm_source  # noqa: E402
 import todo_page  # noqa: E402
 import weather  # noqa: E402
+from worker import COMMAND_MAX_S, WIFI_PROBE_S, HostWorker, ObservedPusher  # noqa: E402,F401
 
 log = logging.getLogger("epaper_host.gui")
 
-LOG_LOGGERS = ("epaper_host", "mouse_rapoo", "tm_source")
+LOG_LOGGERS = ("epaper_host", "mouse_rapoo")     # tm_source / weather / todo 的日志器是 epaper_host 的子日志器
 LOG_MAX_LINES = 500
 POLL_MS = 200
 SPIN_DEBOUNCE_MS = 400
 CLOSE_JOIN_S = 8.0
-COMMAND_MAX_S = 15.0    # 一条命令最多让工作线程停多久
 SCAN_TIMEOUT_S = 10.0   # 板子扫描 WiFi 约 2–4 秒
-WIFI_PROBE_S = 2.0
 PREVIEW_DEBOUNCE_MS = 500   # 一轮推送的几条消息陆续到，攒一下再渲染
 PREVIEW_TIMEOUT_S = 10.0    # 渲染一屏通常 < 0.2 秒
 
@@ -65,21 +67,13 @@ def refresh_minutes(label: str) -> int | None:
 # ---------------------------------------------------------------------------
 # 1. 配置保存
 # ---------------------------------------------------------------------------
-def default_config_path() -> Path:
-    """与 epaper_host.load_config(None) 同一个位置：脚本（或打包后的 exe）旁的 config.json。"""
-    base = Path(sys.executable if getattr(sys, "frozen", False) else host.__file__).resolve()
-    return base.with_name("config.json")
+default_config_path = host.default_config_path   # 脚本（或打包后的 exe）旁的 config.json，和 load_config(None) 同一个位置
 
 
 # 实现在 epaper_host（命令行 --pair 也要写配置）：`updates` 改顶层键，`v2` 改 `v2` 下的键，其余原样保留；
 # JSON 坏了抛 ValueError、不覆盖；WiFi 密码（SECRET_KEYS）绝不写进配置文件。ota_token 是配对码，可以存。
 SECRET_KEYS = host.SECRET_KEYS
 save_config = host.save_config
-
-
-def save_v2_config(path: Path, **updates) -> None:
-    """只更新 `v2` 下的这几个键（见 save_config）。"""
-    save_config(path, v2=updates)
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +181,7 @@ RENDER_BUILD_CMD = "bash test/preview/build.sh"
 RENDER_MISSING_TEXT = ("预览渲染器还没编译。\n在 firmware 目录运行：\n" + RENDER_BUILD_CMD +
                        "\n（需要 MSYS2 g++ 和 PlatformIO 下载的库，见 host/README.md）")
 # 渲染器编进去的固件源码：这些文件比 exe 新，说明预览可能和真屏不一样了
-RENDER_SOURCES = ("*.h", "dashboard_v2.cpp", "protocol.cpp")
+RENDER_SOURCES = ("*.h", "dashboard_v2.cpp", "protocol.cpp", "weather_parse.cpp", "weather_page_b.cpp")
 
 
 def renderer_candidates() -> list[Path]:
@@ -239,6 +233,76 @@ def render_preview(cmd: list[str], data: bytes, online: bool,
             return r.stdout, "固件会拒收其中的消息：" + (err.splitlines()[0] if err else "原因不明")
         return r.stdout, ""
     return None, f"渲染失败（退出码 {r.returncode}）" + (f"：{err.splitlines()[0]}" if err else "")
+
+
+def render_weather(cmd: list[str], body: bytes, place: str,
+                   timeout: float = PREVIEW_TIMEOUT_S) -> tuple[bytes | None, str]:
+    """天气页预览：Open-Meteo 响应原文从 stdin 进，渲染器用固件的解析 / 绘图代码出一张 PPM（--weather <地名>）。
+    -> (PPM 字节或 None, 失败原因)。旧版渲染器不认 --weather（打印 usage、退出码 1）：提示重新编译。"""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        r = subprocess.run([*cmd, "--weather", place], input=body, capture_output=True, timeout=timeout,
+                           creationflags=flags)
+    except subprocess.TimeoutExpired:
+        return None, f"渲染超时（超过 {timeout:g} 秒）"
+    except OSError as e:
+        return None, f"无法运行渲染器：{e}"
+    err = r.stderr.decode("utf-8", "replace").strip()
+    if r.returncode == 0 and r.stdout.startswith(b"P6"):
+        return r.stdout, ""
+    if r.returncode == 1 and "usage" in err:
+        return None, "渲染器太旧，不支持天气预览；请重新编译（" + RENDER_BUILD_CMD + "）"
+    if r.returncode == 4:
+        return None, "天气数据解析失败（Open-Meteo 的回复不完整）"
+    return None, f"渲染失败（退出码 {r.returncode}）" + (f"：{err.splitlines()[0]}" if err else "")
+
+
+class WeatherPreviewer:
+    """后台拉 Open-Meteo（缓存约 10 分钟）+ 渲染天气页，不依赖 tkinter。request() 立刻返回，同一时间最多一个
+    线程；结果以 ("wxpreview", ppm 字节或 None, 提示) 放进 events。ppm 为 None 时提示就是要显示的文字。"""
+
+    def __init__(self, cmd: list[str] | None, events: queue.Queue, fetch=None, render_fn=render_weather,
+                 clock=time.monotonic):
+        self.cmd = list(cmd) if cmd else None
+        self.events = events
+        self._render = render_fn
+        self._cache = weather.ForecastCache(fetch, clock)
+        self._lock = threading.Lock()
+        self._want: tuple | None = None
+        self._busy = False
+
+    def request(self, opts: dict | None, force: bool = False) -> None:
+        if opts is None or opts.get("lat") is None:
+            self.events.put(("wxpreview", None, WX_PREVIEW_NO_CITY))
+            return
+        if self.cmd is None:
+            self.events.put(("wxpreview", None, RENDER_MISSING_TEXT))
+            return
+        with self._lock:
+            self._want = (opts["lat"], opts["lon"], opts["place"], force)
+            if self._busy:
+                return
+            self._busy = True
+        threading.Thread(target=self._run, daemon=True, name="wxpreview").start()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                req, self._want = self._want, None
+                if req is None:
+                    self._busy = False
+                    return
+            lat, lon, place, force = req
+            try:
+                body = self._cache.get(lat, lon, force)
+            except Exception as e:  # noqa: BLE001 - 网络 / 超时 / 坏地址：只显示一句话
+                self.events.put(("wxpreview", None, f"拉取天气失败：{e}"))
+                continue
+            try:
+                ppm, note = self._render(self.cmd, body, place)
+            except Exception as e:  # noqa: BLE001
+                ppm, note = None, f"{type(e).__name__}: {e}"
+            self.events.put(("wxpreview", ppm, note))
 
 
 class PreviewRenderer:
@@ -341,7 +405,7 @@ OTA_ERR_CN = {
     "timeout": "板子没有回应（超时），重连后看日志里的固件版本",
     "bad_image": "这不是 ESP32 固件文件",
     "unreadable": "读不了这个文件",
-    "tcp_only": "只能在 WiFi 连接下升级",
+    "tcp_only": "只能在 Wi-Fi 连接下升级",
     "not_connected": "没有连接到板子",
     "stopped": "已断开连接，升级没有进行",
 }
@@ -438,318 +502,8 @@ def detach_log_handler(handler: logging.Handler, names=LOG_LOGGERS) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. 后台会话（不依赖 tkinter）
+# 3. 后台会话（不依赖 tkinter）：HostWorker / ObservedPusher 在 worker.py，和命令行共用 V2Session
 # ---------------------------------------------------------------------------
-class ObservedPusher(host.V2Pusher):
-    """V2Pusher + 每条消息真正发出去后回调一次（供界面展示）。不改协议行为。"""
-
-    def __init__(self, *args, on_sent=None, **kwargs):
-        self._on_sent = on_sent
-        super().__init__(*args, **kwargs)
-
-    def mark_sent(self, kind: str, msg: dict, mono: float) -> None:
-        super().mark_sent(kind, msg, mono)
-        if self._on_sent is not None:
-            self._on_sent(kind, msg)
-
-
-class HostWorker(threading.Thread):
-    """一次连接会话：循环里连串口 -> 协商 -> v2 则 push_v2（等价于 epaper_host.main() 的 v2 循环）。
-
-    和界面只通过 `events` 队列和 request_* 交流：
-      ("status", state, text)   state = connecting | v2 | v1 | error
-      ("msg", kind, msg, ts)    一条消息已发出
-      ("link", transport, proto) 连接形态变了：transport = serial | tcp（没连上时 None），proto = v1 | v2 | None
-      ("wifi", kind, data)      板子在 USB 串口上发来 `WIFI {json}`：kind = status | scan | pair
-      ("cmd", tag, result)      request_command 的结果：{"ok","err","scan","status","pair"}；
-                                USB v2 会话开始时自动发的两条：tag = auto_status（wifi_status）、auto_pair（pair，
-                                result["pair"] 里是配对码 {"token","id"}）
-      ("fault", line | None)    本次连接上板子报的屏幕驱动故障（DIAG 行），变化时才发
-      ("refreshed", ts)         板子报告一次整屏刷新完成（DIAG epd refresh done）
-      ("fw", version | None)    本次连接上板子报的固件版本（WiFi 连接 READY 后的 DIAG fw 行），变化时才发
-      ("ota", "progress", sent, total)  request_ota 传输进度（约每 5% 一次）
-      ("ota", "done", result)   request_ota 的结果：{"ok","err",...}；ok 时板子随后断开并重启
-      ("wx", kind, data)      离线天气设置同步的结果：kind = status（data = 板子的 wx_status）| unsupported | error
-      ("done",)               线程结束（串口和鼠标读取都已关闭）
-    request_options / request_reset / request_command / request_ota 只记下请求并唤醒循环，真正的修改在
-    工作线程里、两次推送之间做，所以不会和正在进行的 push_v2 抢 pusher / link 状态；一条命令最多占用
-    它自己的 timeout（扫描约 10 秒），升级固件约 1 分钟，期间不推送数据。命令内容（含 WiFi 密码、配对码）不写日志。
-    """
-
-    def __init__(self, cfg: dict, port: str | None, events: queue.Queue, *, link_factory=host.Link,
-                 tm_factory=tm_source.TmSource, mouse_factory=host.load_mouse_source, now_fn=None,
-                 options: dict | None = None):
-        super().__init__(daemon=True, name="host-worker")
-        self.cfg = cfg
-        self.port = port or None
-        self.events = events
-        self.opts = options if options is not None else host.v2_options(cfg)
-        self._link_factory = link_factory
-        self._tm_factory = tm_factory
-        self._mouse_factory = mouse_factory
-        self._now = now_fn or (lambda: datetime.now().astimezone())
-        self._stop_evt = threading.Event()
-        self._wake = threading.Event()
-        self._lock = threading.Lock()
-        self._pending: dict = {}
-        self._reset = False
-        self._commands: list[tuple[str, dict, float]] = []
-        self._status: tuple[str, str] | None = None
-        self._link_info: tuple | None = None
-        self._fault: str | None = None
-        self._fw: str | None = None
-        self._ota: tuple | None = None      # (固件 bytes 或文件路径, 配对码)
-        self._wx_opts = weather.weather_options(cfg)
-        self._wx = weather.WxSync(lambda: self._wx_opts, lambda kind, data: self.events.put(("wx", kind, data)))
-
-    # -- 界面线程调用 ------------------------------------------------------
-    def request_options(self, **opts) -> None:
-        with self._lock:
-            self._pending.update({k: v for k, v in opts.items() if v is not None})
-        self._wake.set()
-
-    def request_reset(self) -> None:
-        with self._lock:
-            self._reset = True
-        self._wake.set()
-
-    def request_command(self, tag: str, msg: dict | list, timeout: float = 5.0) -> None:
-        """让工作线程在两次推送之间发一条命令并等它的 OK / ERR；结果以 ("cmd", tag, result) 回来。
-        msg 是 list 时按顺序发一串（每条各等 timeout），第一条失败就停；结果多一个 "sent"（已确认条数）。"""
-        with self._lock:
-            self._commands.append((tag, msg, min(max(float(timeout), 0.5), COMMAND_MAX_S)))
-        self._wake.set()
-
-    def request_weather(self, opts: dict | None) -> None:
-        """离线天气设置改了（weather.weather_options 的格式）：下一轮发给板子。"""
-        with self._lock:
-            self._wx_opts = opts
-        self._wake.set()
-
-    def request_ota(self, image, token: str) -> None:
-        """让工作线程在两次推送之间升级固件（image 是固件 bytes 或 .bin 路径）；进度和结果以 ("ota", ...) 回来。"""
-        with self._lock:
-            self._ota = (image, token)
-        self._wake.set()
-
-    def stop(self) -> None:
-        self._stop_evt.set()
-        self._wake.set()
-
-    # -- 工作线程 ----------------------------------------------------------
-    def _emit_status(self, state: str, text: str) -> None:
-        if self._status != (state, text):
-            self._status = (state, text)
-            self.events.put(("status", state, text))
-
-    def _emit_link(self, transport: str | None, proto: str | None) -> None:
-        if self._link_info != (transport, proto):
-            self._link_info = (transport, proto)
-            self.events.put(("link", transport, proto))
-
-    def _on_sent(self, kind: str, msg: dict) -> None:
-        self.events.put(("msg", kind, msg, datetime.now()))
-
-    def _on_wifi(self, kind: str, data: dict) -> None:   # 读线程调用；队列线程安全
-        self.events.put(("wifi", kind, data))
-
-    def _on_diag(self, kind: str, _line: str) -> None:   # 读线程调用；故障状态由循环从 link 读，见 _emit_fault
-        if kind == "refresh":
-            self.events.put(("refreshed", datetime.now()))
-
-    def _emit_fault(self, fault: str | None) -> None:
-        if self._fault != fault:
-            self._fault = fault
-            self.events.put(("fault", fault))
-
-    def _run_commands(self, link) -> None:
-        with self._lock:
-            cmds, self._commands = self._commands, []
-        for tag, msg, timeout in cmds:
-            if self._stop_evt.is_set():
-                result = host.CommandResult(False, "stopped")
-            elif not link.connected:
-                result = host.CommandResult(False, "not_connected")
-            elif isinstance(msg, list):
-                result = self._run_sequence(link, msg, timeout)
-            else:
-                log.info("发送命令 %s", msg.get("type"))    # 只记类型；wifi_set 的内容含密码
-                try:
-                    result = link.command(msg, timeout)
-                except Exception as e:  # noqa: BLE001 - 异常文字不带命令内容，只报类型
-                    result = host.CommandResult(False, type(e).__name__)
-            self.events.put(("cmd", tag, result.as_dict() if hasattr(result, "as_dict") else result))
-
-    def _run_sequence(self, link, msgs: list, timeout: float) -> dict:
-        """依次发一串消息（待办图片的 img_begin / img_chunk / img_end / refresh_now）；每条等它的 OK，
-        第一条失败就停（不重试）。-> {"ok","err","sent"}，sent = 已经被板子确认的条数。"""
-        log.info("发送 %d 条消息：%s …", len(msgs), msgs[0].get("type") if msgs else "-")
-        sent = 0
-        for m in msgs:
-            if self._stop_evt.is_set():
-                return {"ok": False, "err": "stopped", "sent": sent}
-            if not link.connected:
-                return {"ok": False, "err": "not_connected", "sent": sent}
-            try:
-                res = link.command(m, timeout)
-            except Exception as e:  # noqa: BLE001
-                return {"ok": False, "err": type(e).__name__, "sent": sent}
-            if not res.ok:
-                return {"ok": False, "err": res.err, "sent": sent, "failed": m.get("type")}
-            sent += 1
-        return {"ok": True, "err": "", "sent": sent}
-
-    def _probe_wifi(self, link) -> None:
-        """USB 串口连上并确认是 v2 后问一次板子的 WiFi 状态（开机那一行状态我们多半没赶上），
-        再要一次配对码（WiFi 升级固件要用；旧固件回 ERR unknown_type，由界面忽略）。"""
-        result = link.command({"v": 2, "type": "wifi_status"}, WIFI_PROBE_S)
-        self.events.put(("cmd", "auto_status", result.as_dict()))
-        result = link.command({"v": 2, "type": "pair"}, WIFI_PROBE_S)
-        self.events.put(("cmd", "auto_pair", result.as_dict()))
-
-    def _sync_weather(self, link) -> None:
-        try:
-            self._wx.sync(link)
-        except Exception as e:  # noqa: BLE001 - 可选功能，出错不影响推送
-            log.warning("天气设置同步失败: %s", type(e).__name__)
-
-    def _emit_fw(self, version: str | None) -> None:
-        if self._fw != version:
-            self._fw = version
-            self.events.put(("fw", version))
-
-    def _run_ota(self, link) -> bool:
-        """有升级请求就做（阻塞到结束）。返回 True = 已写入、板子在重启，调用方别马上重连。"""
-        with self._lock:
-            req, self._ota = self._ota, None
-        if req is None:
-            return False
-        image, token = req
-        if self._stop_evt.is_set():
-            result = host.CommandResult(False, "stopped")
-        elif not link.connected:
-            result = host.CommandResult(False, "not_connected")
-        else:
-            if not isinstance(image, (bytes, bytearray)):
-                image, err = host.read_firmware(image)
-                if err:
-                    self.events.put(("ota", "done", host.CommandResult(False, err).as_dict()))
-                    return False
-            log.info("开始升级固件（%d 字节），期间暂停推送", len(image))
-            last = [-1]
-
-            def progress(sent, total):
-                pct = sent * 100 // total
-                if pct // 5 != last[0] // 5 or sent == total:     # 约每 5% 报一次
-                    last[0] = pct
-                    self.events.put(("ota", "progress", sent, total))
-            try:
-                result = link.ota(bytes(image), token, progress)
-            except Exception as e:  # noqa: BLE001 - 异常文字不带配对码，只报类型
-                result = host.CommandResult(False, type(e).__name__)
-        self.events.put(("ota", "done", result.as_dict()))
-        if not result.ok:
-            return False
-        deadline = time.monotonic() + 3.0        # 板子约 0.5 秒后自己断开；等一下，别抢在重启前重连
-        while link.connected and time.monotonic() < deadline and not self._stop_evt.is_set():
-            time.sleep(0.05)
-        link.close()
-        return True
-
-    def _apply_pending(self, pusher: host.V2Pusher) -> None:
-        with self._lock:
-            opts, reset = self._pending, self._reset
-            self._pending, self._reset = {}, False
-        if opts:
-            pusher.set_options(**opts)
-        if reset:
-            pusher.reset()
-            log.info("已请求重发全部数据块")
-
-    def run(self) -> None:
-        pusher = link = None
-        try:
-            cfg, opts = self.cfg, self.opts
-            interval = max(1.0, float(cfg["interval"]))
-            pusher = ObservedPusher(
-                self._tm_factory(opts["tm_file"]),
-                mouse_factory=self._mouse_factory if opts["mouse"] else None,
-                primary=opts["primary"], heat_rows=opts["heat_rows"], heat_weeks=opts["heat_weeks"],
-                calendar=opts["calendar"], refresh_min=opts["refresh_min"],
-                on_sent=self._on_sent)
-            link = self._link_factory(self.port, int(cfg["baud"]), float(cfg["handshake_timeout"]),
-                                      float(cfg["response_timeout"]))
-            link.on_wifi = self._on_wifi
-            link.on_diag = self._on_diag
-            tcp = host.is_tcp_port(self.port)
-            retry = max(5.0, float(cfg["reconnect_interval"]))
-            next_retry, session, probed, rebooting = 0.0, None, False, False
-            self._emit_status("connecting", "连接中…")
-            while not self._stop_evt.is_set():
-                t0 = time.monotonic()
-                self._wake.clear()          # 先清再处理：处理期间新来的请求会让下面的 wait 立刻返回
-                self._apply_pending(pusher)
-                self._run_commands(link)
-                if self._run_ota(link):
-                    next_retry = time.monotonic() + retry   # 板子重启要几秒，过一会儿再连
-                    rebooting = True
-                if not link.connected and t0 >= next_retry:
-                    self._emit_status("connecting", "连接中…")
-                    rebooting = False
-                    link.connect()
-                    next_retry = time.monotonic() + retry
-                    if link.connected:
-                        link.wait_handshake(2.0)   # READY / OK 先到，免得第一轮还不知道 v1 还是 v2
-                if not link.connected:
-                    self._emit_link(None, None)
-                    self._emit_fault(None)
-                    self._emit_fw(None)
-                    if rebooting:
-                        self._emit_status("connecting", "板子重启中，稍后自动重连…")
-                    else:
-                        self._emit_status("error", f"无法连接 {self.port}，稍后重试（详见日志）" if tcp
-                                          else f"无法打开串口 {self.port or '(自动检测)'}，稍后重试（详见日志）")
-                else:
-                    if session != link.opened_at:
-                        session, probed = link.opened_at, False
-                        pusher.reset()
-                    proto = link.negotiate()
-                    self._emit_link(getattr(link, "transport", "serial"), proto)
-                    # link.connect() 清掉旧连接的故障，所以这里读到的只属于本次连接
-                    self._emit_fault(getattr(link, "display_fault", None))
-                    self._emit_fw(getattr(link, "fw_version", None))
-                    if proto == "v2":
-                        self._emit_status("v2", "已连接 v2")
-                        if not probed and not tcp:
-                            probed = True
-                            self._probe_wifi(link)
-                        self._sync_weather(link)
-                        host.push_v2(link, pusher, t0, self._now())
-                    elif proto == "v1":
-                        self._emit_status("v1", "已连接 v1（不支持）")
-                    else:
-                        self._emit_status("connecting", "已连接，等待固件响应…" if tcp else "已打开串口，等待固件响应…")
-                    link.diagnose()
-                self._wake.wait(max(0.0, interval - (time.monotonic() - t0)))
-        except Exception as e:  # noqa: BLE001 - 线程不能悄悄死掉
-            log.exception("上位机会话异常退出")
-            self._emit_status("error", f"{type(e).__name__}: {e}")
-        finally:
-            with self._lock:
-                leftover, self._commands = self._commands, []
-            for tag, _msg, _timeout in leftover:
-                self.events.put(("cmd", tag, host.CommandResult(False, "stopped").as_dict()))
-            with self._lock:
-                ota, self._ota = self._ota, None
-            if ota is not None:
-                self.events.put(("ota", "done", host.CommandResult(False, "stopped").as_dict()))
-            for closer in (pusher and pusher.close, link and link.close):
-                if closer is not None:
-                    try:
-                        closer()
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("关闭失败: %s", e)
-            self.events.put(("done",))
 
 
 # ---------------------------------------------------------------------------
@@ -762,22 +516,118 @@ STATE_STYLE = {   # state -> (圆点颜色, 默认文字)
     "v1": ("#d98c00", "已连接 v1（不支持）"),
     "error": ("#cc2222", "错误"),
 }
-MUTED = "#6b6b6b"          # 次要说明文字
-HEADING = "#2b2b2b"        # 分组标题
-GAP = 10                   # 分组之间的间距
-BEZEL = "#3c3f44"          # 预览外框（像屏幕的边框）
+BEZEL = "#3c3f44"          # 预览外框（像屏幕的边框；墨水屏本身就是这个纸色，明暗主题下都不变）
+PAPER = "#f4f4f1"          # 墨水屏的纸色
+PAPER_TEXT = "#555555"     # 纸色底上的说明文字
 PREVIEW_SCALES = (1, 2)
 LOG_FONTS = ("Cascadia Mono", "Consolas")
-
-
+UI_FONT = "Microsoft YaHei UI"
+UI_PT = 10
+GAP = 10                   # 分组之间的间距（96 DPI 下的像素）
+DEFAULT_W, DEFAULT_H = 1000, 680    # 默认窗口大小（96 DPI；高分屏按缩放放大）
+MIN_W, MIN_H = 900, 600
 SCREEN_MARGIN = 80         # 任务栏 + 标题栏
+THUMB_W, THUMB_H = 200, 150         # 待办页缩略图
+
+AUTO_PORT = "自动"
+NO_PORT_HINT = "没有找到串口：用数据线连接板子，然后点「重新扫描」"
+DISCONNECTED_PAGE_TEXT = "连接板子后才能推送到屏幕，现在只能预览"
+WX_PREVIEW_NO_CITY = "没有设置城市\n到「设置」标签的天气一栏搜索并选一个城市，这里就能预览天气页。"
+REFRESHING_TEXT = "屏幕刷新中，约 20 秒…"
+REFRESH_TIMEOUT_MS = 45000          # 固件没有「开始刷新」事件：最多等这么久再放开按钮
+REFRESH_RULE_TEXT = "三色屏每次整屏刷新至少间隔 3 分钟，画面有变化才刷新；选项再小也不会更快。"
+WX_PLACEHOLDER = "输入城市名（中文或英文）"
 
 
-def default_preview_scale(root, height_1x: int) -> int:
-    """高分屏（约 150% 缩放起，Tk 报 143.9 DPI）且屏幕放得下时默认 2×，否则 1×。
-    height_1x = 预览按 1× 摆好时窗口要的高度；2× 再高 300 像素。"""
+def system_dark() -> bool:
+    """Windows 的「应用」明暗模式（AppsUseLightTheme = 0 为深色）；读不到当浅色。"""
+    if sys.platform != "win32":
+        return False
     try:
-        fits = height_1x + 300 <= root.winfo_screenheight() - SCREEN_MARGIN
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+    except OSError:
+        return False
+
+
+def apply_theme(root) -> str:
+    """装了 sv-ttk（Sun Valley，Windows 11 风格）就用它并跟随系统明暗 -> "light" / "dark"；没装或出错 -> ""（用原生主题）。"""
+    try:
+        import sv_ttk
+        sv_ttk.set_theme("dark" if system_dark() else "light", root)
+        return sv_ttk.get_theme(root)
+    except Exception:  # noqa: BLE001 - 没有 sv-ttk 也要能跑
+        return ""
+
+
+def enable_dpi_awareness() -> None:
+    """每显示器 DPI 感知（2）。必须在创建 Tk 之前调用；失败（非 Windows / 旧系统）就算了。"""
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def apply_tk_scaling(root) -> None:
+    """Tk 的缩放（像素 / 磅）跟着系统 DPI 走。"""
+    try:
+        root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72.0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def mix_color(root, c1: str, c2: str, t: float) -> str:
+    """c1 和 c2 按 t（0..1，越大越接近 c2）混色 -> #rrggbb。"""
+    r1, g1, b1 = root.winfo_rgb(c1)
+    r2, g2, b2 = root.winfo_rgb(c2)
+    return "#%02x%02x%02x" % tuple(int((a * (1 - t) + b * t) / 257) for a, b in ((r1, r2), (g1, g2), (b1, b2)))
+
+
+def _sv_color(root, theme: str, key: str) -> str:
+    """sv-ttk 的主题色表里取一项（它的 TFrame 底色画在位图里，style.lookup 查不到）。"""
+    try:
+        return str(root.tk.call("set", f"ttk::theme::sv_{theme}::colors({key})"))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def theme_colors(root, style, theme: str) -> dict:
+    """从当前主题里取底色 / 字色 / 输入框底色，再派生次要文字和边框色；告警 / 错误色按明暗各一套。
+    theme = "light" / "dark"（sv-ttk）或 ""（原生主题）。"""
+    dark = theme == "dark"
+    bg = (_sv_color(root, theme, "-bg") if theme else "") or style.lookup("TFrame", "background")         or root.cget("background")
+    fg = (_sv_color(root, theme, "-fg") if theme else "") or style.lookup("TLabel", "foreground")         or ("white" if dark else "black")
+    try:
+        root.winfo_rgb(bg), root.winfo_rgb(fg)
+    except Exception:  # noqa: BLE001 - 主题给了认不出的颜色名
+        bg, fg = ("#1c1c1c", "#fafafa") if dark else ("#f0f0f0", "#000000")
+    field = bg if theme else (style.lookup("TEntry", "fieldbackground") or "white")
+    return {"bg": bg, "fg": fg, "field": field,
+            "muted": mix_color(root, fg, bg, 0.4), "border": mix_color(root, fg, bg, 0.75),
+            "warn": "#e0a040" if dark else "#b36b00", "err": "#ff6b6b" if dark else "#cc2222"}
+
+
+def center_over(top, parent) -> None:
+    """把 top 摆在 parent 正中（parent 藏起来或没有位置时摆在屏幕中央）。"""
+    top.update_idletasks()
+    w, h = top.winfo_reqwidth(), top.winfo_reqheight()
+    if parent.winfo_viewable():
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+    else:
+        x, y = (top.winfo_screenwidth() - w) // 2, (top.winfo_screenheight() - h) // 3
+    top.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+
+def default_preview_scale(root, width_1x: int, height_1x: int) -> int:
+    """高分屏（约 150% 缩放起，Tk 报 143.9 DPI）且屏幕放得下时默认 2×，否则 1×。
+    width_1x / height_1x = 预览按 1× 摆好时窗口要的宽高；2× 再宽 400、再高 300 像素。"""
+    try:
+        fits = (height_1x + 300 <= root.winfo_screenheight() - SCREEN_MARGIN
+                and width_1x + 400 <= root.winfo_screenwidth())
         return 2 if root.winfo_fpixels("1i") >= 140 and fits else 1
     except Exception:  # noqa: BLE001
         return 1
@@ -799,20 +649,22 @@ class WifiDialog:
         self.app = app
         tk, ttk = app.tk, app.ttk
         self.top = tk.Toplevel(app.root)
-        self.top.title("给板子配 WiFi")
-        self.top.minsize(480, 520)
+        self.top.title("给板子配 Wi-Fi")
+        self.top.minsize(app.S(480), app.S(460))
         self.top.transient(app.root)
         self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self.top.bind("<Return>", self._on_return)
         self.busy = False
         self.connected = True
         self.expect_connect = False       # 刚写入 WiFi，等 connected 状态
         self.pending_ssid = ""
 
-        outer = ttk.Frame(self.top, padding=10)
+        outer = ttk.Frame(self.top, padding=app.S(12))
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, wraplength=440, foreground="#666666",
-                  text="板子只支持 2.4 GHz WiFi（电脑可以在同一路由器的 5 GHz 上）。访客网络 / AP 隔离会挡住连接。"
-                  ).pack(fill="x")
+        app._wrap(ttk.Label(outer, style="Muted.TLabel",
+                            text="板子只支持 2.4 GHz Wi-Fi（电脑可以在同一路由器的 5 GHz 上）。访客网络 / AP 隔离会挡住连接。"
+                            )).pack(fill="x")
 
         bar = ttk.Frame(outer)
         bar.pack(fill="x", pady=(8, 4))
@@ -852,18 +704,37 @@ class WifiDialog:
         btns.pack(fill="x", pady=(8, 0))
         self.write_btn = ttk.Button(btns, text="写入", width=8, command=self.write)
         self.write_btn.pack(side="left")
-        self.clear_btn = ttk.Button(btns, text="清除 WiFi", command=self.clear)
+        self.clear_btn = ttk.Button(btns, text="清除 Wi-Fi", command=self.clear)
         self.clear_btn.pack(side="left", padx=6)
         self.reset_btn = ttk.Button(btns, text="恢复出厂", command=self.reset)
         self.reset_btn.pack(side="left")
 
-        self.status_var = tk.StringVar(value="板子 WiFi：" + app.wifi_text())
-        ttk.Label(outer, textvariable=self.status_var, wraplength=440).pack(fill="x", pady=(10, 0))
+        self.status_var = tk.StringVar(value="板子 Wi-Fi：" + app.wifi_text())
+        app._wrap(ttk.Label(outer, textvariable=self.status_var)).pack(fill="x", pady=(10, 0))
         self.hint_var = tk.StringVar()
-        ttk.Label(outer, textvariable=self.hint_var, wraplength=440, foreground="#1a6a2c").pack(fill="x", pady=(4, 0))
+        app._wrap(ttk.Label(outer, textvariable=self.hint_var, style="Status.TLabel")).pack(fill="x", pady=(4, 0))
         self._buttons = (self.scan_btn, self.write_btn, self.clear_btn, self.reset_btn)
+        center_over(self.top, app.root)
+        self._grab_tries = 0
+        self.top.after(0, self._grab)
+        self.ssid_entry.focus_set()
 
     # -- 小工具 --------------------------------------------------------------
+    def _grab(self) -> None:
+        """模态：窗口显示出来之后才能 grab_set（还没映射会报错，隔一会儿再试几次）。"""
+        try:
+            if self.top.winfo_exists():
+                self.top.grab_set()
+                self.top.focus_set()
+        except self.app.tk.TclError:
+            self._grab_tries += 1
+            if self._grab_tries < 10:
+                self.top.after(50, self._grab)
+
+    def _on_return(self, _event=None) -> None:
+        if not self.busy and self.connected:
+            self.write()
+
     def _toggle_show(self) -> None:
         self.pass_entry.configure(show="" if self.show_var.get() else "*")
 
@@ -918,7 +789,7 @@ class WifiDialog:
         self._send("clear", {"v": 2, "type": "wifi_clear"}, 5.0, "清除中…")
 
     def reset(self) -> None:
-        if not self.app.ask_yes_no("恢复出厂", "清掉板子上保存的 WiFi 和最后一屏内容？\n此操作不能撤销。", self.top):
+        if not self.app.ask_yes_no("恢复出厂", "清掉板子上保存的 Wi-Fi 和最后一屏内容？\n此操作不能撤销。", self.top):
             return
         self.hint_var.set("")
         self._send("reset", {"v": 2, "type": "reset_settings"}, 5.0, "恢复出厂中…")
@@ -934,14 +805,14 @@ class WifiDialog:
         """App 转进来的 ("wifi", kind, data) 和 ("cmd", tag, result) 事件。"""
         if ev[0] == "wifi" and ev[1] == "status":
             st = ev[2]
-            self.status_var.set("板子 WiFi：" + format_wifi_status(st))
+            self.status_var.set("板子 Wi-Fi：" + format_wifi_status(st))
             if self.expect_connect and st.get("ssid") not in (None, "", self.pending_ssid):
                 return            # 上一个网络的旧状态，不是这次写入的结果
             if self.expect_connect and st.get("st") == "connected":
                 self.expect_connect = False
                 self.app.on_board_connected(st.get("ip"), st.get("port"))
-                self.hint_var.set(f"已连上 WiFi，板子地址 {st.get('ip', '?')}。现在可以关掉本窗口、断开 USB 后"
-                                  "把「方式」切到 WiFi，再点连接（地址已填好）。")
+                self.hint_var.set(f"已连上 Wi-Fi，板子地址 {st.get('ip', '?')}。现在可以关掉本窗口、断开 USB 后"
+                                  "把「方式」切到 Wi-Fi，再点连接（地址已填好）。")
             elif self.expect_connect and st.get("st") == "failed":
                 self.expect_connect = False
                 self.hint_var.set("连接失败：检查密码，并确认这是 2.4 GHz 网络、不是访客网络。")
@@ -958,13 +829,13 @@ class WifiDialog:
         if tag == "scan":
             nets = res.get("scan") or []
             self.fill_networks(nets)
-            self.status_var.set(f"找到 {len(nets)} 个网络" if nets else "没扫到网络（板子附近没有 2.4 GHz WiFi？）")
+            self.status_var.set(f"找到 {len(nets)} 个网络" if nets else "没扫到网络（板子附近没有 2.4 GHz Wi-Fi？）")
         elif tag == "set":
             self.status_var.set(f"已写入，板子正在连接 {self.pending_ssid}…")
         elif tag == "clear":
-            self.status_var.set("已清除板子上保存的 WiFi")
+            self.status_var.set("已清除板子上保存的 Wi-Fi")
         elif tag == "reset":
-            self.status_var.set("已恢复出厂（WiFi 和保存的最后一屏已清除）")
+            self.status_var.set("已恢复出厂（Wi-Fi 和保存的最后一屏已清除）")
 
     def close(self) -> None:
         self.pass_var.set("")                      # 密码不留在界面里
@@ -1070,9 +941,11 @@ def acquire_single_instance(name: str = SINGLE_INSTANCE_MUTEX):
 
 
 class App:
+    """主窗口。左列：连接 / 板子 / 页面 / 设置；右列：屏幕预览·数据明细·待办 + 日志。"""
+
     def __init__(self, root, cfg: dict | None = None, config_path: Path | None = None,
                  ports_fn=list_serial_ports, worker_factory=HostWorker, discover_fn=discovery.discover,
-                 file_dialog=None, geocode_fn=weather.search_city, renderer="auto", tray_factory=None, autostart=None, start_hidden=False):
+                 file_dialog=None, geocode_fn=weather.search_city, weather_fetch=None, renderer="auto", tray_factory=None, autostart=None, start_hidden=False):
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk = tk, ttk
@@ -1103,21 +976,35 @@ class App:
         self.wifi_dialog: WifiDialog | None = None
         self.link_info: tuple = (None, None)     # (transport, proto) of the live connection
         self.wifi_status: dict | None = None     # last `WIFI status` of the board (USB serial only)
-        self.wifi_note = ""                      # e.g. firmware too old for WiFi
+        self.wifi_note = ""                      # e.g. firmware too old for Wi-Fi
         self.display_fault: str | None = None    # board's display-fault DIAG line on this connection
         self.last_refresh: datetime | None = None  # last "refresh done" the board reported
+        self.silent = False                      # 已连接但 > 90 秒没有回复
+        self.silent_age: float | None = None
+        self._status: tuple[str, str] = ("idle", STATE_STYLE["idle"][1])
         self._connected_addr = ""
         self._found: list[dict] = []
         self._addr_map: dict[str, str] = {}
         self._searching = False
         self.events: queue.Queue = queue.Queue()
         self.preview = PreviewRenderer(renderer, self.events) if renderer else None
+        self.wx_previewer = WeatherPreviewer(renderer, self.events, fetch=weather_fetch)
+        self.wx_ppm: bytes | None = None          # 天气页预览（1×）；wx_note = 没有图时要显示的文字
+        self.wx_note = ""
+        self.wx_text = ""                         # 没有图时预览区里的文字（没设置城市 / 拉取失败）
+        self._dash_note = ""
+        self._todo_view_ppm: bytes | None = None  # 屏幕预览标签里的待办页（待办改了就作废）
         self.msgs: dict[str, dict] = {}
         self._closing = False
         self._in_tray = False                     # 窗口收在托盘里：不渲染预览，显示时补渲染一次
         self._user_stop = False
         self._spin_job = None
         self._port_map: dict[str, str] = {}
+        self._conn_error = False                  # 工作线程在重试连接
+        self.refreshing = False                   # 屏幕正在刷新（命令成功后到 refreshed / 超时）
+        self._refresh_job = None
+        self._refresh_src = "page"
+        self._push_page: str | None = None        # 「推送到屏幕」已交给工作线程、还没有结果的页面
 
         self.load_error = ""
         if cfg is None:
@@ -1133,10 +1020,11 @@ class App:
         self._wx_search_id = 0
         self.todo_items = todo_page.todo_items(cfg)
         v2cfg = cfg.get("v2") if isinstance(cfg.get("v2"), dict) else {}
-        self.page = v2cfg.get("page") if v2cfg.get("page") in todo_page.PAGE_KEYS else "auto"
+        self.page = v2cfg.get("page") if v2cfg.get("page") in todo_page.PAGE_KEYS else "auto"   # 屏幕当前（上次推送 / 保存）
+        self.view_page = self.page                # 屏幕预览标签正在看的页面（单选框）；点它不会发给板子
+        self._todo_dirty = True                   # 待办改过（或这次运行还没推送过）：推送「待办」页要先推图
         self.todo_ppm: bytes | None = None        # 最近一次渲染出的待办页（1×）
-        self.dash_ppm: bytes | None = None        # 待办页占着预览区时，仪表盘预览先存在这里
-        self._todo_shown = False
+        self._todo_thumb = None
         self._todo_busy = False
         self.transport_var_init = cfg.get("transport") if cfg.get("transport") in ("serial", "wifi") else "serial"
 
@@ -1144,21 +1032,21 @@ class App:
         attach_log_handler(self.log_handler)
 
         root.title("墨水屏副屏 · 上位机")
-        root.minsize(620, 640)
         scale = cfg.get("preview_scale")
         self.preview_scale = scale if scale in PREVIEW_SCALES else 1
         self._setup_style()
+        root.minsize(self.S(MIN_W), self.S(MIN_H))
         self._build()
         self._show_placeholder("")
+        root.update_idletasks()
         if scale not in PREVIEW_SCALES:
-            root.update_idletasks()
-            self.preview_scale = default_preview_scale(root, root.winfo_reqheight())
+            self.preview_scale = default_preview_scale(root, root.winfo_reqwidth(), root.winfo_reqheight())
             self.scale_var.set(self.preview_scale)
             self._show_placeholder("")
-        root.update_idletasks()
-        if root.winfo_reqheight() > root.winfo_screenheight() - SCREEN_MARGIN:
-            self._fit_window()             # 矮屏幕：一开始就把窗口限制在屏幕里
+            root.update_idletasks()
         root.protocol("WM_DELETE_WINDOW", self.on_window_close)
+        root.bind("<Control-r>", self._on_ctrl_r)
+        root.bind("<Control-R>", self._on_ctrl_r)
         if tray_factory is not None:
             try:
                 self.tray = tray_factory(self.events)
@@ -1167,310 +1055,539 @@ class App:
         if start_hidden and self.tray is not None:
             root.withdraw()
             self._in_tray = True
+        self._initial_geometry()
         self.refresh_ports(initial=True)
         self._refresh_addr_values()
         self._show_transport()
         self._update_wifi_ui()
         self._update_wx_ui()
         self._render_summary()
+        self._update_page_ui()
+        if not self._dash_view():
+            self._show_view()                  # 上次选的是待办 / 天气：预览标签直接显示它
         if self.load_error:
             log.warning("%s", self.load_error)
         if host.serial is None:
             log.error("未安装 pyserial：pip install -r requirements.txt")
         self._poll_job = root.after(POLL_MS, self._poll)
 
-    # -- 构建界面 ----------------------------------------------------------
+    # -- 样式 / 主题 -------------------------------------------------------
+    def S(self, n: float) -> int:
+        """按界面缩放换算像素（96 DPI = 1）。"""
+        return int(round(n * self.ui_scale))
+
     def _setup_style(self) -> None:
-        """字体和 ttk 样式：分组标题加粗、次要文字灰色、日志用等宽字体。"""
+        """主题（sv-ttk 跟随系统明暗，没装就用原生）、字体、颜色。所有颜色从主题里取，不写死。"""
         import tkinter.font as tkfont
         root = self.root
-        base = tkfont.nametofont("TkDefaultFont", root=root)
-        self.ui_family, size = base.actual("family"), base.actual("size")
-        self.font_bold = tkfont.Font(root=root, family=self.ui_family, size=size, weight="bold")
-        self.font_status = tkfont.Font(root=root, family=self.ui_family, size=size + 1, weight="bold")
-        self.font_text = tkfont.Font(root=root, family=self.ui_family, size=size + 1)
-        mono = next((f for f in LOG_FONTS if f in tkfont.families(root)), None)
-        self.font_mono = tkfont.Font(root=root, family=mono, size=9) if mono else \
+        try:
+            self.ui_scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        except Exception:  # noqa: BLE001
+            self.ui_scale = 1.0
+        self.theme = apply_theme(root)               # "light" / "dark" / ""（没有 sv-ttk）
+        self.dark = self.theme == "dark"
+        families = set(tkfont.families(root))
+        self.ui_family = UI_FONT if UI_FONT in families else tkfont.nametofont("TkDefaultFont", root=root).actual("family")
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkCaptionFont", "TkTooltipFont"):
+            try:
+                tkfont.nametofont(name, root=root).configure(family=self.ui_family, size=UI_PT)
+            except Exception:  # noqa: BLE001
+                pass
+        for name, pt, bold in (("SunValleyBodyFont", UI_PT, False), ("SunValleyBodyStrongFont", UI_PT, True),
+                               ("SunValleyCaptionFont", UI_PT - 1, False), ("SunValleyBodyLargeFont", UI_PT + 2, False),
+                               ("SunValleySubtitleFont", UI_PT + 4, True), ("SunValleyTitleFont", UI_PT + 8, True)):
+            try:   # sv-ttk 的字体是负数像素（不跟 DPI），换成磅数 + 雅黑
+                tkfont.nametofont(name, root=root).configure(family=self.ui_family, size=pt,
+                                                             weight="bold" if bold else "normal")
+            except Exception:  # noqa: BLE001
+                pass
+        self.font_bold = tkfont.Font(root=root, family=self.ui_family, size=UI_PT, weight="bold")
+        self.font_status = tkfont.Font(root=root, family=self.ui_family, size=UI_PT + 1, weight="bold")
+        self.font_text = tkfont.Font(root=root, family=self.ui_family, size=UI_PT)
+        mono = next((f for f in LOG_FONTS if f in families), None)
+        self.font_mono = tkfont.Font(root=root, family=mono, size=UI_PT - 1) if mono else \
             tkfont.nametofont("TkFixedFont", root=root)
-        style = self.ttk.Style(root)
-        style.configure("TLabelframe.Label", font=self.font_bold, foreground=HEADING)
-        style.configure("Muted.TLabel", foreground=MUTED)
-        style.configure("Status.TLabel", font=self.font_status)
-        style.configure("TNotebook.Tab", padding=(14, 3))
 
+        style = self.ttk.Style(root)
+        if not self.theme and sys.platform == "win32" and "vista" in style.theme_names():
+            style.theme_use("vista")
+        self.colors = theme_colors(root, style, self.theme)
+        c = self.colors
+        style.configure("TLabelframe.Label", font=self.font_bold)
+        style.configure("Muted.TLabel", foreground=c["muted"])
+        style.configure("Err.TLabel", foreground=c["err"])
+        style.configure("Status.TLabel", font=self.font_status)
+        style.configure("Placeholder.TEntry", foreground=c["muted"])
+        style.configure("TNotebook.Tab", padding=(self.S(12), self.S(3)))
+        style.configure("Treeview", rowheight=max(self.S(24), int(self.font_text.metrics("linespace") * 1.7)))
+        root.configure(background=c["bg"])
+
+    def _text_widget_colors(self) -> dict:
+        c = self.colors
+        return {"background": c["field"], "foreground": c["fg"], "insertbackground": c["fg"],
+                "highlightthickness": 1, "highlightbackground": c["border"], "highlightcolor": c["border"],
+                "relief": "flat"}
+
+    def _wrap(self, label, width: int | None = None):
+        """让标签的 wraplength 跟着它被分到的宽度走，不写死像素。起始值只是第一次布局用的上限。"""
+        label.configure(wraplength=width or self.S(340))
+        label.bind("<Configure>", lambda e, l=label: l.configure(wraplength=max(self.S(240), e.width - 2)))
+        return label
+
+    # -- 构建界面 ----------------------------------------------------------
     def _build(self) -> None:
         tk, ttk = self.tk, self.ttk
-        root = self.root
-        outer = ttk.Frame(root, padding=(12, 10, 12, 12))
-        outer.pack(fill="both", expand=True)
+        root, S = self.root, self.S
+        root.columnconfigure(0, weight=0)
+        root.columnconfigure(1, weight=1)
+        root.rowconfigure(0, weight=1)
+        left = ttk.Frame(root, padding=(S(12), S(10), S(6), S(10)))
+        left.grid(row=0, column=0, sticky="ns")
+        left.columnconfigure(0, weight=1)
+        right = ttk.Frame(root, padding=(S(6), S(10), S(12), S(10)))
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
+        gap = S(GAP)
 
-        conn = ttk.LabelFrame(outer, text="连接", padding=(10, 6, 10, 8))
-        conn.pack(fill="x")
+        # ---- 连接 ----
+        conn = ttk.LabelFrame(left, text="连接", padding=(S(10), S(6), S(10), S(8)))
+        conn.grid(row=0, column=0, sticky="ew")
+        conn.columnconfigure(1, weight=1)
         ttk.Label(conn, text="方式").grid(row=0, column=0, sticky="w")
         modes = ttk.Frame(conn)
-        modes.grid(row=0, column=1, sticky="w", padx=6)
+        modes.grid(row=0, column=1, columnspan=2, sticky="w", padx=S(6))
         self.transport_var = tk.StringVar(value=self.transport_var_init)
         self.mode_radios = [
             ttk.Radiobutton(modes, text=text, value=key, variable=self.transport_var, command=self.on_transport)
-            for text, key in (("串口", "serial"), ("WiFi", "wifi"))]
+            for text, key in (("USB 串口", "serial"), ("Wi-Fi", "wifi"))]
         for r in self.mode_radios:
-            r.pack(side="left", padx=(0, 12))
-        self.addr_label_var = tk.StringVar(value="串口")
+            r.pack(side="left", padx=(0, S(14)))
+        self.addr_label_var = tk.StringVar(value="USB 串口")
         ttk.Label(conn, textvariable=self.addr_label_var).grid(row=1, column=0, sticky="w")
         self.port_var = tk.StringVar()
-        self.port_box = ttk.Combobox(conn, textvariable=self.port_var, width=44)
-        self.port_box.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
+        self.port_box = ttk.Combobox(conn, textvariable=self.port_var, width=20)
+        self.port_box.grid(row=1, column=1, sticky="ew", padx=S(6), pady=S(4))
         self.addr_var = tk.StringVar(value=addr_for_display(self.cfg.get("wifi_addr") or ""))
-        self.addr_box = ttk.Combobox(conn, textvariable=self.addr_var, width=44)
-        self.addr_box.grid(row=1, column=1, sticky="ew", padx=6, pady=4)
-        self.refresh_btn = ttk.Button(conn, text="刷新", width=6, command=self.refresh_ports)
-        self.refresh_btn.grid(row=1, column=2)
-        self.search_btn = ttk.Button(conn, text="搜索", width=6, command=self.search_boards)
-        self.search_btn.grid(row=1, column=2)
-        self.conn_btn = ttk.Button(conn, text="连接", width=8, command=self.toggle_connection)
-        self.conn_btn.grid(row=1, column=3, sticky="ew", padx=(8, 0))
-        ttk.Separator(conn).grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 4))
-        self.dot = tk.Label(conn, text="●", fg=STATE_STYLE["idle"][0], font=(self.ui_family, 13))
-        self.dot.grid(row=3, column=0, sticky="w")
+        self.addr_box = ttk.Combobox(conn, textvariable=self.addr_var, width=20)
+        self.addr_box.grid(row=1, column=1, sticky="ew", padx=S(6), pady=S(4))
+        self.refresh_btn = ttk.Button(conn, text="重新扫描", command=self.refresh_ports)
+        self.refresh_btn.grid(row=1, column=2, sticky="ew")
+        self.search_btn = ttk.Button(conn, text="搜索", command=self.search_boards)
+        self.search_btn.grid(row=1, column=2, sticky="ew")
+        self.conn_hint_var = tk.StringVar()
+        self.conn_hint = self._wrap(ttk.Label(conn, textvariable=self.conn_hint_var, style="Muted.TLabel"))
+        self.conn_hint.grid(row=2, column=0, columnspan=3, sticky="ew")
+        ttk.Separator(conn).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(S(6), S(4)))
+        self.dot = tk.Label(conn, text="●", fg=STATE_STYLE["idle"][0], bg=self.colors["bg"], bd=0,
+                            font=(self.ui_family, UI_PT + 3))
+        self.dot.grid(row=4, column=0, sticky="w")
         self.status_var = tk.StringVar(value=STATE_STYLE["idle"][1])
-        ttk.Label(conn, textvariable=self.status_var, style="Status.TLabel").grid(row=3, column=1, sticky="w", padx=6)
+        self.status_label = self._wrap(ttk.Label(conn, textvariable=self.status_var, style="Status.TLabel"))
+        self.status_label.grid(row=4, column=1, sticky="ew", padx=S(6))
+        self.conn_btn = ttk.Button(conn, text="连接", command=self.toggle_connection)
+        self.conn_btn.grid(row=4, column=2, sticky="ew")
         self.push_var = tk.StringVar(value="上次推送 --:--:--")
         ttk.Label(conn, textvariable=self.push_var, style="Muted.TLabel").grid(
-            row=3, column=2, columnspan=2, sticky="e")
-        self.wifi_var = tk.StringVar()
-        ttk.Label(conn, textvariable=self.wifi_var).grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        self.wifi_btn = ttk.Button(conn, text="配网…", width=8, command=self.open_wifi_dialog)
-        self.wifi_btn.grid(row=4, column=3, sticky="ew", padx=(8, 0), pady=(4, 0))
-        self.screen_var = tk.StringVar()
-        self.screen_label = ttk.Label(conn, textvariable=self.screen_var)
-        self.screen_label.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
-        self.ota_btn = ttk.Button(conn, text="升级固件…", command=self.start_ota)
-        self.ota_btn.grid(row=5, column=3, sticky="ew", padx=(8, 0), pady=(4, 0))
-        conn.columnconfigure(1, weight=1)
+            row=5, column=1, columnspan=2, sticky="w", padx=S(6))
 
-        sets = ttk.LabelFrame(outer, text="显示设置", padding=(10, 6, 10, 8))
-        sets.pack(fill="x", pady=(GAP, 0))
+        # ---- 板子 ----
+        board = ttk.LabelFrame(left, text="板子", padding=(S(10), S(6), S(10), S(8)))
+        board.grid(row=1, column=0, sticky="ew", pady=(gap, 0))
+        board.columnconfigure(0, weight=1)
+        self.fw_var = tk.StringVar()
+        ttk.Label(board, textvariable=self.fw_var).grid(row=0, column=0, columnspan=2, sticky="w")
+        self.wifi_var = tk.StringVar()
+        self._wrap(ttk.Label(board, textvariable=self.wifi_var)).grid(row=1, column=0, columnspan=2, sticky="ew",
+                                                                      pady=(S(2), 0))
+        self.screen_var = tk.StringVar()
+        self.screen_label = self._wrap(ttk.Label(board, textvariable=self.screen_var))
+        self.screen_label.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(S(2), 0))
+        self.ota_bar = ttk.Progressbar(board, mode="determinate", maximum=100)
+        self.ota_bar.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(S(6), 0))
+        self.ota_bar.grid_remove()
+        btns = ttk.Frame(board)
+        btns.grid(row=4, column=0, columnspan=2, sticky="w", pady=(S(6), 0))
+        self.wifi_btn = ttk.Button(btns, text="配网…", command=self.open_wifi_dialog)
+        self.wifi_btn.pack(side="left")
+        self.ota_btn = ttk.Button(btns, text="升级固件…", command=self.start_ota)
+        self.ota_btn.pack(side="left", padx=(S(8), 0))
+
+        # ---- 页面 ----
+        pg = ttk.LabelFrame(left, text="页面", padding=(S(10), S(6), S(10), S(8)))
+        pg.grid(row=2, column=0, sticky="ew", pady=(gap, 0))
+        pg.columnconfigure(0, weight=1)
+        radios = ttk.Frame(pg)
+        radios.grid(row=0, column=0, sticky="w")
+        ttk.Label(radios, text="屏幕显示").pack(side="left", padx=(0, S(6)))
+        self.page_var = tk.StringVar(value=self.page)
+        self.page_radios = [
+            ttk.Radiobutton(radios, text=text, value=key, variable=self.page_var, command=self.on_page)
+            for key, text in todo_page.PAGES]
+        for r in self.page_radios:
+            r.pack(side="left", padx=(0, S(8)))
+        acts = ttk.Frame(pg)
+        acts.grid(row=1, column=0, sticky="w", pady=(S(6), 0))
+        self.push_page_btn = ttk.Button(acts, text="推送到屏幕", style="Accent.TButton", command=self.push_page)
+        self.push_page_btn.pack(side="left", padx=(0, S(8)))
+        self.refresh_now_btn = ttk.Button(acts, text="立即刷新屏幕", command=self.refresh_now)
+        self.refresh_now_btn.pack(side="left")
+        self.resend_btn = ttk.Button(acts, text="重新推送数据", command=self.resend)
+        self.resend_btn.pack(side="left", padx=(S(8), 0))
+        ttk.Label(acts, text="Ctrl+R", style="Muted.TLabel").pack(side="left", padx=(S(8), 0))
+        self.page_status_var = tk.StringVar()
+        self._wrap(ttk.Label(pg, textvariable=self.page_status_var, style="Status.TLabel")).grid(
+            row=2, column=0, sticky="ew", pady=(S(6), 0))
+        self.page_board_var = tk.StringVar()
+        self._wrap(ttk.Label(pg, textvariable=self.page_board_var, style="Muted.TLabel")).grid(
+            row=3, column=0, sticky="ew", pady=(S(2), 0))
+        self._wrap(ttk.Label(pg, style="Muted.TLabel",
+                             text="点单选框只切换「屏幕预览」，不会动板子；满意了再点「推送到屏幕」。"
+                                  "「立即刷新屏幕」马上整屏刷新，不受最短间隔限制，刷得太勤会缩短三色屏寿命。"
+                                  "「重新推送数据」让上位机下一轮重发全部数据块。")
+                   ).grid(row=4, column=0, sticky="ew", pady=(S(2), 0))
+
+        self.save_error_var = tk.StringVar()
+        self._wrap(ttk.Label(left, textvariable=self.save_error_var, style="Err.TLabel")).grid(
+            row=3, column=0, sticky="ew", pady=(S(4), 0))
+        left.rowconfigure(4, weight=1)
+
+        # ---- 右列：预览 / 明细 / 待办 + 日志 ----
+        self.data_tabs = ttk.Notebook(right)
+        self.data_tabs.grid(row=0, column=0, sticky="ew")
+        self._build_preview_tab()
+        self._build_summary_tab()
+        self._build_todo_tab()
+        self._build_settings_tab()
+        logf = ttk.LabelFrame(right, text="日志", padding=(S(8), S(4), S(8), S(6)))
+        logf.grid(row=1, column=0, sticky="nsew", pady=(gap, 0))
+        logf.columnconfigure(0, weight=1)
+        logf.rowconfigure(0, weight=1)
+        self.log_text = tk.Text(logf, height=6, width=50, wrap="none", state="disabled", font=self.font_mono,
+                                padx=S(6), pady=S(4), **self._text_widget_colors())
+        sb = ttk.Scrollbar(logf, command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=sb.set)
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.log_text.tag_configure("warn", foreground=self.colors["warn"])
+        self.log_text.tag_configure("err", foreground=self.colors["err"])
+        self._build_log_menu()
+
+    def _build_settings_tab(self) -> None:
+        """右列的「设置」标签：显示设置 + 离线天气页两个分组。"""
+        ttk, S = self.ttk, self.S
+        tab = ttk.Frame(self.data_tabs, padding=(S(8), S(8), S(8), S(6)))
+        self.data_tabs.add(tab, text="设置")
+        tab.columnconfigure(0, weight=1)
+        sets = ttk.LabelFrame(tab, text="显示设置", padding=(S(10), S(6), S(10), S(8)))
+        sets.grid(row=0, column=0, sticky="ew")
+        self._build_display_settings(sets)
+        wx = ttk.LabelFrame(tab, text="离线天气页", padding=(S(10), S(6), S(10), S(8)))
+        wx.grid(row=1, column=0, sticky="ew", pady=(S(GAP), 0))
+        self._build_weather_settings(wx)
+
+    def _build_display_settings(self, sets) -> None:
+        tk, ttk, S = self.tk, self.ttk, self.S
+        sets.columnconfigure(2, weight=1)
         ttk.Label(sets, text="主显示").grid(row=0, column=0, sticky="w")
         self.primary_var = tk.StringVar(value=self.opts["primary"])
-        for i, key in enumerate(dashboard_v2.PRIMARIES):
-            ttk.Radiobutton(sets, text=PRIMARY_CN.get(key, key), value=key, variable=self.primary_var,
-                            command=self.on_primary).grid(row=0, column=1 + i, padx=6)
-        ttk.Label(sets, text="活动周数").grid(row=0, column=3, padx=(20, 0))
+        prim = ttk.Frame(sets)
+        prim.grid(row=0, column=1, sticky="w", padx=S(6))
+        for key in dashboard_v2.PRIMARIES:
+            ttk.Radiobutton(prim, text=PRIMARY_CN.get(key, key), value=key, variable=self.primary_var,
+                            command=self.on_primary).pack(side="left", padx=(0, S(10)))
         lo, hi = dashboard_v2.HEAT_WEEKS
+        weeks = ttk.Frame(sets)
+        weeks.grid(row=0, column=2, sticky="w", padx=(S(16), 0))
+        ttk.Label(weeks, text="活动周数").pack(side="left")
         self.weeks_var = tk.StringVar(value=str(self.opts["heat_weeks"]))
-        self.weeks_spin = ttk.Spinbox(sets, from_=lo, to=hi, width=5, textvariable=self.weeks_var,
+        self.weeks_spin = ttk.Spinbox(weeks, from_=lo, to=hi, width=4, textvariable=self.weeks_var,
                                       command=self._schedule_weeks)
-        self.weeks_spin.grid(row=0, column=4, padx=6)
+        self.weeks_spin.pack(side="left", padx=S(6))
         self.weeks_var.trace_add("write", lambda *_: self._schedule_weeks())
-        self.mouse_var = tk.BooleanVar(value=bool(self.opts["mouse"]))
-        ttk.Checkbutton(sets, text="读取鼠标电量（下次连接生效）", variable=self.mouse_var,
-                        command=self.on_mouse).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        self.weeks_spin.bind("<FocusOut>", lambda _e: self._weeks_focus_out())
+        ttk.Label(weeks, text=f"{lo}–{hi}", style="Muted.TLabel").pack(side="left")
+        checks = ttk.Frame(sets)
+        checks.grid(row=1, column=0, columnspan=3, sticky="w", pady=(S(6), 0))
         self.calendar_var = tk.BooleanVar(value=bool(self.opts["calendar"]))
-        ttk.Label(sets, text="屏幕刷新").grid(row=2, column=0, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(checks, text="活动显示为日历", variable=self.calendar_var,
+                        command=self.on_calendar).pack(side="left", padx=(0, S(16)))
+        self.mouse_var = tk.BooleanVar(value=bool(self.opts["mouse"]))
+        ttk.Checkbutton(checks, text="读取鼠标电量（下次连接生效）", variable=self.mouse_var,
+                        command=self.on_mouse).pack(side="left")
+        ttk.Label(sets, text="屏幕刷新").grid(row=2, column=0, sticky="w", pady=(S(6), 0))
         self.refresh_var = tk.StringVar(value=refresh_label(self.opts["refresh_min"]))
-        self.refresh_box = ttk.Combobox(sets, textvariable=self.refresh_var, state="readonly", width=16,
+        self.refresh_box = ttk.Combobox(sets, textvariable=self.refresh_var, state="readonly", width=14,
                                         values=[refresh_label(m) for m in dashboard_v2.REFRESH_MINUTES])
-        self.refresh_box.grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=(6, 0))
+        self.refresh_box.grid(row=2, column=1, sticky="w", padx=S(6), pady=(S(6), 0))
         self.refresh_box.bind("<<ComboboxSelected>>", lambda _e: self.on_refresh())
-        ttk.Label(sets, text="三色屏最短 3 分钟；画面有变化才刷新", style="Muted.TLabel").grid(
-            row=2, column=3, columnspan=2, sticky="w", padx=(20, 0), pady=(6, 0))
+        self._wrap(ttk.Label(sets, style="Muted.TLabel", text=REFRESH_RULE_TEXT), S(460)).grid(
+            row=3, column=0, columnspan=3, sticky="ew", pady=(S(2), 0))
         if self.autostart is not None:
             self.autostart_var = tk.BooleanVar(value=self.autostart.enabled())
             ttk.Checkbutton(sets, text="开机自启（登录后在托盘里运行）", variable=self.autostart_var,
-                            command=self.on_autostart).grid(row=3, column=0, columnspan=5, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(sets, text="活动显示为日历", variable=self.calendar_var,
-                        command=self.on_calendar).grid(row=1, column=3, columnspan=2, sticky="w", padx=(20, 0),
-                                                       pady=(6, 0))
+                            command=self.on_autostart).grid(row=4, column=0, columnspan=3, sticky="w", pady=(S(6), 0))
+        self.settings_status_var = tk.StringVar()
+        self._wrap(ttk.Label(sets, textvariable=self.settings_status_var, style="Err.TLabel"), S(460)).grid(
+            row=5, column=0, columnspan=3, sticky="ew", pady=(S(2), 0))
 
-        pg = ttk.LabelFrame(outer, text="页面", padding=(10, 6, 10, 8))
-        pg.pack(fill="x", pady=(GAP, 0))
-        ttk.Label(pg, text="屏幕显示").grid(row=0, column=0, sticky="w")
-        self.page_var = tk.StringVar(value=self.page)
-        self.page_radios = [
-            ttk.Radiobutton(pg, text=text, value=key, variable=self.page_var, command=self.on_page)
-            for key, text in todo_page.PAGES]
-        for i, r in enumerate(self.page_radios):
-            r.grid(row=0, column=1 + i, padx=6)
-        self.refresh_now_btn = ttk.Button(pg, text="立即刷新屏幕", command=self.refresh_now)
-        self.refresh_now_btn.grid(row=0, column=5, sticky="e", padx=(14, 0))
-        pg.columnconfigure(5, weight=1)
-        self.page_status_var = tk.StringVar()
-        ttk.Label(pg, textvariable=self.page_status_var, style="Muted.TLabel", wraplength=560).grid(
-            row=1, column=0, columnspan=6, sticky="w", pady=(6, 0))
-        ttk.Label(pg, style="Muted.TLabel", wraplength=560,
-                  text="切换页面和「立即刷新」会马上整屏刷新，绕过 180 秒的最短间隔。三色屏刷新太勤会缩短寿命"
-                       "（Waveshare 建议至少间隔 180 秒），多久刷一次由你决定。"
-                  ).grid(row=2, column=0, columnspan=6, sticky="w", pady=(2, 0))
-
-        wx = ttk.LabelFrame(outer, text="离线天气页", padding=(10, 6, 10, 8))
-        wx.pack(fill="x", pady=(GAP, 0))
+    def _build_weather_settings(self, wx) -> None:
+        tk, ttk, S = self.tk, self.ttk, self.S
+        wx.columnconfigure(0, weight=1)
         cur = self.wx or {}
+        sentence = ttk.Frame(wx)
+        sentence.grid(row=0, column=0, columnspan=2, sticky="w")
         self.wx_on_var = tk.BooleanVar(value=bool(cur.get("on")))
-        ttk.Checkbutton(wx, text="电脑离线时，屏幕显示天气", variable=self.wx_on_var,
-                        command=self.on_wx_toggle).grid(row=0, column=0, columnspan=3, sticky="w")
-        ttk.Label(wx, text="离线").grid(row=0, column=3, sticky="e")
+        ttk.Checkbutton(sentence, text="电脑停止推送", variable=self.wx_on_var,
+                        command=self.on_wx_toggle).pack(side="left")
         lo, hi = weather.AFTER_MIN_RANGE
         self.wx_after_var = tk.StringVar(value=str(cur.get("after_min", weather.AFTER_MIN_DEFAULT)))
-        self.wx_after_spin = ttk.Spinbox(wx, from_=lo, to=hi, width=5, textvariable=self.wx_after_var,
+        self.wx_after_spin = ttk.Spinbox(sentence, from_=lo, to=hi, width=5, textvariable=self.wx_after_var,
                                          command=self.on_wx_after)
-        self.wx_after_spin.grid(row=0, column=4, padx=6)
-        self.wx_after_spin.bind("<FocusOut>", lambda _e: self.on_wx_after())
+        self.wx_after_spin.pack(side="left", padx=S(6))
+        self.wx_after_spin.bind("<FocusOut>", lambda _e: self.on_wx_after(revert=True))
         self.wx_after_spin.bind("<Return>", lambda _e: self.on_wx_after())
-        ttk.Label(wx, text="分钟后").grid(row=0, column=5, sticky="w")
-        ttk.Label(wx, text="城市").grid(row=1, column=0, sticky="w", pady=(6, 0))
-        self.wx_city_var = tk.StringVar()
-        self.wx_city_entry = ttk.Entry(wx, textvariable=self.wx_city_var, width=18)
-        self.wx_city_entry.grid(row=1, column=1, sticky="w", padx=6, pady=(6, 0))
+        ttk.Label(sentence, text="分钟后，屏幕自动显示天气").pack(side="left")
+        ttk.Label(wx, text="城市").grid(row=1, column=0, sticky="w", pady=(S(8), 0))
+        self.wx_city_var = tk.StringVar(value=WX_PLACEHOLDER)
+        self.wx_city_entry = ttk.Entry(wx, textvariable=self.wx_city_var, style="Placeholder.TEntry")
+        self.wx_city_entry.grid(row=2, column=0, sticky="ew", padx=(0, S(6)))
+        self.wx_city_entry.bind("<FocusIn>", lambda _e: self._city_focus(True))
+        self.wx_city_entry.bind("<FocusOut>", lambda _e: self._city_focus(False))
         self.wx_city_entry.bind("<Return>", lambda _e: self.search_city())
-        self.wx_search_btn = ttk.Button(wx, text="搜索", width=6, command=self.search_city)
-        self.wx_search_btn.grid(row=1, column=2, pady=(6, 0))
+        self.wx_search_btn = ttk.Button(wx, text="搜索", command=self.search_city)
+        self.wx_search_btn.grid(row=2, column=1)
         self.wx_pick_var = tk.StringVar()
         self.wx_pick_box = ttk.Combobox(wx, textvariable=self.wx_pick_var, state="readonly", width=34)
-        self.wx_pick_box.grid(row=1, column=3, columnspan=3, sticky="ew", padx=(10, 0), pady=(6, 0))
+        self.wx_pick_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(S(6), 0))
         self.wx_pick_box.bind("<<ComboboxSelected>>", lambda _e: self.on_wx_pick())
+        self.wx_pick_box.bind("<Return>", lambda _e: self.on_wx_pick())
         self.wx_place_var = tk.StringVar()
-        ttk.Label(wx, textvariable=self.wx_place_var, style="Muted.TLabel").grid(
-            row=2, column=0, columnspan=6, sticky="w", pady=(6, 0))
+        self._wrap(ttk.Label(wx, textvariable=self.wx_place_var), S(460)).grid(
+            row=4, column=0, columnspan=2, sticky="ew", pady=(S(6), 0))
         self.wx_status_var = tk.StringVar()
-        ttk.Label(wx, textvariable=self.wx_status_var, style="Muted.TLabel", wraplength=540).grid(
-            row=3, column=0, columnspan=6, sticky="w", pady=(2, 0))
-        wx.columnconfigure(3, weight=1)
+        self._wrap(ttk.Label(wx, textvariable=self.wx_status_var, style="Muted.TLabel"), S(460)).grid(
+            row=5, column=0, columnspan=2, sticky="ew", pady=(S(2), 0))
 
-        data = ttk.LabelFrame(outer, text="数据（最近推送）", padding=(10, 6, 10, 8))
-        data.pack(fill="x", pady=(GAP, 0))
-        self.data_tabs = ttk.Notebook(data)
-        self.data_tabs.pack(fill="x")
-
-        pv = ttk.Frame(self.data_tabs, padding=(8, 10, 8, 6))
+    def _build_preview_tab(self) -> None:
+        tk, ttk, S = self.tk, self.ttk, self.S
+        pv = ttk.Frame(self.data_tabs, padding=(S(8), S(10), S(8), S(6)))
         self.data_tabs.add(pv, text="屏幕预览")
-        bezel = tk.Frame(pv, bg=BEZEL, padx=7, pady=7)     # 深色边框衬出白色的墨水屏
-        bezel.pack()
+        self.preview_tab = pv
+        pv.columnconfigure(0, weight=1)
+        bezel = tk.Frame(pv, bg=BEZEL, padx=S(7), pady=S(7))     # 深色边框衬出白色的墨水屏
+        bezel.grid(row=0, column=0)
         self.preview_label = tk.Label(bezel, bd=0, highlightthickness=0, compound="center", justify="center",
-                                      fg=MUTED, bg="#f4f4f1", font=self.font_text, anchor="n")  # 窗口太矮时先保住上半屏
+                                      fg=PAPER_TEXT, bg=PAPER, font=self.font_text, anchor="n")  # 窗口太矮时先保住上半屏
         self.preview_label.pack()
         row = ttk.Frame(pv)
-        row.pack(fill="x", pady=(8, 0))
+        row.grid(row=1, column=0, sticky="ew", pady=(S(8), 0))
         self.scale_var = tk.IntVar(value=self.preview_scale)
         for s in reversed(PREVIEW_SCALES):
             ttk.Radiobutton(row, text=f"{s}×", value=s, variable=self.scale_var,
-                            command=self.on_preview_scale).pack(side="right", padx=(8, 0))
+                            command=self.on_preview_scale).pack(side="right", padx=(S(8), 0))
         ttk.Label(row, text="缩放", style="Muted.TLabel").pack(side="right")
         self.preview_note_var = tk.StringVar()
-        ttk.Label(row, textvariable=self.preview_note_var, style="Muted.TLabel",
-                  wraplength=420).pack(side="left", fill="x", expand=True)
+        self._wrap(ttk.Label(row, textvariable=self.preview_note_var, style="Muted.TLabel"), S(420)).pack(
+            side="left", fill="x", expand=True)
 
-        ds = ttk.Frame(self.data_tabs, padding=(8, 8, 8, 6))
+    def _build_summary_tab(self) -> None:
+        tk, ttk, S = self.tk, self.ttk, self.S
+        ds = ttk.Frame(self.data_tabs, padding=(S(8), S(8), S(8), S(6)))
         self.data_tabs.add(ds, text="数据明细")
-        self.summary = tk.Text(ds, height=12, wrap="word", relief="flat", state="disabled", cursor="arrow",
-                               font="TkDefaultFont", background=root.cget("background"), spacing1=1, spacing3=1)
+        ds.columnconfigure(0, weight=1)
+        ds.rowconfigure(0, weight=1)
+        colors = self._text_widget_colors()
+        colors.update(background=self.colors["bg"], highlightthickness=0)
+        self.summary = tk.Text(ds, height=12, width=48, wrap="word", state="disabled", cursor="arrow",
+                               font=self.font_text, spacing1=1, spacing3=1, **colors)
         sb = ttk.Scrollbar(ds, command=self.summary.yview)
         self.summary.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.summary.pack(side="left", fill="both", expand=True)
-        self.summary.tag_configure("h", font=self.font_bold, foreground=HEADING, spacing1=6)
-        self.summary.tag_configure("muted", foreground=MUTED)
+        self.summary.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.summary.tag_configure("h", font=self.font_bold, spacing1=6)
+        self.summary.tag_configure("muted", foreground=self.colors["muted"])
 
-        td = ttk.Frame(self.data_tabs, padding=(8, 8, 8, 6))
+    def _build_todo_tab(self) -> None:
+        tk, ttk, S = self.tk, self.ttk, self.S
+        td = ttk.Frame(self.data_tabs, padding=(S(8), S(8), S(8), S(6)))
         self.data_tabs.add(td, text="待办")
+        td.columnconfigure(0, weight=1)
         lf = ttk.Frame(td)
         lf.grid(row=0, column=0, sticky="nsew")
+        lf.columnconfigure(0, weight=1)
         self.todo_tree = ttk.Treeview(lf, columns=("done", "imp", "text"), show="headings",
                                       height=TODO_LIST_ROWS, selectmode="browse")
-        for col, text, width, anchor in (("done", "完成", 44, "center"), ("imp", "重要", 44, "center"),
-                                         ("text", "内容", 330, "w")):
+        for col, text, width, anchor in (("done", "完成", 48, "center"), ("imp", "重要", 48, "center"),
+                                         ("text", "内容", 190, "w")):
             self.todo_tree.heading(col, text=text)
-            self.todo_tree.column(col, width=width, anchor=anchor, stretch=col == "text")
+            self.todo_tree.column(col, width=S(width), anchor=anchor, stretch=col == "text")
         tsb = ttk.Scrollbar(lf, command=self.todo_tree.yview)
         self.todo_tree.configure(yscrollcommand=tsb.set)
-        tsb.pack(side="right", fill="y")
-        self.todo_tree.pack(side="left", fill="both", expand=True)
+        self.todo_tree.grid(row=0, column=0, sticky="nsew")
+        tsb.grid(row=0, column=1, sticky="ns")
         self.todo_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_todo_select())
+        self.todo_tree.bind("<Delete>", lambda _e: self.todo_delete())
+        self.todo_tree.bind("<Double-1>", self._on_todo_double)
+        self.todo_empty = tk.Label(self.todo_tree, text="还没有待办。\n在下面输入内容，按 Enter 添加。", justify="center",
+                                   bg=self.colors["field"], fg=self.colors["muted"], font=self.font_text)
         side = ttk.Frame(td)
-        side.grid(row=0, column=1, sticky="n", padx=(8, 0))
+        side.grid(row=1, column=0, sticky="w", pady=(S(6), 0))
         for text, cmd in (("上移", lambda: self.todo_move(-1)), ("下移", lambda: self.todo_move(1)),
                           ("删除", self.todo_delete)):
-            ttk.Button(side, text=text, width=8, command=cmd).pack(pady=(0, 3))
+            ttk.Button(side, text=text, width=4, command=cmd).pack(side="left", padx=(0, S(4)))
         self.todo_done_var = tk.BooleanVar(value=False)
         self.todo_imp_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(side, text="已完成", variable=self.todo_done_var, command=self.on_todo_flags).pack(
-            anchor="w", pady=(6, 0))
-        ttk.Checkbutton(side, text="重要（红色）", variable=self.todo_imp_var, command=self.on_todo_flags).pack(
-            anchor="w")
+            side="left", padx=(S(4), 0))
+        ttk.Checkbutton(side, text="重要", variable=self.todo_imp_var, command=self.on_todo_flags).pack(
+            side="left", padx=(S(2), 0))
+        self.todo_mode_var = tk.StringVar()
+        self._wrap(ttk.Label(td, textvariable=self.todo_mode_var, style="Muted.TLabel"), S(380)).grid(
+            row=2, column=0, sticky="ew", pady=(S(6), 0))
         edit = ttk.Frame(td)
-        edit.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        edit.grid(row=3, column=0, sticky="ew", pady=(S(2), 0))
         self.todo_text_var = tk.StringVar()
         self.todo_entry = ttk.Entry(edit, textvariable=self.todo_text_var)
         self.todo_entry.pack(side="left", fill="x", expand=True)
-        self.todo_entry.bind("<Return>", lambda _e: self.todo_add())
-        ttk.Button(edit, text="添加", width=6, command=self.todo_add).pack(side="left", padx=(6, 0))
-        ttk.Button(edit, text="修改选中", width=8, command=self.todo_update).pack(side="left", padx=(4, 0))
-        act = ttk.Frame(td)
-        act.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
-        ttk.Button(act, text="预览", width=8, command=self.preview_todo).pack(side="left")
+        self.todo_entry.bind("<Return>", lambda _e: self.todo_commit())
+        self.todo_entry.bind("<Escape>", lambda _e: self.todo_cancel_edit())
+        self.todo_add_btn = ttk.Button(edit, text="添加", width=5, command=self.todo_add)
+        self.todo_add_btn.pack(side="left", padx=(S(6), 0))
+        self.todo_update_btn = ttk.Button(edit, text="保存", command=self.todo_update)
+        self.todo_update_btn.pack(side="left", padx=(S(4), 0))
+        # 右侧：待办页缩略图 + 预览 / 推送（不占用主预览标签）
+        pv = ttk.Frame(td)
+        pv.grid(row=0, column=1, rowspan=4, sticky="n", padx=(S(12), 0))
+        self.todo_thumb = tk.Label(pv, bd=1, relief="solid", compound="center", justify="center",
+                                   fg=PAPER_TEXT, bg=PAPER, font=self.font_text,
+                                   text="点「预览」看\n待办页的样子")
+        self._set_todo_thumb_blank()
+        self.todo_thumb.pack()
+        act = ttk.Frame(pv)
+        act.pack(fill="x", pady=(S(6), 0))
+        ttk.Button(act, text="预览", command=self.preview_todo).pack(side="left")
         self.todo_push_btn = ttk.Button(act, text="推送待办", command=self.push_todo)
-        self.todo_push_btn.pack(side="left", padx=6)
+        self.todo_push_btn.pack(side="left", padx=(S(6), 0))
+        self.todo_preview_note_var = tk.StringVar()
+        self._wrap(ttk.Label(pv, textvariable=self.todo_preview_note_var, style="Muted.TLabel"), S(200)).pack(
+            fill="x", pady=(S(4), 0))
         self.todo_status_var = tk.StringVar()
-        ttk.Label(act, textvariable=self.todo_status_var, style="Muted.TLabel", wraplength=300).pack(
-            side="left", fill="x", expand=True)
-        td.columnconfigure(0, weight=1)
+        self._wrap(ttk.Label(pv, textvariable=self.todo_status_var, style="Status.TLabel"), S(200)).pack(
+            fill="x", pady=(S(2), 0))
         self._refresh_todo_tree()
 
-        bar = ttk.Frame(data)
-        bar.pack(fill="x", pady=(8, 0))
-        self.resend_btn = ttk.Button(bar, text="立即重发", command=self.resend)
-        self.resend_btn.pack(side="left")
-        ttk.Label(bar, style="Muted.TLabel",
-                  text="  下一轮重发全部 5 个数据块；固件自身仍限制整屏刷新至少间隔 180 秒"
-                  ).pack(side="left")
+    def _set_todo_thumb_blank(self) -> None:
+        img = self.tk.PhotoImage(master=self.root, width=THUMB_W, height=THUMB_H)
+        img.put(PAPER, to=(0, 0, THUMB_W, THUMB_H))
+        self._todo_thumb = img
+        self.todo_thumb.configure(image=img)
 
-        logf = ttk.LabelFrame(outer, text="日志", padding=(10, 6, 10, 8))
-        logf.pack(fill="both", expand=True, pady=(GAP, 0))
-        self.log_text = tk.Text(logf, height=5, wrap="none", state="disabled", font=self.font_mono,
-                                relief="flat", padx=6, pady=4, background="#fbfbfb",
-                                highlightthickness=1, highlightbackground="#d5d5d5", highlightcolor="#d5d5d5")
-        sb = ttk.Scrollbar(logf, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.log_text.pack(side="left", fill="both", expand=True)
-        self.log_text.tag_configure("warn", foreground="#b36b00")
-        self.log_text.tag_configure("err", foreground="#cc2222")
+    def _build_log_menu(self) -> None:
+        tk = self.tk
+        c = self.colors
+        self.log_menu = tk.Menu(self.root, tearoff=0, bg=c["field"], fg=c["fg"])
+        self.log_menu.add_command(label="复制", command=self.log_copy)
+        self.log_menu.add_command(label="清空", command=self.log_clear)
+        self.log_text.bind("<Button-3>", self._on_log_menu)
+        self.log_text.bind("<Control-c>", lambda _e: (self.log_copy(), "break")[1])
+
+    def _on_log_menu(self, event) -> None:
+        self.log_text.focus_set()
+        try:
+            self.log_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.log_menu.grab_release()
+
+    def log_copy(self) -> None:
+        """复制选中的日志；没选就复制全部。"""
+        t = self.log_text
+        try:
+            text = t.get("sel.first", "sel.last")
+        except self.tk.TclError:
+            text = t.get("1.0", "end-1c")
+        if text:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+
+    def log_clear(self) -> None:
+        t = self.log_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        t.configure(state="disabled")
+
+    # -- 窗口大小 ----------------------------------------------------------
+    def _initial_geometry(self) -> None:
+        """默认约 1000×680（按 DPI 缩放），不超出屏幕；内容更大时撑到内容大小。"""
+        root = self.root
+        visible = root.state() == "normal"
+        if visible:
+            root.withdraw()                    # 先别显示：update() 让换行标签按真实宽度重排，再量大小
+        for _ in range(3):
+            root.update()
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight() - SCREEN_MARGIN
+        w = min(max(self.S(DEFAULT_W), root.winfo_reqwidth()), sw)
+        h = min(max(self.S(DEFAULT_H), root.winfo_reqheight()), sh)
+        root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        if visible:
+            root.deiconify()
 
     # -- 串口 --------------------------------------------------------------
     def refresh_ports(self, initial: bool = False) -> None:
+        self._port_error = ""
         try:
             ports = self._ports_fn()
         except Exception as e:  # noqa: BLE001
             ports = []
             log.warning("枚举串口失败: %s", e)
+            self._port_error = "枚举串口失败（见日志）"
         self._port_map = {host.describe_port(p): p.device for p in ports}
-        self.port_box["values"] = list(self._port_map)
+        self.port_box["values"] = [AUTO_PORT, *self._port_map]
         if initial or not self.port_var.get():
-            want = self.cfg.get("port") or (host.find_port(ports) if ports else None)
+            want = self.cfg.get("port")
+            want = None if not want or host.is_tcp_port(str(want)) else str(want)
             for text, dev in self._port_map.items():
                 if dev == want:
                     self.port_var.set(text)
                     break
             else:
-                if want:
-                    self.port_var.set(want)
+                self.port_var.set(want or AUTO_PORT)
+        self._update_conn_hint()
 
     def selected_port(self) -> str | None:
+        """None = 自动检测（交给工作线程）。"""
         text = self.port_var.get().strip()
-        if not text:
+        if not text or text == AUTO_PORT:
             return None
         return self._port_map.get(text) or text.split()[0]
 
-    # -- 方式 / WiFi 地址 / 搜索 --------------------------------------------
+    def _update_conn_hint(self) -> None:
+        if self._conn_error and self.worker is not None:
+            hint = "连不上，会自动重试。要改串口或地址：改好后先点「断开」再点「连接」。"
+        elif self.transport() == "wifi":
+            hint = "" if self.addr_var.get().strip() else "点「搜索」在局域网里找板子，或直接填板子的 IP。"
+        elif self._port_error:
+            hint = self._port_error
+        elif not self._port_map:
+            hint = NO_PORT_HINT
+        else:
+            sel = self.selected_port()
+            hint = "" if sel is None or sel in self._port_map.values() else \
+                f"没有找到 {sel}：确认数据线已连接，再点「重新扫描」。"
+        self.conn_hint_var.set(hint)
+
+    # -- 方式 / Wi-Fi 地址 / 搜索 ---------------------------------------------
     def transport(self) -> str:
         return "wifi" if self.transport_var.get() == "wifi" else "serial"
 
     def _show_transport(self) -> None:
         wifi = self.transport() == "wifi"
-        self.addr_label_var.set("地址" if wifi else "串口")
+        self.addr_label_var.set("地址" if wifi else "USB 串口")
         for show, hide in ((self.addr_box, self.port_box), (self.search_btn, self.refresh_btn)) if wifi else \
                           ((self.port_box, self.addr_box), (self.refresh_btn, self.search_btn)):
             hide.grid_remove()
             show.grid()
+        self._update_conn_hint()
 
     def on_transport(self) -> None:
         self._show_transport()
@@ -1518,16 +1635,17 @@ class App:
         self._found = boards
         self._refresh_addr_values()
         if not boards:
-            log.warning("没有找到板子：确认板子已连上 WiFi，或手动填它的 IP（广播被路由器拦住时常见）")
+            log.warning("没有找到板子：确认板子已连上 Wi-Fi，或手动填它的 IP（广播被路由器拦住时常见）")
             idle("没找到板子，可以手动填 IP")
             return
-        log.info("找到 %d 块屏：%s", len(boards), "；".join(board_label(b) for b in boards))
-        idle(f"找到 {len(boards)} 块屏")
+        log.info("找到 %d 块板子：%s", len(boards), "；".join(board_label(b) for b in boards))
+        idle(f"找到 {len(boards)} 块板子")
         saved = addr_for_display(self.cfg.get("wifi_addr") or "")
         pick = next((b for b in boards if board_addr(b) == saved), None) or \
             (boards[0] if len(boards) == 1 else None)
         if pick is not None and (not self.addr_var.get().strip() or self.selected_addr() == saved):
             self.addr_var.set(board_label(pick))
+        self._update_conn_hint()
 
     def on_board_connected(self, ip, port=None) -> None:
         """配网成功：把板子的 IP 记成 wifi_addr（预填，不自动切方式）。"""
@@ -1538,10 +1656,10 @@ class App:
         self._save_top(wifi_addr=addr)
         self._refresh_addr_values()
         self.addr_var.set(addr)
-        log.info("板子已连上 WiFi：%s（已填入 WiFi 地址）", addr)
+        log.info("板子已连上 Wi-Fi：%s（已填入 Wi-Fi 地址）", addr)
 
     def auto_connect(self) -> None:
-        """启动时按保存的方式自动连接；WiFi 方式还没有地址就先搜索。"""
+        """启动时按保存的方式自动连接；Wi-Fi 方式还没有地址就先搜索。"""
         if self.worker is not None:
             return
         if self.transport() == "wifi" and not self.selected_addr():
@@ -1562,7 +1680,7 @@ class App:
         if transport is None:
             return "—"
         if transport == "tcp":
-            return f"已通过 WiFi 连接 {self._connected_addr}"
+            return f"已通过 Wi-Fi 连接 {self._connected_addr}"
         if proto == "v1":
             return "固件是 v1，不支持"
         if self.wifi_note:
@@ -1576,14 +1694,16 @@ class App:
 
     def _update_wifi_ui(self) -> None:
         self._update_screen_ui()
-        self.wifi_var.set("板子 WiFi：" + self.wifi_text())
+        self.fw_var.set("固件：" + (self.fw_version or "—"))
+        self.wifi_var.set("Wi-Fi：" + self.wifi_text())
         self.wifi_btn.configure(state="normal" if self.can_provision() else "disabled")
         self.ota_btn.configure(state="normal" if self.can_ota() else "disabled")
+        self.resend_btn.configure(state="normal" if self.worker is not None else "disabled")
         self._update_page_ui()
         if self.wifi_dialog is not None:
             self.wifi_dialog.set_connected(self.can_provision())
 
-    # -- 升级固件（WiFi） ------------------------------------------------------
+    # -- 升级固件（Wi-Fi） -----------------------------------------------------
     def can_ota(self) -> bool:
         return (self.worker is not None and self.link_info == ("tcp", "v2")
                 and bool(self.cfg.get("ota_token")) and not self.ota_running)
@@ -1615,16 +1735,27 @@ class App:
         self.ota_running = True
         self.worker.request_ota(image, self.cfg["ota_token"])
         self._set_status("connecting", "升级固件中 0%")
+        self._show_ota_bar(0)
         log.info("准备升级固件：%s", Path(path).name)
         self._update_wifi_ui()
+
+    def _show_ota_bar(self, pct: int | None) -> None:
+        if pct is None:
+            self.ota_bar.grid_remove()
+            return
+        self.ota_bar.configure(value=pct)
+        self.ota_bar.grid()
 
     def _on_ota(self, ev: tuple) -> None:
         if ev[1] == "progress":
             sent, total = ev[2], ev[3]
-            self._set_status("connecting", f"升级固件中 {sent * 100 // max(1, total)}%")
+            pct = sent * 100 // max(1, total)
+            self._set_status("connecting", f"升级固件中 {pct}%")
+            self._show_ota_bar(pct)
             return
         res = ev[2]
         self.ota_running = False
+        self._show_ota_bar(None)
         if res.get("ok"):
             self._set_status("connecting", "升级完成，板子正在重启…")
             log.info("升级完成，板子正在重启…（重连后会显示新的固件版本）")
@@ -1641,9 +1772,9 @@ class App:
             if self.cfg.get("ota_token") != token:
                 self.cfg["ota_token"] = token
                 self._save_top(ota_token=token)
-                log.info("已和板子配对，之后可以通过 WiFi 升级固件")
+                log.info("已和板子配对，之后可以通过 Wi-Fi 升级固件")
         elif res.get("err") not in ("stopped", "not_connected"):
-            log.info("板子没有给配对码（%s），这块固件不支持 WiFi 升级", res.get("err") or "无回复")
+            log.info("板子没有给配对码（%s），这块固件不支持 Wi-Fi 升级", res.get("err") or "无回复")
         self._update_wifi_ui()
 
     def open_wifi_dialog(self) -> None:
@@ -1667,6 +1798,9 @@ class App:
     # -- 连接 / 断开 -------------------------------------------------------
     def toggle_connection(self) -> None:
         if self.worker is not None:
+            if self.ota_running and not self.ask_yes_no(
+                    "正在升级固件", "固件还在写入板子。现在断开会中断升级（板子仍是旧固件，不会变砖）。\n\n仍要断开吗？"):
+                return
             self._user_stop = True
             self.worker.stop()
             self.conn_btn.configure(state="disabled", text="断开中…")
@@ -1686,10 +1820,11 @@ class App:
                 self.cfg["wifi_addr"] = self._connected_addr
                 self._save_top(wifi_addr=self._connected_addr)
         else:
-            port = self.selected_port()
+            port = self.selected_port()      # "自动" = None：工作线程自己检测
         self._user_stop = False
+        self._conn_error = False
         self.worker = self._worker_factory(
-            self.cfg, port, self.events,
+            self.cfg, port, self.events, ports_fn=self._ports_fn,
             options={**self.opts, "primary": self.primary_var.get(), "mouse": self.mouse_var.get(),
                      "calendar": bool(self.calendar_var.get()),
                      "heat_weeks": self._weeks() or self.opts["heat_weeks"]})
@@ -1697,6 +1832,7 @@ class App:
         self.conn_btn.configure(text="断开")
         self._lock_inputs(True)
         self._set_status("connecting", "连接中…")
+        self._update_wifi_ui()
 
     def _lock_inputs(self, locked: bool) -> None:
         state = "disabled" if locked else "normal"
@@ -1704,11 +1840,20 @@ class App:
             w.configure(state=state)
 
     def _set_status(self, state: str, text: str | None = None) -> None:
-        color, default = STATE_STYLE[state]
+        self._status = (state, text or STATE_STYLE[state][1])
+        self._render_status()
+
+    def _render_status(self) -> None:
+        state, text = self._status
+        color = STATE_STYLE[state][0]
+        if self.silent and state in ("v2", "v1"):
+            color = STATE_STYLE["connecting"][0]
+            age = f"，已 {int(self.silent_age)} 秒没有回复" if self.silent_age else ""
+            text = f"无响应{age}"
         self.dot.configure(fg=color)
-        self.status_var.set(text or default)
+        self.status_var.set(text)
         if self.tray is not None:
-            self.tray.set_title(f"{TRAY_TITLE} · {text or default}")
+            self.tray.set_title(f"{TRAY_TITLE} · {text}")
 
     # -- 显示设置 ----------------------------------------------------------
     def _weeks(self) -> int | None:
@@ -1719,17 +1864,14 @@ class App:
         lo, hi = dashboard_v2.HEAT_WEEKS
         return v if lo <= v <= hi else None
 
+    def _report_save(self, err: str) -> None:
+        self.save_error_var.set(f"保存设置失败：{err}。改动只在本次运行里有效。" if err else "")
+
     def _save(self, **updates) -> None:
-        try:
-            save_v2_config(self.config_path, **updates)
-        except (OSError, ValueError) as e:
-            log.error("保存设置失败: %s", e)
+        self._report_save(host.save_config_checked(self.config_path, None, v2=updates))
 
     def _save_top(self, **updates) -> None:
-        try:
-            save_config(self.config_path, updates)
-        except (OSError, ValueError) as e:
-            log.error("保存设置失败: %s", e)
+        self._report_save(host.save_config_checked(self.config_path, updates))
 
     def on_primary(self) -> None:
         primary = self.primary_var.get()
@@ -1753,8 +1895,10 @@ class App:
             self.autostart.set(on)
         except OSError as e:
             log.error("设置开机自启失败: %s", e)
+            self.settings_status_var.set(f"设置开机自启失败：{e}")
             self.autostart_var.set(not on)
             return
+        self.settings_status_var.set("")
         log.info("已%s开机自启", "打开" if on else "关闭")
 
     def on_calendar(self) -> None:
@@ -1769,10 +1913,22 @@ class App:
             self.root.after_cancel(self._spin_job)
         self._spin_job = self.root.after(SPIN_DEBOUNCE_MS, self.on_weeks)
 
+    def _weeks_focus_out(self) -> None:
+        if self._weeks() is None:
+            self.weeks_var.set(str(self.opts["heat_weeks"]))
+            self.settings_status_var.set("")
+
     def on_weeks(self) -> None:
-        self._spin_job = None
+        if self._spin_job is not None:
+            self.root.after_cancel(self._spin_job)       # 直接调用时别让排好的那次再来一遍
+            self._spin_job = None
         weeks = self._weeks()
-        if weeks is None or weeks == self.opts["heat_weeks"]:
+        lo, hi = dashboard_v2.HEAT_WEEKS
+        if weeks is None:
+            self.settings_status_var.set(f"活动周数要填 {lo}–{hi} 之间的整数（现在仍是 {self.opts['heat_weeks']}）")
+            return
+        self.settings_status_var.set("")
+        if weeks == self.opts["heat_weeks"]:
             return
         self.opts["heat_weeks"] = weeks
         if self.worker is not None:
@@ -1793,9 +1949,22 @@ class App:
     def _update_wx_ui(self) -> None:
         cur = self._wx_current()
         if cur["lat"] is not None:
-            self.wx_place_var.set(f"当前城市：{cur['place']}（{cur['lat']:.2f}, {cur['lon']:.2f}）")
+            self.wx_place_var.set(f"已保存：{cur['place']}（{cur['lat']:.2f}, {cur['lon']:.2f}）")
         else:
-            self.wx_place_var.set("还没选城市：输入城市名（中文或英文）后点「搜索」，再从结果里选一个")
+            self.wx_place_var.set("还没选城市：输入城市名（中文或英文），按 Enter 搜索，再从结果里选一个")
+
+    def _city_focus(self, focus_in: bool) -> None:
+        text = self.wx_city_var.get()
+        if focus_in and text == WX_PLACEHOLDER:
+            self.wx_city_var.set("")
+            self.wx_city_entry.configure(style="TEntry")
+        elif not focus_in and not text.strip():
+            self.wx_city_var.set(WX_PLACEHOLDER)
+            self.wx_city_entry.configure(style="Placeholder.TEntry")
+
+    def _city_text(self) -> str:
+        text = self.wx_city_var.get().strip()
+        return "" if text == WX_PLACEHOLDER else text
 
     def _save_wx(self, **changes) -> None:
         """改 v2.weather 的几个字段：存 config.json、同步给工作线程（连着时发给板子）。"""
@@ -1809,23 +1978,33 @@ class App:
         if self.worker is not None:
             self.worker.request_weather(self.wx)
         self._update_wx_ui()
+        if self.view_page == "weather" and ("lat" in changes or "lon" in changes):
+            self._show_weather_view()                    # 换了城市：预览跟着换
 
     def on_wx_toggle(self) -> None:
         self._save_wx(on=bool(self.wx_on_var.get()))
 
-    def on_wx_after(self) -> None:
+    def on_wx_after(self, revert: bool = False) -> None:
+        lo, hi = weather.AFTER_MIN_RANGE
+        saved = self._wx_current()["after_min"]
         try:
             v = int(self.wx_after_var.get())
         except ValueError:
+            v = None
+        if v is None or not lo <= v <= hi:
+            self.wx_status_var.set(f"分钟数要填 {lo}–{hi} 之间的整数（现在仍是 {saved}）")
+            if revert:
+                self.wx_after_var.set(str(saved))
             return
-        lo, hi = weather.AFTER_MIN_RANGE
-        if not lo <= v <= hi or (self.wx is not None and v == self.wx["after_min"]):
+        self.wx_status_var.set("")
+        if self.wx is not None and v == self.wx["after_min"]:
             return
         self._save_wx(after_min=v)
 
     def search_city(self) -> None:
-        name = self.wx_city_var.get().strip()
+        name = self._city_text()
         if not name:
+            self.wx_status_var.set("先输入城市名（中文或英文）")
             return
         self._wx_search_id += 1
         sid = self._wx_search_id
@@ -1852,10 +2031,13 @@ class App:
             self.wx_pick_var.set("")
             self.wx_status_var.set("没找到这个城市，换个写法试试（比如英文名）")
             return
-        self.wx_status_var.set(f"找到 {len(results)} 个，请在右边选一个" if len(results) > 1 else "")
+        self.wx_status_var.set(f"找到 {len(results)} 个：用 ↑↓ 选一个，按 Enter 确定" if len(results) > 1 else "")
         if len(results) == 1:
             self.wx_pick_box.current(0)
             self.on_wx_pick()
+        else:
+            self.wx_pick_box.current(0)
+            self.wx_pick_box.focus_set()
 
     def on_wx_pick(self) -> None:
         i = self.wx_pick_box.current()
@@ -1863,6 +2045,7 @@ class App:
             return
         r = self._wx_results[i]
         self._save_wx(place=r["place"], lat=r["lat"], lon=r["lon"])
+        self.wx_status_var.set("")
         log.info("天气城市已设为 %s", r["place"])
 
     def _on_wx(self, kind: str, data) -> None:
@@ -1877,53 +2060,141 @@ class App:
     def can_send_page(self) -> bool:
         return self.worker is not None and self.link_info[1] == "v2"
 
+    def _controls_free(self) -> bool:
+        """能发页面 / 刷新命令：连着 v2、屏幕没在刷新、没在升级。"""
+        return self.can_send_page() and not self.refreshing and not self.ota_running
+
     def _update_page_ui(self) -> None:
-        state = "normal" if self.can_send_page() else "disabled"
-        for w in (*self.page_radios, self.refresh_now_btn):
-            w.configure(state=state)
-        self.todo_push_btn.configure(state="normal" if self.can_send_page() and not self._todo_busy else "disabled")
+        free = self._controls_free()
+        self.refresh_now_btn.configure(state="normal" if free else "disabled")
+        self.push_page_btn.configure(state="normal" if free and not self._todo_busy else "disabled")
+        self.todo_push_btn.configure(state="normal" if free and not self._todo_busy else "disabled")
+        self.page_board_var.set(f"屏幕当前：{PAGE_CN[self.page]}")
+        if not self.can_send_page() and not self.refreshing:
+            self._set_view_status()                    # 预览那一行 + 断开时的提示
+        elif DISCONNECTED_PAGE_TEXT in self.page_status_var.get():
+            self._set_view_status()
 
     def _send_ui_command(self, tag: str, msg, timeout: float, doing: str) -> bool:
-        if not self.can_send_page():
-            self.page_status_var.set("还没有连上板子（v2 固件）")
+        if not self._controls_free():
+            self.page_status_var.set(DISCONNECTED_PAGE_TEXT if not self.can_send_page() else "屏幕刷新中，稍等…")
             return False
         self.page_status_var.set(doing)
         return self.send_command(tag, msg, timeout)
 
+    def _set_view_status(self) -> None:
+        v = self.view_page
+        text = f"预览：{PAGE_CN[v]} · " + ("就是屏幕当前的页面" if v == self.page else "还没推送到屏幕")
+        if not self.can_send_page():
+            text += "\n" + DISCONNECTED_PAGE_TEXT
+        self.page_status_var.set(text)
+
     def on_page(self) -> None:
+        """点单选框：只切换屏幕预览标签的内容，什么也不发给板子（要推送点「推送到屏幕」）。"""
         page = self.page_var.get()
         if page not in todo_page.PAGE_KEYS:
             return
-        if not self.can_send_page():
-            self.page_var.set(self.page)
-            self.page_status_var.set("还没有连上板子（v2 固件）")
+        self.view_page = page
+        self.data_tabs.select(self.preview_tab)
+        self._show_view()
+        if not self.refreshing:                        # 刷新中保留进度文字
+            self._set_view_status()
+
+    def push_page(self) -> None:
+        """把选中的页面推给板子：page + refresh_now。待办页要是改过 / 还没推过，先带上待办图（一条命令，只刷新一次）。"""
+        page = self.page_var.get()
+        if page not in todo_page.PAGE_KEYS:
             return
+        if not self._controls_free():
+            self.page_status_var.set(DISCONNECTED_PAGE_TEXT if not self.can_send_page() else "屏幕刷新中，稍等…")
+            return
+        if page == "todo" and self._todo_dirty:
+            try:
+                frames, img = todo_page.push_frames(self.todo_items, refresh=False)
+            except ValueError:
+                self.page_status_var.set(page_error_text("too_big"))
+                return
+            except Exception as e:  # noqa: BLE001
+                self.page_status_var.set(f"渲染失败：{type(e).__name__}: {e}")
+                return
+            self._show_todo_image(img, f"{_hhmm_ts()} 待办页，已交给板子（{len(frames)} 条消息）")
+            self._todo_busy = True
+            self._push_page = page
+            self.page_status_var.set("推送待办图和页面…")
+            self.send_command("todo", [*frames, todo_page.page_msg(page), todo_page.refresh_now_msg()], 8.0)
+            self._update_page_ui()
+            return
+        if self._send_ui_command("page", [todo_page.page_msg(page), todo_page.refresh_now_msg()], 8.0,
+                                 f"推送「{PAGE_CN[page]}」到屏幕…"):
+            self._push_page = page
+
+    def _page_pushed(self, page: str) -> None:
+        """命令成功：这一页就是屏幕当前的页面，保存到 config。"""
         self.page = page
         self._save(page=page)
-        if page != "todo":
-            self._unpin_todo_preview()
-        self._send_ui_command("page", [todo_page.page_msg(page), todo_page.refresh_now_msg()], 8.0,
-                              f"切换到「{PAGE_CN[page]}」并刷新屏幕…")
+        self.page_board_var.set(f"屏幕当前：{PAGE_CN[page]}")
 
     def refresh_now(self) -> None:
         self._send_ui_command("refresh", [todo_page.refresh_now_msg()], 5.0, "已请求立即刷新屏幕…")
 
+    def _on_ctrl_r(self, _event=None) -> str:
+        if self._controls_free():
+            self.refresh_now()
+        return "break"
+
+    def _begin_refresh(self, src: str) -> None:
+        """命令成功后：固件没有「开始刷新」事件，自己进入「刷新中」，等 refreshed 或超时。"""
+        self.refreshing = True
+        self._refresh_src = src
+        if self._refresh_job is not None:
+            self.root.after_cancel(self._refresh_job)
+        self._refresh_job = self.root.after(REFRESH_TIMEOUT_MS, lambda: self._end_refresh(None))
+        self._set_refresh_text(REFRESHING_TEXT)
+        self._update_page_ui()
+
+    def _end_refresh(self, when: datetime | None) -> None:
+        if not self.refreshing:
+            return
+        self.refreshing = False
+        if self._refresh_job is not None:
+            self.root.after_cancel(self._refresh_job)
+            self._refresh_job = None
+        self._set_refresh_text(f"屏幕已刷新 {_hhmm_ts(when)}" if when else
+                               "没有收到刷新完成的回复（屏幕可能已经刷新，看一眼确认）")
+        self._update_page_ui()
+
+    def _set_refresh_text(self, text: str) -> None:
+        if self._refresh_src == "todo":
+            self.todo_status_var.set(text)
+        self.page_status_var.set(text)
+
     def _on_ui_cmd(self, tag: str, res: dict) -> None:
+        pushed = None
+        if tag in ("page", "todo"):
+            pushed, self._push_page = self._push_page, None
         if tag == "todo":
             self._todo_busy = False
             if res.get("ok"):
-                self.todo_status_var.set(f"{datetime.now().strftime('%H:%M:%S')} 已推送，屏幕马上刷新")
+                self._todo_dirty = False
+                if pushed:
+                    self._page_pushed(pushed)
+                self._begin_refresh("todo")
             else:
                 self.todo_status_var.set(page_error_text(res.get("err", "")))
+                if pushed:
+                    self.page_status_var.set(page_error_text(res.get("err", "")))
+                self.todo_preview_note_var.set("没有送达：屏幕仍是旧内容")
                 log.warning("推送待办失败：%s", res.get("err") or "未知")
-            self._update_page_ui()
+                self._update_page_ui()
             return
         if res.get("ok"):
-            self.page_status_var.set(
-                f"{datetime.now().strftime('%H:%M:%S')} " + ("已切换，屏幕马上刷新" if tag == "page" else "已请求刷新"))
+            if tag == "page" and pushed:
+                self._page_pushed(pushed)
+            self._begin_refresh(tag)
         else:
             self.page_status_var.set(page_error_text(res.get("err", "")))
             log.info("%s 命令没有成功：%s", tag, res.get("err") or "未知")
+            self._update_page_ui()
 
     # 待办编辑
     def _refresh_todo_tree(self, select: int | None = None) -> None:
@@ -1934,22 +2205,47 @@ class App:
         if select is not None and 0 <= select < len(self.todo_items):
             t.selection_set(str(select))
             t.see(str(select))
+        if self.todo_items:
+            self.todo_empty.place_forget()
+        else:
+            self.todo_empty.place(relx=0.5, rely=0.5, anchor="center")
         self._on_todo_select()
 
     def _selected_todo(self) -> int | None:
         sel = self.todo_tree.selection()
         return int(sel[0]) if sel else None
 
+    def _update_todo_mode(self) -> None:
+        i = self._selected_todo()
+        full = len(self.todo_items) >= todo_page.ITEMS_MAX
+        if i is not None:
+            self.todo_mode_var.set(f"正在编辑第 {i + 1} 条：Enter 保存修改，Esc 取消（回到新增）")
+        elif full:
+            self.todo_mode_var.set(f"已有 {todo_page.ITEMS_MAX} 条（最多 {todo_page.ITEMS_MAX} 条），删掉一些才能再添加")
+        else:
+            self.todo_mode_var.set("新增事项：输入内容后按 Enter 添加；选中一行可修改（双击或 Enter 编辑，Delete 删除）")
+        self.todo_update_btn.configure(state="normal" if i is not None else "disabled")
+        self.todo_add_btn.configure(state="disabled" if full else "normal")
+
     def _on_todo_select(self) -> None:
         i = self._selected_todo()
         if i is None or i >= len(self.todo_items):
             self.todo_done_var.set(False)
             self.todo_imp_var.set(False)
-            return
-        it = self.todo_items[i]
-        self.todo_text_var.set(it["text"])
-        self.todo_done_var.set(it["done"])
-        self.todo_imp_var.set(it["important"])
+        else:
+            it = self.todo_items[i]
+            self.todo_text_var.set(it["text"])
+            self.todo_done_var.set(it["done"])
+            self.todo_imp_var.set(it["important"])
+        self._update_todo_mode()
+
+    def _on_todo_double(self, event) -> None:
+        row = self.todo_tree.identify_row(event.y)
+        if row:
+            self.todo_tree.selection_set(row)
+            self.todo_entry.focus_set()
+            self.todo_entry.selection_range(0, "end")
+            self.todo_entry.icursor("end")
 
     def _save_todo(self, select: int | None = None) -> None:
         conf = todo_page.todo_config(self.todo_items)
@@ -1957,15 +2253,36 @@ class App:
         self.cfg["v2"] = v2 = dict(v2) if isinstance(v2, dict) else {}
         v2["todo"] = conf
         self._save(todo=conf)
+        self._todo_dirty = True
+        self._todo_view_ppm = None
         self._refresh_todo_tree(select)
+        if self.view_page == "todo":
+            self._show_todo_view()
+
+    def todo_commit(self) -> None:
+        """输入框里按 Enter：选中了一行 = 保存修改，否则 = 添加。"""
+        if self._selected_todo() is not None:
+            self.todo_update()
+        else:
+            self.todo_add()
+
+    def todo_cancel_edit(self) -> None:
+        self.todo_tree.selection_remove(*self.todo_tree.selection())
+        self.todo_text_var.set("")
+        self._on_todo_select()
 
     def todo_add(self) -> None:
         text = todo_page.clean_text(self.todo_text_var.get())
-        if not text or len(self.todo_items) >= todo_page.ITEMS_MAX:
+        if len(self.todo_items) >= todo_page.ITEMS_MAX:
+            self.todo_status_var.set(f"最多 {todo_page.ITEMS_MAX} 条，先删掉一些")
+            return
+        if not text:
             return
         self.todo_items.append({"text": text, "done": False, "important": False})
-        self._save_todo(len(self.todo_items) - 1)
+        self._save_todo(None)                              # 不选中新行：下一次 Enter 还是添加
+        self.todo_tree.see(str(len(self.todo_items) - 1))
         self.todo_text_var.set("")
+        self.todo_status_var.set("")
         self.todo_entry.focus_set()
 
     def todo_update(self) -> None:
@@ -1974,7 +2291,9 @@ class App:
         if i is None or not text:
             return
         self.todo_items[i]["text"] = text
-        self._save_todo(i)
+        self._save_todo(None)
+        self.todo_text_var.set("")
+        self.todo_entry.focus_set()
 
     def todo_delete(self) -> None:
         i = self._selected_todo()
@@ -2001,23 +2320,17 @@ class App:
         self.todo_items[i]["important"] = bool(self.todo_imp_var.get())
         self._save_todo(i)
 
-    # 待办预览 / 推送
+    # 待办预览（缩略图在待办标签里，不占主预览）/ 推送
     def _show_todo_image(self, img, note: str) -> None:
         self.todo_ppm = todo_page.to_ppm(img)
-        self._todo_shown = True
-        self.preview_ppm = self.todo_ppm
-        self._show_preview_image()
-        self.preview_note_var.set(note)
-        self.data_tabs.select(0)
-
-    def _unpin_todo_preview(self) -> None:
-        if not self._todo_shown:
-            return
-        self._todo_shown = False
-        if self.dash_ppm is not None:
-            self.preview_ppm = self.dash_ppm
-            self._show_preview_image()
-        self._start_preview()
+        try:
+            from PIL import Image
+            thumb = todo_page.to_ppm(img.convert("RGB").resize((THUMB_W, THUMB_H), Image.LANCZOS))
+            self._todo_thumb = self.tk.PhotoImage(master=self.root, data=thumb, format="ppm")
+            self.todo_thumb.configure(image=self._todo_thumb, text="")
+        except Exception:  # noqa: BLE001 - 缩略图失败不影响推送
+            pass
+        self.todo_preview_note_var.set(note)
 
     def preview_todo(self) -> None:
         try:
@@ -2025,11 +2338,12 @@ class App:
         except Exception as e:  # noqa: BLE001 - 字体 / Pillow 出问题只提示
             self.todo_status_var.set(f"渲染失败：{type(e).__name__}: {e}")
             return
-        self._show_todo_image(todo_page.to_rgb(black, red), f"{_hhmm_ts()} 待办页预览（还没有发送）")
+        self._show_todo_image(todo_page.to_rgb(black, red), f"{_hhmm_ts()} 待办页预览（还没有推送）")
 
     def push_todo(self) -> None:
-        if not self.can_send_page():
-            self.todo_status_var.set("还没有连上板子（v2 固件）")
+        if not self._controls_free():
+            self.todo_status_var.set(DISCONNECTED_PAGE_TEXT.replace("推送到屏幕", "推送待办")
+                                     if not self.can_send_page() else "屏幕刷新中，稍等…")
             return
         try:
             frames, img = todo_page.push_frames(self.todo_items)
@@ -2050,6 +2364,7 @@ class App:
             log.info("未连接，无可重发的内容")
             return
         self.worker.request_reset()
+        log.info("下一轮会重新推送全部数据")
 
     # -- 轮询 --------------------------------------------------------------
     def _poll(self) -> None:
@@ -2069,28 +2384,33 @@ class App:
                 ev = self.events.get_nowait()
             except queue.Empty:
                 break
-            if ev[0] == "status":
+            kind = ev[0]
+            if kind == "status":
                 self._set_status(ev[1], ev[2])
-            elif ev[0] == "msg":
+                if self.worker is not None:
+                    self._conn_error = ev[1] == "error"
+                    self._lock_inputs(not self._conn_error)      # 重试连接时输入框保持可改
+                    self._update_conn_hint()
+            elif kind == "msg":
                 self.msgs[ev[1]] = ev[2]
                 self.push_var.set("上次推送 " + _hhmm_ts(ev[3]))
                 changed = True
-            elif ev[0] == "link":
+            elif kind == "link":
                 self.link_info = (ev[1], ev[2])
                 self._schedule_preview()          # 在线 / 离线图标跟着变
                 if ev[1] is None:
                     self.wifi_status, self.wifi_note = None, ""
                 elif self.link_info == ("tcp", "v2") and not self.cfg.get("ota_token") and not self._pair_hint_shown:
                     self._pair_hint_shown = True
-                    log.info("还没和板子配对：用 USB 线连一次上位机后，就能通过 WiFi 升级固件")
+                    log.info("还没和板子配对：用 USB 线连一次上位机后，就能通过 Wi-Fi 升级固件")
                 self._update_wifi_ui()
-            elif ev[0] == "wifi":
+            elif kind == "wifi":
                 if ev[1] == "status":
                     self.wifi_status, self.wifi_note = ev[2], ""
                     self._update_wifi_ui()
                 if self.wifi_dialog is not None:
                     self.wifi_dialog.handle(ev)
-            elif ev[0] == "cmd":
+            elif kind == "cmd":
                 if ev[1] == "auto_status":
                     self._on_auto_status(ev[2])
                 elif ev[1] == "auto_pair":
@@ -2099,40 +2419,62 @@ class App:
                     self._on_ui_cmd(ev[1], ev[2])
                 elif self.wifi_dialog is not None:
                     self.wifi_dialog.handle(ev)
-            elif ev[0] == "fault":
+            elif kind == "fault":
                 self.display_fault = ev[1]
                 self._update_screen_ui()
-            elif ev[0] == "refreshed":
+            elif kind == "refreshed":
                 self.last_refresh = ev[1]
                 self._update_screen_ui()
-            elif ev[0] == "fw":
+                self._end_refresh(ev[1])
+            elif kind == "silent":
+                self.silent, self.silent_age = bool(ev[1]), ev[2]
+                self._render_status()
+            elif kind == "reboot":
+                log.info("板子刚重启过")
+                self.last_refresh = None
+                self._update_screen_ui()
+            elif kind == "port":
+                self._on_port_followed(ev[1])
+            elif kind == "todo_auto":
+                if ev[1].get("ok"):
+                    self.todo_status_var.set(f"{_hhmm_ts()} 日期变了，已自动重新推送待办")
+            elif kind == "fw":
                 self.fw_version = ev[1]
+                self.fw_var.set("固件：" + (ev[1] or "—"))
                 if ev[1]:
                     log.info("板子固件版本 %s", ev[1])
-            elif ev[0] == "ota":
+            elif kind == "ota":
                 self._on_ota(ev)
-            elif ev[0] == "tray":
+            elif kind == "tray":
                 if ev[1] == "show":
                     self.show_window()
                 elif ev[1] == "quit":
-                    self.on_close()
-                    return
-            elif ev[0] == "preview":
+                    if self.request_quit():
+                        return
+            elif kind == "preview":
                 self._on_preview(ev[1], ev[2])
-            elif ev[0] == "geo":
+            elif kind == "wxpreview":
+                self._on_wx_preview(ev[1], ev[2])
+            elif kind == "geo":
                 self._on_geo(ev[1], ev[2], ev[3])
-            elif ev[0] == "wx":
+            elif kind == "wx":
                 self._on_wx(ev[1], ev[2])
-            elif ev[0] == "found":
+            elif kind == "found":
                 self._on_found(ev[1])
-            elif ev[0] == "found_error":
+            elif kind == "found_error":
                 self._on_found(None, ev[1])
-            elif ev[0] == "done":
+            elif kind == "done":
                 self.worker = None
                 self.link_info, self.wifi_status, self.wifi_note = (None, None), None, ""
                 self.display_fault = self.last_refresh = self.fw_version = None
+                self.silent, self.silent_age, self._conn_error = False, None, False
                 self.ota_running = False
+                self._show_ota_bar(None)
                 self._todo_busy = False
+                self.refreshing = False
+                if self._refresh_job is not None:
+                    self.root.after_cancel(self._refresh_job)
+                    self._refresh_job = None
                 self.wx_status_var.set("")
                 self.conn_btn.configure(state="normal", text="连接")
                 self._lock_inputs(False)
@@ -2144,13 +2486,20 @@ class App:
         if changed:
             self._render_summary()
 
+    def _on_port_followed(self, device: str) -> None:
+        """工作线程发现串口号变了、改用了另一个：显示跟着变（选「自动」时不动）。"""
+        if self.transport() != "serial" or self.selected_port() is None or not device:
+            return
+        text = next((t for t, d in self._port_map.items() if d == device), device)
+        self.port_var.set(text)
+
     def _on_auto_status(self, res: dict) -> None:
         """连上 USB 后自动问的一次 wifi_status 的结果。"""
         if res.get("ok"):
             if res.get("status"):
                 self.wifi_status, self.wifi_note = res["status"], ""
         elif any(k in res.get("err", "") for k in ("unknown", "bad_type", "unsupported")):
-            self.wifi_note = "固件不支持 WiFi（需 1.3.0 以上）"
+            self.wifi_note = "固件不支持 Wi-Fi（需 1.3.0 以上）"
         elif res.get("err") not in ("stopped", "not_connected"):
             self.wifi_note = f"读取失败（{cmd_error_text(res.get('err', ''))}）"
         self._update_wifi_ui()
@@ -2196,38 +2545,106 @@ class App:
         """板子算在线 = 上位机正连着它推 v2。断开后板子过一会儿会画离线图标，预览直接画出那个样子。"""
         return self.link_info[1] == "v2"
 
+    def _dash_view(self) -> bool:
+        return self.view_page in ("auto", "dash")
+
+    def _shown_ppm(self) -> bytes | None:
+        """屏幕预览标签现在该显示的那张图（1×）：自动 / 仪表盘 = 实时仪表盘，待办 = 待办页，天气 = 天气页。"""
+        if self.view_page == "todo":
+            return self._todo_view_ppm
+        if self.view_page == "weather":
+            return self.wx_ppm
+        return self.preview_ppm
+
     def _start_preview(self) -> None:
         self._preview_job = None
         if self._in_tray:
             return                         # 藏在托盘时不跑渲染器；msgs 照常更新，show_window 时补渲染
+        dash = self._dash_view()
         if self.preview is None:
-            self._show_placeholder(RENDER_MISSING_TEXT)
-            self.preview_note_var.set("")
+            if dash:
+                self._show_placeholder(RENDER_MISSING_TEXT)
+                self.preview_note_var.set("")
         elif not self.msgs:
-            self._show_placeholder("还没有推送过数据。\n连上板子后，这里显示屏幕将要画出的内容。")
-            self.preview_note_var.set(self.renderer_note)
+            if dash:
+                self._show_placeholder("还没有推送过数据。\n连上板子后，这里显示屏幕将要画出的内容。")
+                self.preview_note_var.set(self.renderer_note)
         else:
-            self.preview.submit(preview_input(self.msgs), self.preview_online())
+            self.preview.submit(preview_input(self.msgs), self.preview_online())   # 看别的页时也照常渲染，切回来就是新的
 
     def _on_preview(self, ppm: bytes | None, note: str) -> None:
+        dash = self._dash_view()
         if ppm is None:                    # 渲染失败：旧图（如果有）留着，提示换成原因
             log.warning("屏幕预览：%s", note)
-            if self.preview_ppm is None:
-                self._show_placeholder("预览渲染失败，原因见下方")
-            self.preview_note_var.set(note)
-            return
-        self.dash_ppm = ppm
-        if self._todo_shown:               # 待办页占着预览区（切回自动 / 仪表盘 / 天气时释放）
+            self._dash_note = note
+            if dash:
+                if self.preview_ppm is None:
+                    self._show_placeholder("预览渲染失败，原因见下方")
+                self.preview_note_var.set(note)
             return
         self.preview_ppm = ppm
-        self._show_preview_image()
         bits = [note or f"{_hhmm_ts()} 按固件绘图代码渲染" + ("" if self.preview_online() else "（板子离线时的样子）")]
         if self.renderer_note:
             bits.append(self.renderer_note)
-        self.preview_note_var.set("；".join(bits))
+        self._dash_note = "；".join(bits)
+        if dash:
+            self._show_preview_image()
+            self.preview_note_var.set(self._dash_note)
+
+    def _show_view(self) -> None:
+        """按 view_page 刷新屏幕预览标签（点单选框 / 改了待办 / 换了城市时）。"""
+        v = self.view_page
+        if v == "todo":
+            self._show_todo_view()
+        elif v == "weather":
+            self._show_weather_view()
+        elif self.preview_ppm is not None:
+            self._show_preview_image()
+            self.preview_note_var.set(self._dash_note)
+        else:
+            self._start_preview()
+
+    def _show_todo_view(self) -> None:
+        if self._todo_view_ppm is None:
+            try:
+                black, red = todo_page.render_todo(self.todo_items)
+                self._todo_view_ppm = todo_page.to_ppm(todo_page.to_rgb(black, red))
+            except Exception as e:  # noqa: BLE001 - 字体 / Pillow 出问题只提示
+                self._show_placeholder(f"待办页渲染失败：{type(e).__name__}: {e}")
+                self.preview_note_var.set("")
+                return
+        self._show_preview_image()
+        self.preview_note_var.set(f"{_hhmm_ts()} 待办页，按现在的待办渲染")
+
+    def _show_weather_view(self) -> None:
+        if self.wx_ppm is not None:
+            self._show_preview_image()
+            self.preview_note_var.set(self.wx_note)
+        else:
+            self._show_placeholder("正在拉取天气…")
+            self.preview_note_var.set("")
+        self.wx_previewer.request(self.wx)             # 10 分钟内同一座城市用缓存，不会重复联网
+
+    def _on_wx_preview(self, ppm: bytes | None, note: str) -> None:
+        self.wx_ppm = ppm
+        if ppm is not None:
+            self.wx_note = f"{_hhmm_ts()} 天气页，按固件绘图代码渲染（数据来自 Open-Meteo）"
+            if self.renderer_note:
+                self.wx_note += "；" + self.renderer_note
+        else:
+            self.wx_note, self.wx_text = "", note
+            if "没有设置城市" not in note:
+                log.warning("天气预览：%s", note)
+        if self.view_page == "weather":
+            if ppm is not None:
+                self._show_preview_image()
+                self.preview_note_var.set(self.wx_note)
+            else:
+                self._show_placeholder(note)
+                self.preview_note_var.set("")
 
     def _show_preview_image(self) -> None:
-        img = self.tk.PhotoImage(master=self.root, data=self.preview_ppm, format="ppm")
+        img = self.tk.PhotoImage(master=self.root, data=self._shown_ppm(), format="ppm")
         if self.preview_scale > 1:
             img = img.zoom(self.preview_scale)
         self._preview_img = img
@@ -2237,7 +2654,7 @@ class App:
         """还没有图时：和屏幕一样大的浅色底 + 一段说明文字。"""
         w, h = 400 * self.preview_scale, 300 * self.preview_scale
         img = self.tk.PhotoImage(master=self.root, width=w, height=h)
-        img.put("#f4f4f1", to=(0, 0, w, h))
+        img.put(PAPER, to=(0, 0, w, h))
         self._preview_img = img
         self.preview_label.configure(image=img, text=text, wraplength=w - 40)
 
@@ -2248,10 +2665,14 @@ class App:
         self.preview_scale = scale
         self.cfg["preview_scale"] = scale
         self._save_top(preview_scale=scale)
-        if self.preview_ppm is not None:
+        if self._shown_ppm() is not None:
             self._show_preview_image()
-        else:
+        elif self._dash_view():
             self._start_preview()
+        elif self.view_page == "weather":
+            self._show_placeholder(self.wx_text or "正在拉取天气…")
+        else:
+            self._show_todo_view()
         self._fit_window()
 
     def _fit_window(self) -> None:
@@ -2278,22 +2699,72 @@ class App:
         self.root.focus_force()
 
     def on_window_close(self) -> None:
-        """窗口的 ×：有托盘就收进托盘（连接和推送照常），没有托盘就退出。"""
+        """窗口的 ×：有托盘就收进托盘（连接和推送照常，升级也照常），没有托盘就退出。"""
         if self.tray is None:
-            self.on_close()
+            self.request_quit()
             return
-        self.root.withdraw()
-        self._in_tray = True
         if not self._tray_hint_shown:
             self._tray_hint_shown = True
-            self.tray.notify("还在托盘里运行，继续给屏幕推送。右键托盘图标可以退出。")
+            if not self.cfg.get("tray_note_off"):
+                self._show_tray_note()
+        self.root.withdraw()
+        self._in_tray = True
+
+    def _build_tray_note(self):
+        """一次性提示窗（还没 grab / 显示）-> (Toplevel, 「不再提示」变量, 确定按钮)。"""
+        tk, ttk, S = self.tk, self.ttk, self.S
+        top = tk.Toplevel(self.root)
+        top.title(TRAY_TITLE)
+        top.transient(self.root)
+        top.resizable(False, False)
+        outer = ttk.Frame(top, padding=S(16))
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="已收进托盘", style="Status.TLabel").pack(anchor="w")
+        ttk.Label(outer, wraplength=S(340), justify="left",
+                  text="窗口关了，但上位机还在托盘里运行，继续给屏幕推送。\n"
+                       "点托盘图标可以再打开窗口；右键托盘图标选「退出」才会真正退出。"
+                  ).pack(anchor="w", pady=(S(6), S(10)))
+        dont = tk.BooleanVar(value=False)
+        ttk.Checkbutton(outer, text="不再提示", variable=dont).pack(anchor="w")
+        ok = ttk.Button(outer, text="知道了", command=top.destroy)
+        ok.pack(anchor="e", pady=(S(10), 0))
+        top.bind("<Return>", lambda _e: top.destroy())
+        top.bind("<Escape>", lambda _e: top.destroy())
+        return top, dont, ok
+
+    def _tray_note_dialog(self) -> bool:
+        """弹出一次性提示，返回有没有勾「不再提示」。"""
+        top, dont, ok = self._build_tray_note()
+        center_over(top, self.root)
+        try:
+            top.grab_set()
+        except self.tk.TclError:
+            pass
+        ok.focus_set()
+        self.root.wait_window(top)
+        return bool(dont.get())
+
+    def _show_tray_note(self) -> None:
+        if self._tray_note_dialog():
+            self.cfg["tray_note_off"] = True
+            self._save_top(tray_note_off=True)
+
+    def request_quit(self) -> bool:
+        """真正退出前的确认：升级固件期间先问一句。返回 True = 已退出。"""
+        if self.ota_running:
+            self.show_window()
+            if not self.ask_yes_no("正在升级固件", "固件还在写入板子，现在退出会中断升级"
+                                   "（板子仍是旧固件，不会变砖）。\n\n仍要退出吗？"):
+                return False
+        self.on_close()
+        return True
 
     def on_close(self) -> None:
         self._closing = True
-        for job in (self._spin_job, self._preview_job):
+        for job in (self._spin_job, self._preview_job, self._refresh_job):
             if job is not None:
                 self.root.after_cancel(job)
-        self._spin_job = self._preview_job = None
+        self._spin_job = self._preview_job = self._refresh_job = None
         if self._poll_job is not None:
             self.root.after_cancel(self._poll_job)
             self._poll_job = None
@@ -2323,17 +2794,14 @@ def main(argv: list[str] | None = None) -> int:
             messagebox.showinfo(TRAY_TITLE, "上位机已经在运行了，请点任务栏托盘里的图标打开窗口。", parent=r)
             r.destroy()
         return 0
-    try:  # 高分屏下不糊
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:  # noqa: BLE001 - 非 Windows 或旧系统
-        pass
+    enable_dpi_awareness()     # 必须在创建 Tk 之前
     root = tk.Tk()
+    apply_tk_scaling(root)
     autostart = None
     if sys.platform == "win32":
         autostart = RegistryAutostart()
     app = App(root, tray_factory=Tray, autostart=autostart, start_hidden=args.tray)
-    root.after(300, app.auto_connect)  # 打开即按保存的方式（串口 / WiFi）自动连接
+    root.after(300, app.auto_connect)  # 打开即按保存的方式（串口 / Wi-Fi）自动连接
     root.mainloop()
     return 0
 

@@ -5,7 +5,10 @@
 
 #include <Arduino.h>
 
+#include <esp_system.h>
+
 #include "config.h"
+#include "fault_recovery.h"
 #include "model.h"
 #include "protocol.h"
 #include "refresh_policy.h"
@@ -31,6 +34,12 @@ static char faultLine[160];  // last "DIAG epd fault ..." line, replayed to each
 static const char STOPPED_LINE[] = "DIAG display stopped (driver fault, see DIAG epd fault); reboot to retry";
 static uint32_t rebootAtMs = 0;  // != 0: a new firmware was written, restart at this millis()
 static char fwLine[64];          // "DIAG fw version=... test_pattern=N", also sent to each TCP client
+
+// Display fault recovery (fault_recovery.h): the count of fault reboots in a row survives a software reset.
+static faultrec::Rtc faultRtc RTC_NOINIT_ATTR;
+static uint32_t faultBoots = 0;     // fault reboots that led to this boot (0 = normal boot)
+static uint32_t faultSinceMs = 0;   // millis() when the fault was first seen, 0 = none
+static char recoveryLine[96];       // last "DIAG recovery ..." line, also sent to each TCP client
 
 // Diagnostic line: USB serial always, and the TCP client if one is connected
 // (a board on a charger has no USB host, so faults must reach the WiFi host too).
@@ -142,7 +151,11 @@ static void runImg(const HandleResult& r, Print& out) {
     default: {  // CMD_IMG_END
       uint32_t size = imgRx.size, crc = imgRx.crc;
       err = imgRx.end();
-      if (!err && !todostore::save(imgBuf, size, crc)) err = "flash_write";
+      // The host re-sends the page it already pushed (e.g. after a reconnect): same size + crc = same image,
+      // skip the 12 KB flash erase + write.
+      if (!err && !imgrx::sameAsStored(todostore::has(), todostore::size(), todostore::crc(), size, crc) &&
+          !todostore::save(imgBuf, size, crc))
+        err = "flash_write";
       if (!imgRx.active) {
         free(imgBuf);
         imgBuf = nullptr;
@@ -187,7 +200,10 @@ static void runWxCfg(const HandleResult& r, Print& out) {
       return;
     }
     bool moved = c.hasLoc != old.hasLoc || (c.hasLoc && (c.lat != old.lat || c.lon != old.lon || strcmp(c.place, old.place) != 0));
-    if (moved) wxFetch = wxp::Fetch();  // data of the old place is useless
+    if (moved) {
+      wxFetch = wxp::Fetch();  // data of the old place is useless
+      wxErr[0] = '\0';         // and so is the reason the old place failed
+    }
   }
   out.println("OK");
 }
@@ -204,13 +220,25 @@ static void runWxStatus(Print& out) {
   out.println("OK");
 }
 
+static uint32_t wxViewGen = 0;            // +1 whenever wxData is replaced
+static bool wxPlaceholderOnPanel = false; // the forced weather page last drawn was the "no data yet" placeholder
+
+// A running OTA / TODO-image transfer owns the connection (and the heap): no new TCP client may take over
+// (net.cpp) and no weather fetch (TLS needs ~40 KB) starts meanwhile.
+static bool transferActive() { return ota::active() || imgRx.active; }
+
 // Loop only. Decides the mode, runs the fetch task and keeps view.weather / view.wx current.
-static void wxService(uint32_t now) {
+static void wxServiceInner(uint32_t now) {
   const wxp::Cfg& c = settings::wxCfg();
   bool wifiUp = net::state() == net::WST_CONNECTED;
   const pagep::Mode pm = settings::pageMode();
   // The offline rules only run in auto; a forced page is not "offline weather".
   wxWanted = pm == pagep::PG_AUTO && wxp::wantWeather(c, wxWanted, lastMsgMs, now, wifiUp, OFFLINE_TIMEOUT_MS);
+
+  if (pm != pagep::PG_WEATHER) wxPlaceholderOnPanel = false;
+  // A fetch task that hangs (TLS / DNS stuck beyond its own timeouts) is reported as failed after 90 s so the
+  // normal retry gap applies; a new fetch starts only once the old task has really ended (wxnet::start()).
+  if (wxnet::watchdog(now)) diag("DIAG wx fetch watchdog: task over 90 s, given up");
 
   bool ok;
   wxb::WeatherB fresh;
@@ -221,24 +249,30 @@ static void wxService(uint32_t now) {
       wxFetch.everTried = false;  // the place changed while fetching: ask again for the new one
     } else if (ok) {
       wxData = fresh;
+      wxViewGen++;
       wxFetch.haveData = true;
       wxFetch.okMs = now;
       wxFetch.lastFailed = false;
       wxErr[0] = '\0';
-      char line[64];
-      snprintf(line, sizeof(line), "DIAG wx fetch ok %s", wxData.updated_at);
+      // The forced weather page was drawn as a placeholder while this fetch ran: show the data right away
+      // (once, like refresh_now) instead of after the 180 s gap.
+      if (pagep::bypassAfterFetch(pm, wxPlaceholderOnPanel, true)) sched.refreshNow = true;
+      wxPlaceholderOnPanel = false;
+      char line[80];
+      snprintf(line, sizeof(line), "DIAG wx fetch ok %s stack_free=%lu", wxData.updated_at,
+               (unsigned long)wxnet::stackFreeBytes());
       diag(line);
     } else {
       wxFetch.lastFailed = true;
       strlcpy(wxErr, err, sizeof(wxErr));
-      char line[64];
-      snprintf(line, sizeof(line), "DIAG wx fetch fail %s", err);
+      char line[80];
+      snprintf(line, sizeof(line), "DIAG wx fetch fail %s stack_free=%lu", err, (unsigned long)wxnet::stackFreeBytes());
       diag(line);
     }
   }
   bool fetchNeeded = pm == pagep::PG_WEATHER ? pagep::forcedFetchDue(wxFetch, now)
                                              : (wxWanted && wxp::fetchDue(wxFetch, now));
-  if (fetchNeeded && c.hasLoc && wifiUp && !wxnet::busy() && !ui::faulted()) {
+  if (fetchNeeded && c.hasLoc && wifiUp && !wxnet::busy() && !ui::faulted() && !transferActive()) {
     if (wxnet::start(c.lat, c.lon, c.place)) {
       wxReqLat = c.lat;
       wxReqLon = c.lon;
@@ -284,13 +318,38 @@ static void wxService(uint32_t now) {
   view.wx.status = !wifiUp ? wxb::WX_NO_WIFI : (wxFetch.lastFailed || !wxp::dataFresh(wxFetch, now)) ? wxb::WX_STALE : wxb::WX_OK;
 }
 
+// Wrapper: wxServiceInner() assigns view fields on every pass; tell the scheduler when something it sees changed
+// (it does not recompute the signature on every pass, see RefreshScheduler::sigRecheckMs).
+static void wxService(uint32_t now) {
+  const bool w0 = view.weather, t0 = view.todo;
+  const uint32_t c0 = view.todoCrc, g0 = wxViewGen;
+  const int s0 = (int)view.wx.status;
+  wxServiceInner(now);
+  if (w0 != view.weather || t0 != view.todo || c0 != view.todoCrc || g0 != wxViewGen || s0 != (int)view.wx.status)
+    sched.markDirty();
+}
+
 // A firmware written over WiFi stays "pending verify" until the host can
-// reach it again (TCP client) or a valid message arrives; see ota.h.
+// reach it again (TCP client) or a valid message arrives; see ota.h. Done once it is confirmed or there is
+// nothing to confirm; if confirming fails (flash / state read error) it is tried again at the next message.
 static void confirmFirmware() {
-  static bool done = false;
+  static bool done = false, failedReported = false;
   if (done) return;
-  done = true;
-  if (ota::confirm()) diag("DIAG ota confirmed (new firmware kept)");
+  switch (ota::confirm()) {
+    case ota::CONFIRM_OK:
+      done = true;
+      diag("DIAG ota confirmed (new firmware kept)");
+      break;
+    case ota::CONFIRM_NOT_PENDING:
+      done = true;
+      break;
+    default:
+      if (!failedReported) {
+        failedReported = true;
+        diag("DIAG ota confirm failed, will retry");
+      }
+      break;
+  }
 }
 
 // Same length and every byte equal, without stopping at the first difference.
@@ -404,6 +463,7 @@ static void runCommand(Transport t, const HandleResult& r, Print& out) {
 static void handleInput(Transport t, const char* line, size_t len, bool tooLong) {
   HandleResult r = tooLong ? tooLongResult() : handleLine(view, line, len);
   if (r.blank) return;
+  sched.markDirty();  // handleLine may have changed the view
   Print& out = sinkFor(t);
   if (!r.ok) {
     out.print("ERR ");
@@ -470,6 +530,7 @@ static void onTcpLine(const char* line, size_t len, bool tooLong) { handleInput(
 static void onTcpClient() {
   confirmFirmware();
   net::client().println(fwLine);
+  if (recoveryLine[0]) net::client().println(recoveryLine);
   if (!ui::faulted()) return;
   if (faultLine[0]) net::client().println(faultLine);
   net::client().println(STOPPED_LINE);
@@ -522,8 +583,12 @@ static void pollResetButton() {
 
 // Everything that must keep running while the panel refreshes (~23 s): serial
 // replies, WiFi / TCP / UDP service, the reset button. Also the display busy
-// callback. NVS writes are NOT done here (loop only); the one blocking call
-// that can arrive here is a USB wifi_scan (2-4 s).
+// callback. The periodic snapshot flush (settings::service) is loop-only, but
+// commands that arrive here do write flash like anywhere else: wx_cfg / page /
+// wifi_set (NVS), img_end (erase + write of the TODO partition, tens of ms) and
+// reset_settings; the panel does not mind (the bit-banged SPI has no timing
+// to keep). The one long blocking call that can arrive here is a USB wifi_scan
+// (2-4 s).
 static void pollAll() {
   pollSerial();
 #if ENABLE_WIFI
@@ -539,9 +604,38 @@ static void pollAll() {
 static void renderSnapshot(const ViewState& snap, RefreshKind kind) { ui::render(snap, kind == REFRESH_FULL); }
 static uint32_t clockMs() { return millis(); }
 
+// A driver fault stops the display until reboot; see fault_recovery.h. Announce the plan once, reboot when it is due.
+static void faultRecovery(uint32_t now) {
+  if (!faultSinceMs) {
+    faultSinceMs = now ? now : 1;
+    if (faultBoots < FAULT_MAX_BOOTS)
+      snprintf(recoveryLine, sizeof(recoveryLine), "DIAG recovery: auto reboot in %lu s (fault reboot %lu of %d)",
+               (unsigned long)(FAULT_REBOOT_AFTER_MS / 1000UL), (unsigned long)(faultBoots + 1), FAULT_MAX_BOOTS);
+    else
+      snprintf(recoveryLine, sizeof(recoveryLine), "DIAG recovery: off, %lu fault reboots in a row; power-cycle the board",
+               (unsigned long)faultBoots);
+    diag(recoveryLine);
+  }
+#if ENABLE_WIFI
+  if (transferActive() || rebootAtMs) return;  // never cut an upgrade / image transfer short
+#endif
+  if (!faultrec::rebootDue(faultSinceMs, now, faultBoots)) return;
+  diag("DIAG recovery: rebooting now");
+  faultrec::noteReboot(faultRtc, faultBoots);
+#if ENABLE_WIFI
+  net::dropClient();
+#endif
+  delay(100);  // let the DIAG line out
+  ESP.restart();
+}
+
 static void refreshIfNeeded() {
   uint32_t now = millis();
-  view.online = isOnline(lastMsgMs, now, OFFLINE_TIMEOUT_MS);
+  bool online = isOnline(lastMsgMs, now, OFFLINE_TIMEOUT_MS);
+  if (online != view.online) {
+    view.online = online;
+    sched.markDirty();
+  }
 
   bool faulted = ui::faulted();
   if (faulted && !faultReported) {
@@ -549,6 +643,7 @@ static void refreshIfNeeded() {
     diag(STOPPED_LINE);
     faultReported = true;
   }
+  if (faulted) faultRecovery(now);
 #if ENABLE_WIFI
   if (ota::active() || rebootAtMs) return;  // no 23 s refresh in the middle of an upgrade
 #endif
@@ -560,11 +655,24 @@ static void refreshIfNeeded() {
   sched.policy.dataIntervalMs = (uint32_t)view.d.top.everyS * 1000UL;  // the host's refresh interval
   // Renders a snapshot of `view`; data arriving during the refresh (busy
   // callback) stays pending and only the newest is shown on the next pass.
-  sched.tick(view, now, faulted, renderSnapshot, clockMs);
+  RefreshKind drawn = sched.tick(view, now, faulted, renderSnapshot, clockMs);
+  if (drawn == REFRESH_NONE) return;
+  if (!ui::faulted()) {  // a refresh worked: the panel is fine, forget earlier fault reboots
+    faultrec::clear(faultRtc);
+    faultBoots = 0;
+  }
+#if ENABLE_WIFI
+  wxPlaceholderOnPanel = view.weather && pagep::placeholderDrawn(settings::pageMode(), settings::wxCfg().hasLoc, wxFetch.haveData);
+#endif
 }
 
 // ---------------------------------------------------------------------
 void setup() {
+  // RTC memory is only meaningful after a software reset (our own fault reboot); anything else starts over.
+  const bool swReset = esp_reset_reason() == ESP_RST_SW;
+  faultBoots = faultrec::bootsSoFar(faultRtc, swReset);
+  if (!swReset) faultrec::clear(faultRtc);
+
   Serial.setRxBufferSize(SERIAL_RX_BUFFER);  // must precede begin()
   Serial.begin(SERIAL_BAUD);
 #if ARDUINO_USB_CDC_ON_BOOT
@@ -589,6 +697,7 @@ void setup() {
   } else {
     sched.policy = {false, MIN_REFRESH_MS, FULL_REFRESH_EVERY, FULL_REFRESH_MS, 0};
   }
+  sched.sigRecheckMs = 1000;  // the signature is rebuilt at most once a second unless the view was marked dirty
   ui::begin(pollAll, diag);
 #if EPD_PANEL == PANEL_WS42_TRI
   // Tells the production build (test_pattern=0) from the calibration build.
@@ -600,6 +709,11 @@ void setup() {
   snprintf(readyLine, sizeof(readyLine), "READY %s %s %s %dx%d", FW_NAME, FW_PROTO, ui::panelName(), ui::width(),
            ui::height());
   Serial.println(readyLine);
+  if (faultBoots) {  // this boot is the result of the display fault recovery
+    snprintf(recoveryLine, sizeof(recoveryLine), "DIAG recovery: boot after fault reboot %lu of %d",
+             (unsigned long)faultBoots, FAULT_MAX_BOOTS);
+    Serial.println(recoveryLine);
+  }
 
 #if ENABLE_WIFI
   // WiFi starts after READY (the host waits for it). The first status line is
@@ -612,6 +726,7 @@ void setup() {
   h.onClientGone = onTcpClientGone;
   h.rawWant = otaWant;
   h.onRaw = onOtaRaw;
+  h.keepClient = transferActive;
   net::begin(h);
   char ssid[PROTO_SSID_MAX + 1], pass[PROTO_PASS_MAX + 1];
   if (settings::loadWifi(ssid, pass)) net::connect(ssid, pass);
@@ -623,6 +738,10 @@ void setup() {
   // Boot screen (full refresh). Stats received while it is on the panel are
   // not marked as shown, so they appear at the next allowed refresh.
   sched.boot(view, ui::faulted(), renderSnapshot, clockMs);
+  if (!ui::faulted()) {
+    faultrec::clear(faultRtc);
+    faultBoots = 0;
+  }
 }
 
 void loop() {

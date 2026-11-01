@@ -20,6 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
+from weather import UNSUPPORTED_MARKS, is_unsupported  # noqa: F401 - one list of "firmware lacks this message" ERRs
 
 log = logging.getLogger("epaper_host.todo")
 
@@ -31,7 +32,6 @@ CHUNK_RAW = 600                     # 每块原始字节数 -> base64 800 字符
 TEXT_MAX_CHARS = 120                # 一条待办最多存多少个字
 ITEMS_MAX = 60                      # 最多存多少条
 MAX_LINES_PER_ITEM = 2              # 超长的待办最多画两行（第二行末尾加省略号）
-UNSUPPORTED_MARKS = ("unknown", "bad_type", "unsupported")
 
 # 版面（像素）
 MARGIN = 10
@@ -117,10 +117,10 @@ class Canvas:
         for d in self._draw.values():
             d.fontmode = "1"
 
-    def text(self, xy, s, font, color="black", gray=False, bold_extra=0):
-        """gray = 灰色（只留棋盘格上的点）。bold_extra = 额外加粗像素。"""
+    def text(self, xy, s, font, color="black", gray=False):
+        """gray = 灰色（只留棋盘格上的点）。"""
         if not gray:
-            self._draw[color].text(xy, s, fill=255, font=font, stroke_width=bold_extra)
+            self._draw[color].text(xy, s, fill=255, font=font)
             return
         mask = Image.new("L", (W, H), 0)
         md = ImageDraw.Draw(mask)
@@ -234,7 +234,7 @@ def render_todo(items: list[dict], now: datetime | None = None) -> tuple[Image.I
     f_small, f_status = _font(False, 12), _font(True, 15)
 
     # 标题行：TODO（粗体大写）、右上角日期，下面一条实线
-    cv.text((MARGIN, 4), "TODO", f_title, bold_extra=0)
+    cv.text((MARGIN, 4), "TODO", f_title)
     date = now.strftime("%m-%d")
     cv.text((W - MARGIN - _text_width(f_title, date), 4), date, f_title)
     cv.line([(MARGIN, HEADER_H - 3), (W - MARGIN - 1, HEADER_H - 3)], width=2)
@@ -271,10 +271,9 @@ def render_todo(items: list[dict], now: datetime | None = None) -> tuple[Image.I
             cv.hline_dotted(y, MARGIN, W - MARGIN - 1)
             cv.text((TEXT_X, y + ROW_PAD), f"+{hidden} more", f_text, "black")
 
-    # 底部状态行：时间、完成进度（和其他页一样放在最下面）
+    # 底部状态行：只放完成进度。不画时钟：图片是推一次画一次的，画进去的 HH:MM 一会儿就过期了
     fy = H - FOOTER_H
     cv.line([(MARGIN, fy - 2), (W - MARGIN - 1, fy - 2)])
-    cv.text((MARGIN, fy + 1), now.strftime("%H:%M"), f_status)
     right = f"{done_n}/{len(items)} DONE" if items else "0 ITEMS"
     cv.text((W - MARGIN - _text_width(f_status, right), fy + 1), right, f_status)
     return cv.planes_1bit()
@@ -379,11 +378,11 @@ def build_frames(comp: bytes, img_id: str = IMG_ID, chunk: int = CHUNK_RAW) -> l
     return frames
 
 
-def push_frames(items: list[dict], now: datetime | None = None) -> tuple[list[dict], Image.Image]:
-    """待办 -> (要依次发给板子的消息，含最后的 refresh_now；预览图)。"""
+def push_frames(items: list[dict], now: datetime | None = None, refresh: bool = True) -> tuple[list[dict], Image.Image]:
+    """待办 -> (要依次发给板子的消息，refresh 时含最后的 refresh_now；预览图)。"""
     black, red = render_todo(items, now)
     frames = build_frames(compress_planes(black, red))
-    return frames + [refresh_now_msg()], to_rgb(black, red)
+    return (frames + [refresh_now_msg()] if refresh else frames), to_rgb(black, red)
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +400,3 @@ def page_msg(page: str) -> dict:
 
 def refresh_now_msg() -> dict:
     return {"v": 2, "type": "refresh_now"}
-
-
-def is_unsupported(err: str) -> bool:
-    return any(m in (err or "") for m in UNSUPPORTED_MARKS)

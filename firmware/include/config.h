@@ -168,4 +168,7 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 //          has been silent for after_min minutes
 //   1.6.0  manual page override (page / page_status), TODO page from a host-rendered RLE image
 //          (img_begin / img_chunk / img_end, kept in the spiffs partition), refresh_now
-#define FW_VERSION "1.6.0"
+//   1.7.0  robustness: display fault -> sleep commands + auto reboot (max 3 in a row), TCP replies in one write +
+//          keepalive, a running upgrade / image transfer keeps its connection, weather fetch watchdog + bounded
+//          body, weather config in one NVS blob, unchanged TODO image not rewritten, OTA confirm retried
+#define FW_VERSION "1.7.0"

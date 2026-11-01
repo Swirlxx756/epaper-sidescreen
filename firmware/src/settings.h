@@ -3,7 +3,8 @@
 //   namespace "wifi": ssid, pass
 //   namespace "snap": raw text of the last accepted dash / quota / models /
 //                     heat / mouse line (one key each)
-//   namespace "wx":   offline weather config (on, place, lat, lon, after_min)
+//   namespace "wx":   offline weather config, one blob "cfg" (wxp::encodeCfg); the separate keys of 1.5.0 / 1.6.0
+//                     (on, after, place, lat, lon) are read once when there is no blob
 //   namespace "page": manual page override (one byte)
 //   namespace "ota":  token (WiFi firmware upgrade pairing code, 16 hex)
 // Nothing here prints; the password and the token are never logged.

@@ -73,29 +73,56 @@ struct RefreshScheduler {
   bool forceFull = false;  // set by the protocol on full_refresh
   bool refreshNow = false;  // set by the protocol on refresh_now: bypasses the minimum interval once
 
+  // signature() builds a String (heap) and the loop runs every 5 ms, so it is not recomputed on every pass:
+  //  - not at all while the interval alone forbids a refresh (nothing it could say would matter), and
+  //  - otherwise only after markDirty() (the caller changed the view) or sigRecheckMs after the last time.
+  // sigRecheckMs = 0 (default) = every pass, the original behaviour. When refreshes happen is the same as long as
+  // every change to the view is announced with markDirty() or lands within sigRecheckMs.
+  uint32_t sigRecheckMs = 0;
+  void markDirty() { sigDirty = true; }
+  uint32_t sigComputed = 0;  // how many times signature() was computed (diagnostics / tests)
+
   // Boot screen: unconditional full refresh (skipped if the driver faulted).
   template <class Render, class Clock>
   void boot(const View& live, bool faulted, Render render, Clock clock) {
     View snap = live;
     if (!faulted) render(snap, REFRESH_FULL);
     shownSig = snap.signature();
+    sigDirty = true;
     noteRefresh(state, REFRESH_FULL, clock(), snap.hasData);
   }
 
   template <class Render, class Clock>
   RefreshKind tick(const View& live, uint32_t now, bool faulted, Render render, Clock clock) {
-    // Nothing can change `live` before the copy below, so deciding on `live` is the same as
-    // deciding on the snapshot; copy only when we actually draw (the v2 view is ~1 KB).
-    Sig sig = live.signature();
-    RefreshKind kind = decideRefresh(policy, state, now, !(sig == shownSig), forceFull, live.hasData, faulted,
+    // decideRefresh() only gets more permissive when `changed` is true, so if it says no even then, the
+    // signature cannot matter.
+    if (decideRefresh(policy, state, now, true, forceFull, live.hasData, faulted, refreshNow) == REFRESH_NONE)
+      return REFRESH_NONE;
+    if (sigDirty || !haveSig || sigRecheckMs == 0 || now - sigAtMs >= sigRecheckMs) {
+      curSig = live.signature();
+      sigAtMs = now;
+      sigDirty = false;
+      haveSig = true;
+      sigComputed++;
+    }
+    RefreshKind kind = decideRefresh(policy, state, now, !(curSig == shownSig), forceFull, live.hasData, faulted,
                                     refreshNow);
     if (kind == REFRESH_NONE) return kind;
+    // Nothing can change `live` before the copy below, so the snapshot is what was just judged; copy only
+    // when we actually draw (the v2 view is ~1 KB).
     View snap = live;
     forceFull = false;  // a full_refresh arriving during render stays pending
     refreshNow = false;  // so does a refresh_now: it runs right after this refresh
     render(snap, kind);
-    shownSig = sig;
+    shownSig = snap.signature();  // exactly what was drawn, even if curSig is up to sigRecheckMs old
+    sigDirty = true;
     noteRefresh(state, kind, clock(), snap.hasData);
     return kind;
   }
+
+ private:
+  Sig curSig{};
+  bool haveSig = false;
+  bool sigDirty = true;
+  uint32_t sigAtMs = 0;
 };

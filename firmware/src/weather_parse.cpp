@@ -22,8 +22,9 @@ bool requestUrl(double lat, double lon, char* out, size_t n) {
 
 int dayOfWeek(int y, int m, int d) {
   static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  if (m < 1 || m > 12) return 0;  // callers check; never index outside t[]
   if (m < 3) y -= 1;
-  return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+  return (((y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7) + 7) % 7;  // C++ % can be negative
 }
 
 static bool isThunder(int c) { return c >= 95 && c <= 99; }
@@ -132,6 +133,9 @@ bool parseOpenMeteo(const char* json, size_t len, const char* place, WeatherB& o
   for (int i = 0; i < 3; i++) {  // tomorrow and the two days after
     const char* dt = dTime[i + 1] | "";
     if (strlen(dt) < 10 || dt[4] != '-' || dt[7] != '-') return false;
+    static const int dateDigits[] = {0, 1, 2, 3, 5, 6, 8, 9};
+    for (int k : dateDigits)
+      if (dt[k] < '0' || dt[k] > '9') return false;  // num2() would turn a letter into a bogus weekday
     int y = num2(dt) * 100 + num2(dt + 2), mo = num2(dt + 5), da = num2(dt + 8);
     if (mo < 1 || mo > 12) return false;
     strcpy(w.days[i].weekday, WEEKDAY[dayOfWeek(y, mo, da)]);

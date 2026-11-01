@@ -46,6 +46,32 @@ void EpdTri::fail(EpdTriFault f, const char* detail) {
   fault_ = f;
   logf("fault %s %s path=%s; refresh stopped until reboot",
        f == TRI_FAULT_BUSY_TIMEOUT ? "busy_timeout" : "probe_unstable", detail, pathName(path_));
+  // A BUSY timeout can leave the panel powered with the booster on (a full refresh drives high voltages):
+  // put it to sleep the best we can, but never wait for it (it is not answering).
+  if (f == TRI_FAULT_BUSY_TIMEOUT) emergencySleep();
+}
+
+// Power-off / deep sleep without any BUSY wait, for the fault path. Same commands as sleepPanel().
+void EpdTri::emergencySleep() {
+  if (emergencyDone_) return;
+  emergencyDone_ = true;
+  switch (path_) {
+    case TRI_PATH_V2_NEW:
+      cmd(0x10); data(0x03);
+      break;
+    case TRI_PATH_V2_OLD:
+      cmd(0x50); data(0xF7);
+      cmd(0x02);
+      cmd(0x07); data(0xA5);
+      break;
+    case TRI_PATH_BC_V1:
+      cmd(0x02);
+      cmd(0x07); data(0xA5);
+      break;
+    default:
+      return;
+  }
+  logf("fault sleep sent (no BUSY wait) path=%s", pathName(path_));
 }
 
 // ---------------------------------------------------------------------

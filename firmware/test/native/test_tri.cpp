@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "epd_tri.h"
+#include "fault_recovery.h"
 #include "refresh_policy.h"
 #include "tri_calib.h"
 #include "tri_planes.h"
@@ -277,6 +278,14 @@ static void test_busy_timeout(FakePanel::Kind k, EpdTriProfile p) {
   CHECK(took >= 45000 && took < 47000);
   CHECK(f.logHas("fault busy_timeout stage=refresh"));
   CHECK(f.maxServiceGapMs <= 2);  // serial served while waiting
+  // The fault path puts the panel to sleep without waiting for BUSY (it is not answering).
+  if (p == TRI_PROFILE_V2_NEW) {
+    CHECK(f.countCmd(0x10) == 1 && f.dataAfter(0x10) == std::vector<uint8_t>({0x03}));  // deep sleep
+  } else {
+    CHECK(f.countCmd(0x02) == 1 && f.countCmd(0x07) == 1);                              // power off, deep sleep
+    CHECK(f.dataAfter(0x07) == std::vector<uint8_t>({0xA5}));
+  }
+  CHECK(f.logHas("fault sleep sent"));
   size_t n = f.bytes.size();
   uint32_t t1 = f.now;
   CHECK(!e.display(planes.black, planes.ry));
@@ -295,6 +304,60 @@ static void test_init_timeout() {
   CHECK(f.now - t0 < 5000 + 500 + 100);
   CHECK(f.logHas("fault busy_timeout stage=init"));
   CHECK(f.countCmd(0x10) == 0);  // never got to the planes
+  CHECK(f.countCmd(0x02) == 1 && f.countCmd(0x07) == 1);  // but asleep after the fault
+  CHECK(f.dataAfter(0x07) == std::vector<uint8_t>({0xA5}));
+}
+
+static void test_fault_sleep_in_power_off() {
+  puts("BUSY stuck at power-off (after a good refresh) -> fault, sleep sent once");
+  FakePanel f(FakePanel::OLD);
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_V2_OLD));
+  CHECK(e.begin());
+  makeImage();
+  CHECK(e.display(planes.black, planes.ry));
+  CHECK(f.countCmd(0x07) == 1);
+  f.stuckBusy = true;  // next frame: init fails at once
+  CHECK(!e.display(planes.black, planes.ry));
+  CHECK(e.faulted());
+  CHECK(f.countCmd(0x07) == 2);  // one more, from the fault path only
+  size_t n = f.bytes.size();
+  CHECK(!e.display(planes.black, planes.ry));
+  CHECK(f.bytes.size() == n);
+}
+
+static void test_probe_fault_no_sleep() {
+  puts("probe_unstable -> no sleep commands (panel never initialised)");
+  FakePanel f(FakePanel::OLD);
+  f.floatBits = {0x01, 0x80, 0x01};
+  EpdTri e(f, PINS, cfg(TRI_PROFILE_AUTO_V2));
+  CHECK(!e.begin());
+  CHECK(e.fault() == TRI_FAULT_PROBE_UNSTABLE);
+  CHECK(f.countCmd(0x07) == 0 && f.countCmd(0x02) == 0 && f.countCmd(0x10) == 0);
+}
+
+static void test_fault_recovery() {
+  puts("fault recovery: reboot after 3 min, at most 3 in a row, cleared by a good refresh");
+  using namespace faultrec;
+  Rtc r{0, 0};
+  CHECK(bootsSoFar(r, true) == 0);                // garbage / never set
+  r.magic = 0x12345678; r.count = 9;
+  CHECK(bootsSoFar(r, true) == 0);                // wrong magic
+  CHECK(!rebootDue(0, 999999, 0));                // no fault
+  CHECK(!rebootDue(1000, 1000 + FAULT_REBOOT_AFTER_MS - 1, 0));
+  CHECK(rebootDue(1000, 1000 + FAULT_REBOOT_AFTER_MS, 0));
+  CHECK(rebootDue(0xFFFFFF00u, 0xFFFFFF00u + (uint32_t)FAULT_REBOOT_AFTER_MS, 2));  // millis() wrap
+  uint32_t boots = 0;
+  for (int i = 0; i < FAULT_MAX_BOOTS; i++) {     // fault, reboot, fault, reboot ...
+    CHECK(rebootDue(1, 1 + FAULT_REBOOT_AFTER_MS, boots));
+    noteReboot(r, boots);
+    boots = bootsSoFar(r, true);                  // the next boot (software reset)
+    CHECK(boots == (uint32_t)i + 1);
+  }
+  CHECK(!rebootDue(1, 1 + 10 * FAULT_REBOOT_AFTER_MS, boots));  // third fault boot in a row: stay stopped
+  CHECK(bootsSoFar(r, false) == 0);               // power-on / brown-out starts over
+  clear(r);                                       // a refresh worked
+  CHECK(bootsSoFar(r, true) == 0);
+  CHECK(rebootDue(1, 1 + FAULT_REBOOT_AFTER_MS, bootsSoFar(r, true)));
 }
 
 static void test_service_during_refresh() {
@@ -587,8 +650,8 @@ static void test_production_dashboard() {
   CHECK(!e.faulted());
 }
 
-static const RefreshPolicy TRI{true, 180000, 0, 0, 24UL * 3600 * 1000};
-static const RefreshPolicy BW{false, 5000, 20, 30UL * 60 * 1000, 0};
+static const RefreshPolicy TRI{true, 180000, 0, 0, 24UL * 3600 * 1000, 0};
+static const RefreshPolicy BW{false, 5000, 20, 30UL * 60 * 1000, 0, 0};
 
 static void test_policy() {
   puts("refresh policy");
@@ -841,6 +904,9 @@ int main() {
   test_busy_timeout(FakePanel::OLD, TRI_PROFILE_V2_OLD);
   test_busy_timeout(FakePanel::OLD, TRI_PROFILE_BC_V1);
   test_init_timeout();
+  test_fault_sleep_in_power_off();
+  test_probe_fault_no_sleep();
+  test_fault_recovery();
   test_service_during_refresh();
   test_planes();
   test_probe_ff_fallback();

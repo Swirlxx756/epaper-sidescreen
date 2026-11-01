@@ -49,4 +49,13 @@ inline bool holdForFetch(Mode m, bool haveData, bool fetching, uint32_t now, uin
   return m == PG_WEATHER && !haveData && fetching && now - setMs < capMs;
 }
 
+// The forced weather page was drawn as a placeholder (location set, no data yet).
+inline bool placeholderDrawn(Mode m, bool hasLoc, bool haveData) { return m == PG_WEATHER && hasLoc && !haveData; }
+
+// The fetch that was held for has just delivered data and the page on the panel is still the placeholder: refresh
+// once without waiting for the 180 s gap (like refresh_now), so the real data shows at once. Not for later refetches.
+inline bool bypassAfterFetch(Mode m, bool placeholderOnPanel, bool gotData) {
+  return m == PG_WEATHER && placeholderOnPanel && gotData;
+}
+
 }  // namespace pagep

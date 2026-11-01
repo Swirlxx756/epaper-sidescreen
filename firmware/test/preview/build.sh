@@ -3,6 +3,7 @@
 # into test/preview/build/. Run from firmware/:   bash test/preview/build.sh
 # Needs MSYS2 g++ (C:\msys64\ucrt64\bin) and the libraries PlatformIO fetches into .pio/libdeps
 # (run `pio run -e waveshare_esp32_42tri` once; PIO_LIBDEPS=<folder> uses another copy).
+# epaper_render also draws the weather page (--weather), so it links weather_parse + weather_page_b.
 # Linked statically, so the GUI can start epaper_render.exe without MSYS2 on PATH.
 set -e
 export PATH="/c/msys64/ucrt64/bin:$PATH"
@@ -21,8 +22,11 @@ g++ $FLAGS "${INC[@]}" -c src/dashboard_v2.cpp -o "$B/dashboard_v2.o"
 g++ $FLAGS "${INC[@]}" -c src/protocol.cpp -o "$B/protocol.o"
 g++ $FLAGS "${INC[@]}" -c "$GFX/Adafruit_GFX.cpp" -o "$B/Adafruit_GFX.o"
 g++ $FLAGS "${INC[@]}" -c "$U8/U8g2_for_Adafruit_GFX.cpp" -o "$B/U8g2_for_Adafruit_GFX.o"
+g++ $FLAGS "${INC[@]}" -c src/weather_parse.cpp -o "$B/weather_parse.o"
+g++ $FLAGS "${INC[@]}" -c src/weather_page_b.cpp -o "$B/weather_page_b.o"
 OBJS=("$B/dashboard_v2.o" "$B/protocol.o" "$B/Adafruit_GFX.o" "$B/U8g2_for_Adafruit_GFX.o" "$B/u8g2_fonts.o")
+WXOBJS=("$B/weather_parse.o" "$B/weather_page_b.o")
 
 g++ $FLAGS "${INC[@]}" -static -o "$B/preview.exe" test/preview/preview.cpp "${OBJS[@]}"
-g++ $FLAGS "${INC[@]}" -static -o "$B/epaper_render.exe" test/preview/render.cpp "${OBJS[@]}"
+g++ $FLAGS "${INC[@]}" -static -o "$B/epaper_render.exe" test/preview/render.cpp "${OBJS[@]}" "${WXOBJS[@]}" -lshell32
 echo "built $B/preview.exe and $B/epaper_render.exe"

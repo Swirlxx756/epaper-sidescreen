@@ -71,7 +71,8 @@ class EpdTri {
   // Full refresh: reset, init, write both planes, refresh, deep sleep.
   // Plane convention (vendor Paint): bit 1 = white, bit 0 = ink. `ry` 0 bits
   // are drawn in the third colour. Returns false on fault; once faulted the
-  // driver refuses further refreshes until reboot.
+  // driver refuses further refreshes until reboot. On a BUSY timeout it first
+  // sends the power-off / deep-sleep commands without waiting (best effort).
   bool display(const uint8_t* black, const uint8_t* ry);
 
   EpdTriPath path() const { return path_; }
@@ -95,6 +96,7 @@ class EpdTri {
   bool initPanel();
   uint32_t sendPlane(uint8_t command, const uint8_t* plane, bool invert);
   void sleepPanel();
+  void emergencySleep();
   void fail(EpdTriFault f, const char* detail);
   void logf(const char* fmt, ...);
 
@@ -104,5 +106,6 @@ class EpdTri {
   EpdTriPath path_ = TRI_PATH_NONE;
   EpdTriFault fault_ = TRI_OK;
   int probe_ = -1;
+  bool emergencyDone_ = false;
   uint32_t lastRefreshMs_ = 0;
 };

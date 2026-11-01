@@ -4,7 +4,7 @@
   fake_render.py --record <文件> [--mode ok|reject|fail|hang] [--offline]
 
 --record：把收到的参数和 stdin 原样记下来（JSON），测试据此检查 GUI 喂了什么。
---mode：ok 正常；reject 出图但退出码 3（有行被拒收）；fail 不出图、退出码 2；hang 一直睡（测超时）。
+--mode：ok 正常；usage 打印 usage、退出码 1（旧版渲染器不认 --weather）；parse 退出码 4（天气数据解析失败）；reject 出图但退出码 3（有行被拒收）；fail 不出图、退出码 2；hang 一直睡（测超时）。
 """
 import json
 import sys
@@ -21,6 +21,12 @@ def main() -> int:
             f.write(json.dumps({"args": args, "stdin": data.decode("utf-8")}) + "\n")
     if mode == "hang":
         time.sleep(60)
+    if mode == "usage":
+        sys.stderr.write("usage: epaper_render [--offline] [--bw] [--scale N] < lines > screen.ppm\n")
+        return 1
+    if mode == "parse":
+        sys.stderr.write("cannot parse the Open-Meteo response\n")
+        return 4
     if mode == "fail":
         sys.stderr.write("cannot write the image\n")
         return 2

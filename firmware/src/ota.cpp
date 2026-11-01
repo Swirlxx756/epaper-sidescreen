@@ -56,11 +56,16 @@ void abort() {
 
 bool idle(uint32_t now, uint32_t idleMs) { return open_ && now - lastMs >= idleMs; }
 
-bool confirm() {
+Confirm confirm() {
   esp_ota_img_states_t st;
   const esp_partition_t* run = esp_ota_get_running_partition();
-  if (!run || esp_ota_get_state_partition(run, &st) != ESP_OK || st != ESP_OTA_IMG_PENDING_VERIFY) return false;
-  return esp_ota_mark_app_valid_cancel_rollback() == ESP_OK;
+  if (!run) return CONFIRM_FAILED;
+  esp_err_t e = esp_ota_get_state_partition(run, &st);
+  // A partition without OTA state (factory / USB-flashed): nothing is pending.
+  if (e == ESP_ERR_NOT_SUPPORTED || e == ESP_ERR_NOT_FOUND) return CONFIRM_NOT_PENDING;
+  if (e != ESP_OK) return CONFIRM_FAILED;
+  if (st != ESP_OTA_IMG_PENDING_VERIFY) return CONFIRM_NOT_PENDING;
+  return esp_ota_mark_app_valid_cancel_rollback() == ESP_OK ? CONFIRM_OK : CONFIRM_FAILED;
 }
 
 }  // namespace ota

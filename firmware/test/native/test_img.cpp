@@ -553,6 +553,106 @@ static void test_refresh_now() {
   CHECK(sc.refreshNow);
 }
 
+static void test_same_as_stored() {
+  puts("img_end of the stored image -> no rewrite");
+  CHECK(imgrx::sameAsStored(true, 5000, 0xDEADBEEF, 5000, 0xDEADBEEF));
+  CHECK(!imgrx::sameAsStored(false, 0, 0, 5000, 0xDEADBEEF));                // nothing stored
+  CHECK(!imgrx::sameAsStored(true, 5000, 0xDEADBEEF, 5001, 0xDEADBEEF));    // size differs
+  CHECK(!imgrx::sameAsStored(true, 5000, 0xDEADBEEF, 5000, 0xDEADBEEE));    // crc differs
+}
+
+static void test_forced_weather_bypass() {
+  puts("forced weather page: placeholder drawn, then data -> one bypass");
+  using namespace pagep;
+  CHECK(placeholderDrawn(PG_WEATHER, true, false));
+  CHECK(!placeholderDrawn(PG_WEATHER, true, true));    // had data
+  CHECK(!placeholderDrawn(PG_WEATHER, false, false));  // no location: its own page, not a placeholder
+  CHECK(!placeholderDrawn(PG_AUTO, true, false) && !placeholderDrawn(PG_DASH, true, false));
+  CHECK(bypassAfterFetch(PG_WEATHER, true, true));
+  CHECK(!bypassAfterFetch(PG_WEATHER, false, true));   // the panel already shows data: normal gap
+  CHECK(!bypassAfterFetch(PG_WEATHER, true, false));
+  CHECK(!bypassAfterFetch(PG_AUTO, true, true) && !bypassAfterFetch(PG_TODO, true, true));
+  // Through the scheduler: the bypass is a refreshNow, so exactly one early refresh, then the 180 s rule.
+  RefreshPolicy p{true, 180000, 0, 0, 86400000UL, 0};
+  RefreshScheduler<V, std::string> sc;
+  sc.policy = p;
+  V v;
+  int draws = 0;
+  uint32_t now = 1000;
+  auto render = [&](const V&, RefreshKind) { draws++; };
+  auto clock = [&] { return now; };
+  sc.boot(v, false, render, clock);
+  now = 40000;
+  v.val = 1;  // the fetch delivered
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_NONE);
+  sc.refreshNow = bypassAfterFetch(PG_WEATHER, true, true);
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_FULL);
+  v.val = 2;
+  now = 41000;
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_NONE);
+}
+
+// signature() caching: same refreshes, far fewer signature builds.
+static void test_signature_cache() {
+  puts("scheduler: cached signature gives the same refreshes");
+  RefreshPolicy p{true, 180000, 0, 0, 86400000UL, 0};
+  for (uint32_t recheck : {0u, 1000u}) {
+    RefreshScheduler<V, std::string> sc;
+    sc.policy = p;
+    sc.sigRecheckMs = recheck;
+    V v;
+    std::vector<uint32_t> drawn;
+    uint32_t now = 1000;
+    auto render = [&](const V&, RefreshKind) { drawn.push_back(now); now += 15000; };
+    auto clock = [&] { return now; };
+    sc.boot(v, false, render, clock);
+    // 40 minutes in 5 ms steps, the view changes every 400 s (announced with markDirty, as main.cpp does).
+    uint32_t nextChange = now + 400000;
+    for (; now < 40UL * 60 * 1000; now += 5) {
+      if (now >= nextChange) {
+        v.val++;
+        sc.markDirty();
+        nextChange += 400000;
+      }
+      sc.tick(v, now, false, render, clock);
+    }
+    static std::vector<uint32_t> ref;
+    if (recheck == 0) {
+      ref = drawn;
+      CHECK(drawn.size() >= 5);
+      CHECK(sc.sigComputed > 100000);  // the old behaviour: every pass once a refresh is allowed
+    } else {
+      CHECK(drawn == ref);             // not a single refresh moved
+      CHECK(sc.sigComputed < 3000);    // ~ once per second at most, and only while a refresh is allowed
+    }
+  }
+  // A change that nobody announced is still seen within sigRecheckMs.
+  RefreshScheduler<V, std::string> sc;
+  sc.policy = p;
+  sc.sigRecheckMs = 1000;
+  V v;
+  uint32_t now = 1000;
+  int draws = 0;
+  auto render = [&](const V&, RefreshKind) { draws++; };
+  auto clock = [&] { return now; };
+  sc.boot(v, false, render, clock);
+  now = 400000;
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_NONE);  // computes the signature: unchanged
+  v.val = 7;                                                     // silent change
+  now += 500;
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_NONE);  // cached, not recomputed yet
+  now += 500;
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_FULL);  // 1 s later it is picked up
+  // What was drawn is what is recorded as shown, even when the cache was stale.
+  now += 200000;
+  CHECK(sc.tick(v, now, false, render, clock) == REFRESH_NONE);
+  // The cheap pre-check: while the interval forbids a refresh no signature is built at all.
+  uint32_t before = sc.sigComputed;
+  now += 10;
+  for (int i = 0; i < 100; i++) sc.tick(v, now + i, false, render, clock);
+  CHECK(sc.sigComputed == before + 1 || sc.sigComputed == before);
+}
+
 static void test_view_signature() {
   ViewState v;
   String boot = v.signature();
@@ -586,6 +686,9 @@ int main() {
   test_protocol();
   test_page_policy();
   test_refresh_now();
+  test_same_as_stored();
+  test_forced_weather_bypass();
+  test_signature_cache();
   test_view_signature();
   printf("\n%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;

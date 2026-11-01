@@ -316,7 +316,7 @@ class MainTests(unittest.TestCase):
         self.assertEqual(cfg["interval"], 12)
         self.assertEqual(cfg["handshake_timeout"], 120)
         self.assertEqual(cfg["response_timeout"], 180)
-        self.assertEqual(opened.call_args.kwargs, {"encoding": "utf-8"})
+        self.assertEqual(opened.call_args.kwargs, {"encoding": "utf-8-sig"})
 
     def test_invalid_diagnostic_timeout_rejected_before_serial(self):
         cfg = dict(host.DEFAULT_CONFIG, handshake_timeout=float("inf"))

@@ -27,11 +27,13 @@ import json
 import logging
 import math
 import os
+import select
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -437,16 +439,46 @@ def build_stats(sysc: SystemCollector, tokc: TokenCollector) -> dict:
 V2_EVAL_INTERVAL = {"dash": 0.0, "mouse": 0.0, "quota": 60.0, "models": 60.0, "heat": 60.0}
 V2_KEEPALIVE = 30.0   # ping when nothing else was sent for this long (< 120 s firmware offline timeout)
 V2_ACK_WAIT = 2.0     # after each line, wait this long for OK/ERR before the next one
+MAX_INTERVAL = 60.0   # push interval cap: keeps the 30 s keepalive well inside the board's 120 s offline timeout
+SILENT_AFTER = 90.0   # connected but no READY/OK/ERR for this long = the board is not answering (UI: "无响应")
+LATE_REPLY_WAIT = 2.0  # after a command timed out, wait this long for its late reply before resending
+
+
+def clamp_interval(x) -> float:
+    """Push interval in seconds: at least 1, at most MAX_INTERVAL (a longer one would let the board time out)."""
+    return min(MAX_INTERVAL, max(1.0, float(x)))
+
+
+def loop_wait(connected: bool, interval: float, retry: float, elapsed: float = 0.0) -> float:
+    """How long a push loop sleeps after an iteration that took `elapsed`: the push interval while connected, but
+    no longer than the reconnect interval while not (otherwise a lost link would be retried every `interval`)."""
+    return max(0.0, (interval if connected else min(interval, retry)) - elapsed)
+
+
+_coerced_logged: set = set()
+
+
+def _warn_coerced(key: str, value, using) -> None:
+    """A bad v2 option value was replaced by the default: say so once per distinct (key, value)."""
+    mark = (key, repr(value))
+    if mark not in _coerced_logged:
+        _coerced_logged.add(mark)
+        log.warning("config v2.%s=%r is not valid, using %r", key, value, using)
 
 
 def v2_options(cfg: dict) -> dict:
     given = cfg.get("v2") or {}
     opts = {**DEFAULT_V2, **{k: v for k, v in given.items() if not k.startswith("_")}}
-    opts["primary"] = _valid_primary(opts["primary"]) or DEFAULT_V2["primary"]
-    opts["heat_rows"] = _valid_rows(opts["heat_rows"]) or DEFAULT_V2["heat_rows"]
-    opts["heat_weeks"] = _valid_weeks(opts["heat_weeks"]) or DEFAULT_V2["heat_weeks"]
+    for key, valid in (("primary", _valid_primary), ("heat_rows", _valid_rows),
+                       ("heat_weeks", _valid_weeks), ("refresh_min", _valid_refresh)):
+        good = valid(opts[key])
+        if good is None:
+            good = DEFAULT_V2[key]
+            _warn_coerced(key, opts[key], good)
+        opts[key] = good
+    if opts["calendar"] is not True and opts["calendar"] not in (False, None):
+        _warn_coerced("calendar", opts["calendar"], False)
     opts["calendar"] = opts["calendar"] is True
-    opts["refresh_min"] = _valid_refresh(opts["refresh_min"]) or DEFAULT_V2["refresh_min"]
     return opts
 
 
@@ -473,10 +505,7 @@ def load_mouse_source():
     failure just means the mouse message reports st:"na"; the host keeps running."""
     try:
         import mouse_rapoo
-        factory = getattr(mouse_rapoo, "RapooMouse", None)
-        if factory is None:
-            return mouse_rapoo if callable(getattr(mouse_rapoo, "snapshot", None)) else None
-        src = factory()
+        src = mouse_rapoo.RapooMouse()
         src.start()
         return src
     except Exception as e:  # noqa: BLE001 - optional component, never break the host
@@ -500,6 +529,7 @@ class V2Pusher:
         self._loader = options_loader     # () -> (primary|None, heat_rows, heat_weeks[, calendar[, refresh_min]]); raises on read failure
         self._reload_every = reload_every
         self._next_reload = float("-inf")
+        self._reload_err = ""            # last reload error text, so a broken config is logged once per distinct error
         self.mouse = mouse           # object with snapshot(), or None
         self._mouse_factory = mouse_factory  # called once, on first use (so v1 runs never touch HID)
         self.reset()
@@ -545,9 +575,15 @@ class V2Pusher:
         try:
             primary, rows, weeks, *rest = self._loader()
         except Exception as e:  # noqa: BLE001 - config being edited / unreadable: keep the old values
-            log.warning("config reload failed, keeping primary=%s heat_rows=%s heat_weeks=%s: %s",
-                        self.primary, self.heat_rows, self.heat_weeks, e)
+            err = f"{type(e).__name__}: {e}"
+            if err != self._reload_err:
+                self._reload_err = err
+                log.warning("config reload failed, keeping primary=%s heat_rows=%s heat_weeks=%s: %s",
+                            self.primary, self.heat_rows, self.heat_weeks, err)
             return
+        if self._reload_err:
+            self._reload_err = ""
+            log.info("config reload works again")
         self.set_options(primary, rows, weeks, *rest[:2])
 
     def mouse_reading(self):
@@ -590,6 +626,15 @@ class V2Pusher:
         self._next_eval[kind] = mono + V2_EVAL_INTERVAL[kind]
         self._last_send = mono
 
+    def mark_rejected(self, kind: str, mono: float) -> None:
+        """The board answered this block with ERR: forget it was sent so the next round sends it again."""
+        self._last.pop(kind, None)
+        self._next_eval.pop(kind, None)
+        self._last_send = mono
+
+    def mark_ping(self, mono: float) -> None:
+        self._last_send = mono
+
     def keepalive_due(self, mono: float) -> bool:
         return mono - self._last_send >= V2_KEEPALIVE
 
@@ -599,15 +644,20 @@ def push_v2(link: "Link", pusher: V2Pusher, mono: float, now: datetime) -> int:
     busy board is not flooded); an unanswered line ends this round, the rest retries next tick."""
     sent = 0
     for kind, msg in pusher.due(mono, now):
-        before = link.ack_count
+        before, errs = link.ack_count, link.err_count
         if not link.send(msg):
             break
+        got = link.wait_ack(before, V2_ACK_WAIT)
+        if got and link.err_count > errs:      # ERR: the block did not arrive, keep it due
+            log.warning("board rejected v2 %s block (%s); it will be sent again", kind, link.last_err or "ERR")
+            pusher.mark_rejected(kind, mono)
+            continue
         pusher.mark_sent(kind, msg, mono)
         sent += 1
-        if not link.wait_ack(before, V2_ACK_WAIT):
+        if not got:
             break
     if not sent and pusher.keepalive_due(mono) and link.send({"v": 2, "type": "ping"}):
-        pusher._last_send = mono
+        pusher.mark_ping(mono)
     return sent
 
 
@@ -665,6 +715,18 @@ def parse_fw_version(line: str) -> str | None:
         if part.startswith("version=") and len(part) > 8:
             return part[8:]
     return None
+
+
+def _read_available(s) -> bytes:
+    """TCP read: wait (up to the port timeout) for a first byte, then take everything already received in one go.
+    (pyserial's socket in_waiting is 0/1, so read(in_waiting) would pull one byte per call.)"""
+    first = s.read(1)
+    sock = getattr(s, "_socket", None)
+    if not first or sock is None:
+        return first
+    if select.select([sock], [], [], 0)[0]:     # an OSError here ends the reader like any read error
+        return first + sock.recv(4096)
+    return first
 
 
 def describe_port(p) -> str:
@@ -786,6 +848,7 @@ class Link:
         self.sent_count = 0       # lines written on this connection; each gets exactly one OK/ERR
         self._next_warning = 0.0
         self.ready_proto = None   # "v1"/"v2" from the firmware's READY line, if seen
+        self.ready_count = 0      # READY lines on this connection; a second one = the board rebooted
         self.proto = None         # negotiated: "v1"/"v2"; None = not decided yet
         self.last_err = ""
         self._next_probe = 0.0
@@ -852,6 +915,7 @@ class Link:
             self.ok_count = self.err_count = self.sent_count = 0
             self._next_warning = self.opened_at + self.handshake_timeout
             self.ready_proto = self.proto = None
+            self.ready_count = 0
             self.last_err = ""
             self._next_probe = 0.0
             self.wifi_status = self.wifi_scan = None   # per connection: ask the board again
@@ -879,6 +943,11 @@ class Link:
                     self.last_err = line
                 elif kind == "READY":
                     self.ready_proto = parse_ready_proto(line)
+                    if self.ready_count:        # READY again on the same connection: the board rebooted
+                        self.display_fault = None
+                        self.wx_status = None
+                        self.proto = self.ready_proto
+                    self.ready_count += 1
                 self._state.notify_all()
             if first:
                 log.info("protocol response received; display remains unverified")
@@ -989,7 +1058,7 @@ class Link:
         tcp = self.transport == "tcp"
         try:
             while not self._stop_rx.is_set() and s.is_open:
-                for byte in s.read((s.in_waiting or 1) if tcp else 256):
+                for byte in (_read_available(s) if tcp else s.read(256)):
                     if byte == 10:
                         if not dropping:
                             self._line(buf.decode("utf-8", "replace").strip())
@@ -1032,6 +1101,28 @@ class Link:
         with self._state:
             return self.ok_count + self.err_count
 
+    def reply_age(self, now: float | None = None) -> float | None:
+        """Seconds since the board last said READY / OK / ERR on this connection (since the connection opened when it
+        never has); None when not connected. The UI shows "无响应" past SILENT_AFTER."""
+        if not self.connected:
+            return None
+        with self._state:
+            ref = self.last_response if self.last_response is not None else self.opened_at
+        return max(0.0, (time.monotonic() if now is None else now) - ref)
+
+    @property
+    def silent(self) -> bool:
+        age = self.reply_age()
+        return age is not None and age > SILENT_AFTER
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait (default V2_ACK_WAIT) until every line sent so far was answered, or the link failed."""
+        if timeout is None:
+            timeout = V2_ACK_WAIT
+        with self._state:
+            return self._state.wait_for(
+                lambda: self.ok_count + self.err_count >= self.sent_count or self._failed.is_set(), timeout)
+
     def wait_handshake(self, timeout: float) -> bool:
         """Wait (without sleeping in a loop) for the first READY/OK/ERR after open."""
         with self._state:
@@ -1042,15 +1133,14 @@ class Link:
         with self._state:
             return self._state.wait_for(lambda: self.ok_count + self.err_count > before, timeout)
 
-    def command(self, msg: dict, timeout: float = 5.0) -> CommandResult:
-        """Send one command and wait for its OK / ERR (count-based, like wait_ack). Call it only from
-        the thread that owns the link (the worker / main loop) so no other send interleaves. The
-        message is never logged: wifi_set carries the WiFi password."""
+    def _mark(self) -> tuple:
         with self._state:
-            ack0, ok0 = self.ok_count + self.err_count, self.ok_count
-            scan0, status0, pair0 = self._wifi_scan_seq, self._wifi_status_seq, self._pair_seq
-        if not self.send(msg):
-            return CommandResult(False, "disconnected")
+            return (self.ok_count + self.err_count, self.ok_count,
+                    self._wifi_scan_seq, self._wifi_status_seq, self._pair_seq)
+
+    def _collect(self, mark: tuple, timeout: float) -> CommandResult:
+        """Wait for the reply that follows `mark` (a _mark() taken before the send) and turn it into a result."""
+        ack0, ok0, scan0, status0, pair0 = mark
         with self._state:
             self._state.wait_for(
                 lambda: self.ok_count + self.err_count > ack0 or self._failed.is_set(), timeout)
@@ -1064,6 +1154,30 @@ class Link:
             status = dict(self.wifi_status) if self._wifi_status_seq != status0 and self.wifi_status is not None else None
             pair = dict(self.pair_info) if self._pair_seq != pair0 and self.pair_info is not None else None
         return CommandResult(ok, err, scan, status, pair)
+
+    def command(self, msg: dict, timeout: float = 5.0, retry_on_timeout: bool = False) -> CommandResult:
+        """Send one command and wait for its OK / ERR (count-based, like wait_ack). Call it only from
+        the thread that owns the link (the worker / main loop) so no other send interleaves. The
+        message is never logged: wifi_set carries the WiFi password.
+
+        Earlier lines are given up to V2_ACK_WAIT to be answered first, so a late reply to one of them is not
+        mistaken for this command's. retry_on_timeout: when no reply comes, wait LATE_REPLY_WAIT for a late one,
+        then send the line once more (only for idempotent messages, e.g. image chunks)."""
+        self.wait_idle()
+        mark = self._mark()
+        if not self.send(msg):
+            return CommandResult(False, "disconnected")
+        res = self._collect(mark, timeout)
+        if retry_on_timeout and res.err == "timeout" and self.connected:
+            res = self._collect(mark, LATE_REPLY_WAIT)
+            if res.err == "timeout" and self.connected:
+                log.info("no reply to %s in %.1f s, sending it once more", msg.get("type", "?"), timeout)
+                self.wait_idle(0.0)
+                mark = self._mark()
+                if not self.send(msg):
+                    return CommandResult(False, "disconnected")
+                res = self._collect(mark, timeout)
+        return res
 
     def ota(self, image: bytes, token: str, progress=None, begin_timeout=20.0, end_timeout=60.0) -> CommandResult:
         """Upgrade the firmware over WiFi (docs/dashboard-v2-protocol.md, "WiFi 升级固件"): ota_begin, then the
@@ -1080,10 +1194,6 @@ class Link:
         if not token:
             return CommandResult(False, "no_token")
         total, md5 = len(image), hashlib.md5(image).hexdigest()
-        # A late reply to an earlier line (e.g. the connect ping) must not pass for the begin / final reply.
-        with self._state:
-            self._state.wait_for(lambda: self.ok_count + self.err_count >= self.sent_count
-                                 or self._failed.is_set(), V2_ACK_WAIT)
         # begin_timeout covers the board erasing the OTA slot before it says OK
         res = self.command({"v": 2, "type": "ota_begin", "size": total, "md5": md5, "token": token}, begin_timeout)
         if not res.ok:
@@ -1094,6 +1204,7 @@ class Link:
         with self._state:
             ack0, ok0 = self.ok_count + self.err_count, self.ok_count
         s, sent = self.ser, 0
+        final_ack, final_ok = ack0, ok0      # reply counts just before the last chunk: only a later reply is the final one
         old_timeout = getattr(s, "write_timeout", None)
         try:
             if old_timeout is not None:
@@ -1104,6 +1215,9 @@ class Link:
                 if self.ack_count > ack0:  # the board gave up early (ERR ota_timeout etc.)
                     break
                 chunk = image[sent:sent + OTA_CHUNK]
+                if sent + len(chunk) >= total:
+                    with self._state:
+                        final_ack, final_ok = self.ok_count + self.err_count, self.ok_count
                 if s.write(chunk) != len(chunk):
                     raise OSError("short write")
                 sent += len(chunk)
@@ -1116,14 +1230,17 @@ class Link:
             if old_timeout is not None:
                 with contextlib.suppress(Exception):
                     s.write_timeout = old_timeout
+        base_ack, base_ok = (final_ack, final_ok) if sent >= total else (ack0, ok0)
         with self._state:
             self._state.wait_for(
-                lambda: self.ok_count + self.err_count > ack0 or self._failed.is_set(), end_timeout)
-            if self.ok_count + self.err_count > ack0:
-                ok = self.ok_count > ok0
+                lambda: self.ok_count + self.err_count > base_ack or self._failed.is_set(), end_timeout)
+            if self.ok_count + self.err_count > base_ack:
+                ok = self.ok_count > base_ok
                 err = "" if ok else (self.last_err[3:].strip() or "error")
             else:
                 ok, err = False, "disconnected" if self._failed.is_set() else "timeout"
+        if ok and sent < total:     # an OK before the whole image went out is not the final reply
+            ok, err = False, "ota_incomplete"
         if ok:
             log.info("firmware upload done; board is rebooting")
         else:
@@ -1225,18 +1342,33 @@ def default_config_path() -> Path:
     return base.with_name("config.json")
 
 
+def _read_text(path: Path) -> str:
+    """Config file text. utf-8-sig tolerates a BOM (Notepad's "UTF-8" adds one). On Windows a read that overlaps
+    another writer's os.replace fails with PermissionError for a moment: retry a few times."""
+    for attempt in range(REPLACE_RETRIES):
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                return f.read()
+        except PermissionError:
+            if attempt == REPLACE_RETRIES - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    raise AssertionError("unreachable")
+
+
 def load_config(path: Path | None) -> dict:
     cfg = dict(DEFAULT_CONFIG)
     if path is None:
         path = default_config_path()
         if not path.exists():
             return cfg
-    with open(path, encoding="utf-8") as f:
-        cfg.update({k: v for k, v in json.load(f).items() if not k.startswith("_")})
+    data = json.loads(_read_text(path))
+    cfg.update({k: v for k, v in data.items() if not k.startswith("_")})
     log.debug("loaded config %s", path)
     return cfg
 
 
+REPLACE_RETRIES = 3     # attempts for os.replace / reading a config file that another process has locked for a moment
 SECRET_KEYS = ("pass", "password", "wifi_pass", "wifi_password")   # WiFi passwords never go into the config file
 
 
@@ -1251,7 +1383,7 @@ def save_config(path: Path, updates: dict | None = None, *, v2: dict | None = No
     data: dict = {}
     if path.exists():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(_read_text(path))
         except (OSError, ValueError) as e:
             raise ValueError(f"{path.name} cannot be parsed, not saved: {e}") from e
         if not isinstance(data, dict):
@@ -1263,9 +1395,40 @@ def save_config(path: Path, updates: dict | None = None, *, v2: dict | None = No
             section = {}
         section.update(v2)
         data["v2"] = section
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write `text` next to `path` under a unique temp name (two writers never share one), fsync it, then swap it in.
+    os.replace fails with PermissionError while another process (editor, antivirus, a reader) has the target open:
+    retry a few times before giving up. The temp file never outlives a failure."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(REPLACE_RETRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == REPLACE_RETRIES - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def save_config_checked(path: Path, updates: dict | None = None, *, v2: dict | None = None) -> str:
+    """save_config that returns "" on success or a one-line error text instead of raising (for the UI to show)."""
+    try:
+        save_config(path, updates, v2=v2)
+    except (OSError, ValueError) as e:
+        log.error("saving %s failed: %s", Path(path).name, e)
+        return f"{type(e).__name__}: {e}"
+    return ""
 
 
 def cmd_list_ports() -> int:
@@ -1411,7 +1574,7 @@ def main(argv=None) -> int:
         log.error("bad config file: %s", e)
         return 1
     port = args.port or cfg["port"]
-    interval = max(1.0, float(args.interval or cfg["interval"]))
+    interval = clamp_interval(args.interval or cfg["interval"])
 
     if args.pair or args.ota:
         if serial is None:
@@ -1467,8 +1630,9 @@ def main(argv=None) -> int:
                       calendar=v2["calendar"], refresh_min=v2["refresh_min"], options_loader=reload_v2_options) if use_v2 else None
     wx = WxSync(lambda: weather.weather_options(load_config(args.config))) if use_v2 else None
     link = None
+    session = backoff = None
     next_retry = 0.0
-    session = None  # link.opened_at of the connection the pusher state belongs to
+    retry = max(5.0, float(cfg["reconnect_interval"]))
     try:
         if not (args.v2 and not args.dry_run):
             if not lazy_v1:
@@ -1478,64 +1642,72 @@ def main(argv=None) -> int:
                 v1.tokc.wait_first(tok_timeout * 3 + 5)
                 time.sleep(1.0)
         if not args.dry_run:
+            import worker   # shared with the GUI (when run as a script, __main__ is registered as "epaper_host")
             link = Link(port, baud, float(cfg["handshake_timeout"]),
                         float(cfg["response_timeout"]))
+            backoff = worker.Backoff()
+            if use_v2:
+                session = worker.V2Session(link, pusher, wx, force_v2=args.v2)
         while True:
             t0 = time.monotonic()
-            msg = v1.stats() if v1 is not None and (link is None or args.once) else None
-            if link is None:
-                print(encode(msg).decode("utf-8"), end="", flush=True)
-            else:
-                if not link.connected and t0 >= next_retry:
-                    link.connect()
-                    next_retry = time.monotonic() + max(5.0, float(cfg["reconnect_interval"]))
-                    if use_v2 and not args.once and not args.v2 and link.connected:
-                        link.wait_handshake(2.0)  # READY/OK tell us v1 or v2 before the first data line
-                if args.once and args.v2:
-                    if not link.wait_response(link.handshake_timeout, after_ok=0):
-                        log.error("no handshake response; port open alone is not protocol success")
-                        return 2
-                    with link._state:
-                        baseline = link.ok_count
-                    sent = push_v2(link, pusher, t0, datetime.now().astimezone())
-                    with link._state:
-                        acked = link.ok_count - baseline
-                    if sent < len(dashboard_v2.KINDS) or acked < sent or link.err_count:
-                        log.error("v2 receipt not confirmed (timeout, ERR or disconnect); display unverified")
-                        return 2
-                    return 0
-                if args.once:
-                    if not link.wait_response(link.handshake_timeout, after_ok=0):
-                        log.error("no handshake response; port open alone is not protocol success")
-                        return 2
-                    # Ping OK precedes stats; v1 has no message IDs for stronger correlation.
-                    with link._state:
-                        baseline = link.ok_count
-                    if not link.send(msg) or not link.wait_response(link.response_timeout, after_ok=baseline):
-                        log.error("stats receipt not confirmed (timeout, ERR or disconnect); display unverified")
-                        return 2
+            try:
+                msg = v1.stats() if v1 is not None and (link is None or args.once) else None
+                if link is None:
+                    print(encode(msg).decode("utf-8"), end="", flush=True)
                 else:
-                    if use_v2 and link.connected and session != link.opened_at:
-                        session = link.opened_at
-                        pusher.reset()
-                    proto = ("v2" if args.v2 else link.negotiate()) if use_v2 else "v1"
-                    if proto == "v2":
-                        if link.connected:
-                            try:
-                                wx.sync(link)    # offline weather settings: once per connection / change
-                            except Exception as e:  # noqa: BLE001 - optional feature, never break the host
-                                log.warning("weather sync failed: %s", e)
-                        push_v2(link, pusher, t0, datetime.now().astimezone())
-                    elif proto == "v1" or not link.has_response:
-                        # v1 firmware, or a board that has not answered anything (original behaviour)
-                        if v1 is None:
-                            v1 = V1Stack()
-                        link.send(v1.stats())
-                    # else: replied to the first ping but the v2 probe is still pending - hold stats
-                    link.diagnose()
+                    if not link.connected and t0 >= next_retry:
+                        link.connect()
+                        next_retry = time.monotonic() + retry
+                        if use_v2 and not args.once and not args.v2 and link.connected:
+                            link.wait_handshake(2.0)  # READY/OK tell us v1 or v2 before the first data line
+                    if args.once and args.v2:
+                        if not link.wait_response(link.handshake_timeout, after_ok=0):
+                            log.error("no handshake response; port open alone is not protocol success")
+                            return 2
+                        with link._state:
+                            baseline = link.ok_count
+                        sent = push_v2(link, pusher, t0, datetime.now().astimezone())
+                        with link._state:
+                            acked = link.ok_count - baseline
+                        if sent < len(dashboard_v2.KINDS) or acked < sent or link.err_count:
+                            log.error("v2 receipt not confirmed (timeout, ERR or disconnect); display unverified")
+                            return 2
+                        return 0
+                    if args.once:
+                        if not link.wait_response(link.handshake_timeout, after_ok=0):
+                            log.error("no handshake response; port open alone is not protocol success")
+                            return 2
+                        # Ping OK precedes stats; v1 has no message IDs for stronger correlation.
+                        with link._state:
+                            baseline = link.ok_count
+                        if not link.send(msg) or not link.wait_response(link.response_timeout, after_ok=baseline):
+                            log.error("stats receipt not confirmed (timeout, ERR or disconnect); display unverified")
+                            return 2
+                    elif link.connected:
+                        proto = session.step(t0, datetime.now().astimezone()) if use_v2 else "v1"
+                        if proto == "v2":
+                            pass     # session.step already pushed the due blocks
+                        elif proto == "v1" or not link.has_response:
+                            # v1 firmware, or a board that has not answered anything (original behaviour)
+                            if v1 is None:
+                                v1 = V1Stack()
+                            link.send(v1.stats())
+                        # else: replied to the first ping but the v2 probe is still pending - hold stats
+                        link.diagnose()
+                if backoff is not None:
+                    backoff.reset()
+            except KeyboardInterrupt:
+                raise
+            except Exception:  # noqa: BLE001 - one bad iteration must not end the host
+                if args.once or backoff is None:
+                    raise
+                delay = backoff.next()
+                log.exception("push loop error, retrying in %.0f s", delay)
+                time.sleep(delay)
+                continue
             if args.once:
                 return 0
-            time.sleep(max(0.0, interval - (time.monotonic() - t0)))
+            time.sleep(loop_wait(link is None or link.connected, interval, retry, time.monotonic() - t0))
     except KeyboardInterrupt:
         log.info("bye")
         return 130 if args.once else 0
@@ -1549,4 +1721,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("epaper_host", sys.modules[__name__])   # worker.py imports us by name: share this instance
     sys.exit(main())

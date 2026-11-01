@@ -19,7 +19,7 @@ from test_dashboard_v2 import NOW, FakeMouse, FakeTm, V2Serial, reading, snapsho
 from test_gui import READY_V2, drain_until
 
 GEO_BODY = {"results": [
-    {"name": "上海", "latitude": 31.22222, "longitude": 121.45806, "country": "中国", "admin1": "上海市"},
+    {"id": 1796236, "name": "上海", "latitude": 31.22222, "longitude": 121.45806, "country": "中国", "admin1": "上海市"},
     {"name": "Shanghai", "latitude": 31.2, "longitude": 121.5, "country": "China", "admin1": "Shanghai"},
     {"name": "bad", "latitude": 99, "longitude": 0},
     {"name": "bad2", "latitude": "x", "longitude": 0},
@@ -69,12 +69,22 @@ class GeocodeTests(unittest.TestCase):
 
         def fetch(url, timeout):
             seen.append((url, timeout))
+            if "/v1/get?" in url:
+                return json.dumps({"id": 1796236, "name": "Shanghai"}).encode()
             return json.dumps(GEO_BODY).encode()
         res = weather.search_city(" 上海 ", fetch=fetch)
-        self.assertEqual([r["place"] for r in res], ["上海", "Shanghai"])
+        # 中文名换成英文名给板子（板子字库缺字），标签仍是中文
+        self.assertEqual([r["place"] for r in res], ["Shanghai", "Shanghai"])
         self.assertEqual((res[0]["lat"], res[0]["lon"]), (31.2222, 121.4581))
         self.assertIn("上海 · 上海市 · 中国", res[0]["label"])
-        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen), 2)
+
+    def test_search_keeps_chinese_name_when_lookup_fails(self):
+        def fetch(url, timeout):
+            if "/v1/get?" in url:
+                raise OSError("offline")
+            return json.dumps(GEO_BODY).encode()
+        self.assertEqual(weather.search_city("上海", fetch=fetch)[0]["place"], "上海")
 
     def test_no_results_key_and_blank_name(self):
         self.assertEqual(weather.search_city("zzzz", fetch=lambda u, t: b'{"generationtime_ms":0.3}'), [])

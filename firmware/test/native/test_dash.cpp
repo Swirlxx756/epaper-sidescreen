@@ -274,6 +274,14 @@ static void test_v1() {
   CHECK(r.ok);
   CHECK_STR(v2.s.time.c_str(), "--");
   CHECK(v2.s.cpu == -1 && !v2.s.hasGpu);
+  // Non-finite numbers ("nan" / "inf" parse as doubles) must not reach lround().
+  for (const char* bad : {"nan", "NaN", "inf", "-inf", "Infinity"}) {
+    ViewState v3;
+    r = feed(v3, std::string("{\"v\":1,\"type\":\"stats\",\"cpu\":\"") + bad + "\",\"mem\":\"" + bad + "\",\"gpu\":\"" + bad + "\"}");
+    CHECK(r.ok && v3.s.cpu == -1 && v3.s.mem == -1 && v3.s.gpu == -1);
+  }
+  r = feed(v2, "{\"v\":1,\"type\":\"stats\",\"cpu\":\"250\",\"mem\":-5}");
+  CHECK(r.ok && v2.s.cpu == 100 && v2.s.mem == 0);  // finite out-of-range values still clamp
 
   // Errors
   CHECK(feed(v, "").blank);

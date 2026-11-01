@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -27,8 +28,13 @@ PLACE_MAX_BYTES = 23
 AFTER_MIN_RANGE = (1, 240)
 AFTER_MIN_DEFAULT = 10
 WX_CMD_TIMEOUT_S = 5.0
-UNSUPPORTED_MARKS = ("unknown", "bad_type", "unsupported")
+UNSUPPORTED_MARKS = ("unknown", "bad_type", "unsupported")   # ERR texts of a firmware that lacks a message type
 USER_AGENT = "epaper-sidescreen-host"
+
+
+def is_unsupported(err: str) -> bool:
+    """An ERR reason that means "this firmware does not know that message type" (weather, page, image ...)."""
+    return any(m in (err or "") for m in UNSUPPORTED_MARKS)
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +93,49 @@ def weather_config(on: bool, place: str, lat, lon, after_min) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 天气页预览：上位机自己拉一份和板子同样的 Open-Meteo 预报（交给固件的解析 / 绘图代码出图，见 gui.py）
+# ---------------------------------------------------------------------------
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+FORECAST_TIMEOUT_S = 10.0
+FORECAST_CACHE_S = 600.0
+
+
+def forecast_url(lat: float, lon: float) -> str:
+    """和固件 wxb::requestUrl（firmware/src/weather_parse.cpp）一字不差：同样的字段、同样的 %.4f。"""
+    return (f"{FORECAST_URL}?latitude={lat:.4f}&longitude={lon:.4f}&timezone=auto"
+            "&forecast_days=4&forecast_hours=12"
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"
+            "&hourly=temperature_2m,precipitation_probability"
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset")
+
+
+def fetch_forecast(lat: float, lon: float, fetch=None, timeout: float = FORECAST_TIMEOUT_S) -> bytes:
+    """同步拉一份预报原文（调用方放到后台线程）。网络失败抛 OSError。"""
+    return (fetch or _http_get)(forecast_url(lat, lon), timeout)
+
+
+class ForecastCache:
+    """按 (lat, lon) 缓存预报原文 FORECAST_CACHE_S 秒；换了城市就重新拉。不依赖 tkinter，线程安全。"""
+
+    def __init__(self, fetch=None, clock=time.monotonic, ttl: float = FORECAST_CACHE_S):
+        self._fetch, self._clock, self._ttl = fetch, clock, ttl
+        self._lock = threading.Lock()
+        self._key: tuple[float, float] | None = None
+        self._body = b""
+        self._at = 0.0
+
+    def get(self, lat: float, lon: float, force: bool = False) -> bytes:
+        key = (round(lat, 4), round(lon, 4))
+        with self._lock:
+            if not force and key == self._key and self._clock() - self._at < self._ttl:
+                return self._body
+        body = fetch_forecast(lat, lon, self._fetch)
+        with self._lock:
+            self._key, self._body, self._at = key, body, self._clock()
+        return body
+
+
+# ---------------------------------------------------------------------------
 # 城市搜索（Open-Meteo 地理编码）
 # ---------------------------------------------------------------------------
 def _http_get(url: str, timeout: float) -> bytes:
@@ -95,9 +144,14 @@ def _http_get(url: str, timeout: float) -> bytes:
         return r.read()
 
 
-def geocode_url(name: str, count: int = GEOCODE_COUNT) -> str:
-    q = urllib.parse.urlencode({"name": name, "count": count, "language": "zh", "format": "json"})
+def geocode_url(name: str, count: int = GEOCODE_COUNT, language: str = "zh") -> str:
+    q = urllib.parse.urlencode({"name": name, "count": count, "language": language, "format": "json"})
     return f"{GEOCODE_URL}?{q}"
+
+
+def geocode_get_url(place_id, language: str = "en") -> str:
+    q = urllib.parse.urlencode({"id": place_id, "language": language})
+    return f"{GEOCODE_URL.rsplit('/', 1)[0]}/get?{q}"
 
 
 def parse_geocode(payload: dict) -> list[dict]:
@@ -114,7 +168,7 @@ def parse_geocode(payload: dict) -> list[dict]:
         for p in parts:
             if p not in seen:
                 seen.append(p)
-        out.append({"place": truncate_place(r["name"]), "lat": round(lat, 4), "lon": round(lon, 4),
+        out.append({"id": r.get("id"), "place": truncate_place(r["name"]), "lat": round(lat, 4), "lon": round(lon, 4),
                     "label": " · ".join(seen) + f"  ({lat:.2f}, {lon:.2f})"})
     return out
 
@@ -124,7 +178,17 @@ def search_city(name: str, fetch=_http_get, timeout: float = GEOCODE_TIMEOUT_S) 
     name = name.strip()
     if not name:
         return []
-    return parse_geocode(json.loads(fetch(geocode_url(name), timeout).decode("utf-8")))
+    found = parse_geocode(json.loads(fetch(geocode_url(name), timeout).decode("utf-8")))
+    for r in found:
+        # 板子的中文字库只有几百个常用字（「阿德莱德」会缺字），屏幕上的地名用英文名；列表里仍显示中文。
+        if not r["place"].isascii() and r.get("id") is not None:
+            try:
+                en = json.loads(fetch(geocode_get_url(r["id"], "en"), timeout).decode("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(en, dict) and isinstance(en.get("name"), str) and en["name"].isascii() and en["name"]:
+                r["place"] = truncate_place(en["name"])
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +241,10 @@ class WxSync:
             except Exception as e:  # noqa: BLE001 - 回调不能拖垮推送
                 log.warning("weather listener failed: %s", e)
 
+    def resync(self) -> None:
+        """The board forgot its settings (it rebooted): send them again on the next sync()."""
+        self._key = None
+
     def sync(self, link) -> bool:
         """需要时发一次；返回 True = 这次调用向板子发了命令。"""
         msg = wx_cfg_msg(self._get_opts())
@@ -199,7 +267,7 @@ class WxSync:
                 return True                           # 下一轮再试一次
         else:
             self._attempts = -1                       # ERR：板子明确拒绝，不再试
-        if any(m in err for m in UNSUPPORTED_MARKS):
+        if is_unsupported(err):
             self._log_once("unsupported", "board firmware has no weather page yet (wx_cfg: %s); "
                            "it will sync after a firmware upgrade", err)
             self._emit("unsupported", err)

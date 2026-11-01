@@ -106,6 +106,12 @@ inline void hostToPanel(uint8_t* black, uint8_t* red, size_t n) {
   }
 }
 
+// img_end of an image that is already stored (same compressed size and crc32): nothing to write. The host
+// re-pushes the same TODO page after every reconnect and each save is a 12 KB flash erase + write.
+inline bool sameAsStored(bool has, uint32_t storedSize, uint32_t storedCrc, uint32_t size, uint32_t crc) {
+  return has && storedSize == size && storedCrc == crc;
+}
+
 // Chunk assembler. The caller owns the buffer (size bytes). Every call returns nullptr on success or the error
 // text that follows "ERR ". A rejected chunk keeps the transfer alive (the host may resend); end() always
 // finishes it. Nothing here touches the stored image: the caller commits only after end() returns nullptr.

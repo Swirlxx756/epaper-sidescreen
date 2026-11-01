@@ -97,11 +97,12 @@ v2 消息与 v1 一样回 `OK` / `ERR <原因>`。`READY` 行改为 `READY epape
 
 ### 连接
 
-- 板子连上 WiFi 后，在 **TCP 7330** 端口等上位机连接。同一时间只服务一个 TCP 客户端；新客户端连上时，旧的被断开。
+- 板子连上 WiFi 后，在 **TCP 7330** 端口等上位机连接。同一时间只服务一个 TCP 客户端；新客户端连上时，旧的被断开。例外（固件 1.7.0 起）：旧客户端正在升级固件（`ota_begin` 之后）或传待办图片（`img_begin` 之后、`img_end` 之前）时，新连接被直接关闭，旧连接不受影响；传输结束（或断线、超时）后新连接才能接入。
+- 固件 1.7.0 起每一行回复和 DIAG 都用一次 `write()` 发出（不会被拆成两个 TCP 段），连接上开了 TCP keepalive（空闲 30 秒后每 10 秒探测，3 次无应答即视为断线）；写失败时板子关闭这个客户端。DIAG 行是可选的：socket 发送缓冲快满时（上位机不读数据）直接丢弃，不阻塞主循环。
 - 客户端连上后，板子先发一行 `READY epaper-sidescreen v2 <panel> <宽>x<高>`，之后一行 JSON 进、一行 `OK` / `ERR <原因>` 出，和串口一样。
 - 上位机的端口写法：`tcp://<IP 或主机名>[:端口]`（端口默认 7330）。串口仍写 `COM3`。
 - 任何传输上收到的有效消息都算"在线"（`OFFLINE_TIMEOUT_MS` 不变）。
-- 固件 1.3.1 起，`DIAG ...` 诊断行除了 USB 串口，也发给当前 TCP 客户端（刷新完成 `DIAG epd refresh done ...`、驱动故障 `DIAG epd fault ...` / `DIAG display stopped ...` 等）。屏幕已故障时，新连上的客户端在 `READY` 之后马上收到这两行。故障后板子照常回 `OK`，只是不再刷新，要按 EN 复位键重启。
+- 固件 1.3.1 起，`DIAG ...` 诊断行除了 USB 串口，也发给当前 TCP 客户端（刷新完成 `DIAG epd refresh done ...`、驱动故障 `DIAG epd fault ...` / `DIAG display stopped ...` 等）。屏幕已故障时，新连上的客户端在 `READY` 之后马上收到这两行。故障后板子照常回 `OK`，只是不再刷新。固件 1.7.0 起，故障时先尽力让屏幕进入省电状态（不等 BUSY 直接发断电 / 深度睡眠命令，`DIAG epd fault sleep sent ...`），然后约 3 分钟后自动重启（`DIAG recovery: auto reboot in 180 s (fault reboot N of 3)`，重启前 `DIAG recovery: rebooting now`）；连续 3 次故障重启后不再自动重启（`DIAG recovery: off, ...`，需要断电重插），重启次数记在 RTC 内存里，一次刷新成功就清零，断电也清零。重启后的那次开机会打印 `DIAG recovery: boot after fault reboot N of 3`，新连上的 TCP 客户端也会收到这一行。升级或传图期间不会自动重启。
 
 ### 发现（UDP 7331）
 
@@ -160,7 +161,7 @@ WIFI {"type":"status","st":"connected","ssid":"Home-2.4G","ip":"192.168.1.50","r
 | `{"v":2,"type":"wx_status"}` | 查询 | 先一行 `WX {...}`，再 `OK` |
 
 - `on`：必填，布尔值。`false` 时其余字段被忽略。
-- `place` / `lat` / `lon`：要给就三个一起给（缺哪个回 `ERR missing_field <名>`）。`place` 1–23 字节 UTF-8（不能有控制字符、`"`、`\`），`lat` -90..90，`lon` -180..180；不合格回 `ERR bad_field place|lat|lon`。经纬度按 0.0001 度取整保存。都不给 = 沿用板子上已存的地点（还没有地点时，开启后天气页显示 `NO CITY SET`）。
+- `place` / `lat` / `lon`：要给就三个一起给（缺哪个回 `ERR missing_field <名>`）。`place` 1–23 字节合法 UTF-8（不能有控制字符、`"`、`\`；1.7.0 起非法 UTF-8 序列回 `ERR bad_field place`），`lat` -90..90，`lon` -180..180；不合格回 `ERR bad_field place|lat|lon`。经纬度按 0.0001 度取整保存。都不给 = 沿用板子上已存的地点（还没有地点时，开启后天气页显示 `NO CITY SET`）。
 - `after_min`：上位机离线多少分钟后显示天气，1..240，不给 = 沿用已存的值（默认 10）。实际等待时间不会短于 `OFFLINE_TIMEOUT_MS`（120 秒）。回 `ERR bad_field after_min`。
 - 保存到 NVS 命名空间 `wx`；内容没变就不写。上位机每次（重新）连上都可以重发同一条，板子不会因此重取或重画。`reset_settings` / 长按 BOOT 恢复出厂会一并清掉。写 NVS 失败回 `ERR nvs_write`。这两条命令不算"上位机在线"，不影响离线计时。
 - `wx_status` 的 `WX` 行：
@@ -170,7 +171,7 @@ WX {"type":"status","on":true,"place":"上海","lat":31.23,"lon":121.47,"after_m
 ```
 
   `mode`：`dash` 或 `weather`（屏幕上现在是哪个）；`last`：最近一次取天气成功时的当地时间 `MM-DD HH:MM`，没取过为 `null`；`err`：最近一次失败的原因（成功后清空为 `null`）：`no_wifi` / `sntp`（对不上时间）/ `low_mem` / `tls`（连不上或证书不对）/ `http_<状态码>` / `too_big` / `empty` / `parse`；没有地点时 `lat`、`lon` 为 `null`，`place` 为 `""`。
-- 板子每次取完天气会在 USB 串口和 TCP 客户端上发一行 `DIAG wx fetch ok <MM-DD HH:MM>` 或 `DIAG wx fetch fail <原因>`。
+- 板子每次取完天气会在 USB 串口和 TCP 客户端上发一行 `DIAG wx fetch ok <MM-DD HH:MM> stack_free=<字节>` 或 `DIAG wx fetch fail <原因> stack_free=<字节>`（`stack_free` 是取数据任务栈的历史最小剩余，1.7.0 起；老固件没有这个后缀）。取数据任务超过 90 秒还没结束，板子放弃它：`DIAG wx fetch watchdog: ...`，按失败处理（原因 `timeout`，5 分钟后重试）；旧任务真正退出之前不会开新的取数据。升级固件或传待办图片期间不开始取数据。
 
 ### 什么时候显示天气
 
@@ -200,7 +201,7 @@ WX {"type":"status","on":true,"place":"上海","lat":31.23,"lon":121.47,"after_m
 - `p`：`auto` / `dash` / `weather` / `todo`。缺 → `ERR missing_field p`；其他值（含大小写不同）→ `ERR bad_field p`。成功回 `OK`。
 - `auto` = 原来的行为：上位机在线显示仪表盘，离线超过 `after_min` 且天气已配置则显示天气页。
 - `dash` / `weather` / `todo` = 不管上位机在不在线，一直显示该页，直到再发 `auto`。强制页下收到的 `dash` / `quota` / … 照常更新板子里的数据，只是不显示。强制 `dash` / `todo` 时离线天气规则不起作用，也不取天气。
-- 强制 `weather`：板子没有天气数据或数据超过 30 分钟时马上取（需要 WiFi 和地点，即使 `wx_cfg` 的 `on` 是 `false`；上次取失败则等 5 分钟重试间隔）。取不到时画天气页已有的 `STALE` / `NO WIFI` / `NO CITY SET`。第一次切到天气页且还没有数据、又有取数据任务在跑时，板子最多等 30 秒（取完为止）再画，避免先画一屏空占位。
+- 强制 `weather`：板子没有天气数据或数据超过 30 分钟时马上取（需要 WiFi 和地点，即使 `wx_cfg` 的 `on` 是 `false`；上次取失败则等 5 分钟重试间隔）。取不到时画天气页已有的 `STALE` / `NO WIFI` / `NO CITY SET`。第一次切到天气页且还没有数据、又有取数据任务在跑时，板子最多等 30 秒（取完为止）再画，避免先画一屏空占位。等满 30 秒还没取到时先画占位页；1.7.0 起，之后这次取数据成功时板子会像 `refresh_now` 那样绕过一次 180 秒间隔，马上把真实数据画出来（只有"占位页刚画出、数据随后到达"这一种情况，后续的 30 分钟刷新不绕过）。
 - 强制 `todo`：没有收到过待办图片时画空状态页：`TODO` 标题 + `NO TODOS` / `Add them in the PC app`。
 - 保存在 NVS 命名空间 `page`（键 `p`，一个字节），重启后保持；值没变不重复写。`reset_settings` / 长按 BOOT 恢复出厂会清回 `auto`（同时清掉已存的待办图片）。写 NVS 失败回 `ERR nvs_write`。
 - 切页本身只改板子内部状态；屏幕什么时候重画由刷新调度决定（见 `refresh_now`）。主机的手动操作应在 `page` 之后紧接着发 `refresh_now`；板子不会因为 `page` 自动绕过 180 秒。
@@ -271,7 +272,7 @@ PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
 - `img_end`：板子检查是否收满（`ERR incomplete`）、crc（`ERR bad_crc`）、整个载荷能否按上面的规则解码（`ERR bad_rle`）；都过了才写入保存，回 `OK`。无论成败，这次传输到此结束。没有进行中的传输 → `ERR no_transfer`。保存失败 → `ERR flash_write`。
 - **失败或中断的传输绝不替换上一份好图片**：任何 `ERR`、超时、断线、重新 `img_begin` 之后，已保存的图片和屏幕都不变。例外：保存这一步本身（`flash_write`）失败时旧图片已被擦掉，板子之后按"没有图片"处理。
 - **超时**：一次未完成的传输，20 秒没有收到新的（被接受的）`img_chunk` 就被丢弃，板子发一行 `DIAG img timeout`（不发 `ERR`，免得和命令回复错位）；之后再来的块回 `ERR no_transfer`。
-- 推送成功后，主机一般接着发 `page`（`todo`）和 `refresh_now`。板子不会因为 `img_end` 自动绕过 180 秒；待办页显示着时，新图片（crc 不同）让页面内容变化，和其他变化一样走 180 秒规则。`img_end` 收到的图片 crc 和已存的一样时，页面内容没变，不会自己重画（要重画请 `refresh_now`）。
+- 推送成功后，主机一般接着发 `page`（`todo`）和 `refresh_now`。板子不会因为 `img_end` 自动绕过 180 秒；待办页显示着时，新图片（crc 不同）让页面内容变化，和其他变化一样走 180 秒规则。`img_end` 收到的图片 crc 和已存的一样时，页面内容没变，不会自己重画（要重画请 `refresh_now`）。1.7.0 起，大小和 crc 都和已存图片相同的 `img_end` 直接回 `OK`，不再擦写闪存（上位机重连后重新推同一张图是常态）。
 
 **保存**：压缩载荷连同 16 字节头（魔数、长度、crc32）存在默认分区表里本来没人用的 `spiffs` 数据分区（0x290000，1.4 MB，直接用 `esp_partition` 读写，不挂文件系统），先擦 16 KB 再写数据最后写头，所以写到一半断电只会变成"没有图片"。NVS 分区只有 20 KB，已经放了仪表盘快照，放不下 12 KB 的块。开机读头并校验 crc，通过才算有图片。显示时板子把压缩数据读进临时堆缓冲（`size` 字节）解码到屏幕缓冲，再释放；没有额外的 30 KB 图像缓冲。没有 `spiffs` 分区（自定义分区表去掉了它）时无处保存，`img_end` 回 `ERR flash_write`。
 
@@ -304,6 +305,7 @@ PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
 
 - 通过 WiFi 刷入的新固件第一次启动后处于"待确认"状态。有 TCP 客户端连上，或者收到第一条有效消息，它才被确认。
 - 确认之前如果板子重启（新固件起不来、死机重启、按复位、断电），引导程序自动回到上一个固件。
+- 1.7.0 起，确认调用本身失败（读状态或写入出错）时不再当作已确认，下一条有效消息或下一个 TCP 客户端会再试一次（`DIAG ota confirm failed, will retry` 只打一次）。
 - 用 USB 刷的固件不需要确认。
 
 ### 版本

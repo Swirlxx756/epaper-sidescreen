@@ -46,17 +46,25 @@ void begin(uint32_t now) {
 
   wx = wxp::Cfg();
   if (p.begin(NS_WX, true)) {
-    char place[WX_PLACE_MAX + 1] = "";
-    if (p.isKey("place")) p.getString("place", place, sizeof(place));
-    double lat = p.getDouble("lat", 1000), lon = p.getDouble("lon", 1000);
-    wx.on = p.getUChar("on", 0) != 0;
-    uint16_t am = p.getUShort("after", WX_AFTER_MIN_DEFAULT);
-    if (wxp::validAfter(am)) wx.afterMin = am;
-    if (wxp::validPlace(place, strlen(place)) && wxp::validLat(lat) && wxp::validLon(lon)) {
-      wx.hasLoc = true;
-      strlcpy(wx.place, place, sizeof(wx.place));
-      wx.lat = lat;
-      wx.lon = lon;
+    uint8_t blob[WX_BLOB_SIZE];
+    // 1.7.0+: one blob "cfg". Before: separate keys (on / after / place / lat / lon), read when there is no blob.
+    if (p.isKey("cfg")) {
+      if (p.getBytesLength("cfg") != WX_BLOB_SIZE || p.getBytes("cfg", blob, sizeof(blob)) != WX_BLOB_SIZE ||
+          !wxp::decodeCfg(blob, sizeof(blob), wx))
+        wx = wxp::Cfg();  // corrupt blob: defaults, not a half-read config
+    } else {
+      char place[WX_PLACE_MAX + 1] = "";
+      if (p.isKey("place")) p.getString("place", place, sizeof(place));
+      double lat = p.getDouble("lat", 1000), lon = p.getDouble("lon", 1000);
+      wx.on = p.getUChar("on", 0) != 0;
+      uint16_t am = p.getUShort("after", WX_AFTER_MIN_DEFAULT);
+      if (wxp::validAfter(am)) wx.afterMin = am;
+      if (wxp::validPlace(place, strlen(place)) && wxp::validLat(lat) && wxp::validLon(lon)) {
+        wx.hasLoc = true;
+        strlcpy(wx.place, place, sizeof(wx.place));
+        wx.lat = lat;
+        wx.lon = lon;
+      }
     }
     p.end();
   }
@@ -78,10 +86,14 @@ const wxp::Cfg& wxCfg() { return wx; }
 bool wxSave(const wxp::Cfg& c) {
   Preferences p;
   if (!p.begin(NS_WX, false)) return false;
-  bool ok = p.putUChar("on", c.on ? 1 : 0) == 1 && p.putUShort("after", c.afterMin) == 2;
-  if (ok && c.hasLoc)
-    ok = p.putString("place", c.place) == strlen(c.place) && p.putDouble("lat", c.lat) == 8 &&
-         p.putDouble("lon", c.lon) == 8;
+  uint8_t blob[WX_BLOB_SIZE];
+  wxp::encodeCfg(c, blob);
+  bool ok = p.putBytes("cfg", blob, sizeof(blob)) == sizeof(blob);  // one key = one atomic NVS write
+  if (ok) {
+    // The keys of 1.5.0 / 1.6.0 are dead weight now (the blob wins anyway).
+    for (const char* k : {"on", "after", "place", "lat", "lon"})
+      if (p.isKey(k)) p.remove(k);
+  }
   p.end();
   if (ok) wx = c;
   return ok;

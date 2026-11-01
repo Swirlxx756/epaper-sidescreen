@@ -5,11 +5,14 @@
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <lwip/sockets.h>
+#include <lwip/tcp.h>
 
 #include <algorithm>
 #include <vector>
 
 #include "protocol.h"
+#include "utf8.h"
 
 namespace net {
 
@@ -40,14 +43,80 @@ static bool lineTooLong = false;
 
 static State publicState() { return retrying ? WST_FAILED : st; }
 State state() { return publicState(); }
-Print& client() { return cli; }
 
+// The client is gone for good (peer closed, or a write failed): same bookkeeping as a replaced client.
+static void dropFailedClient() {
+  if (cli) cli.stop();
+  lineLen = 0;
+  lineTooLong = false;
+  if (hd.onClientGone) hd.onClientGone();
+}
+
+// Print sink for the TCP client. Bytes are collected until the newline and then leave in ONE write(): a reply
+// printed as text + "CR LF" used to be two TCP segments, which a host reading until the first newline could see
+// split. A failed or short write means the connection is dead (or hopelessly backed up): close it.
+class TcpOut : public Print {
+ public:
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t* b, size_t n) override {
+    for (size_t i = 0; i < n;) {
+      if (len_ == sizeof(buf_)) flushNow();  // longer than any reply: send what we have
+      size_t take = std::min(n - i, sizeof(buf_) - len_);
+      memcpy(buf_ + len_, b + i, take);
+      len_ += take;
+      i += take;
+    }
+    if (len_ > 0 && buf_[len_ - 1] == 10) flushNow();
+    return n;
+  }
+  void discard() { len_ = 0; }
+
+ private:
+  void flushNow() {
+    size_t n = len_;
+    len_ = 0;
+    if (!cli || !cli.connected()) return;
+    if (cli.write(buf_, n) != n) dropFailedClient();
+  }
+  uint8_t buf_[384];
+  size_t len_ = 0;
+};
+static TcpOut tcpOut;
+
+Print& client() { return tcpOut; }
+
+// Would a write() go through without waiting? (lwip: send buffer above its low-water mark.)
+static bool socketWritable() {
+  int fd = cli.fd();
+  if (fd < 0) return false;
+  fd_set w;
+  FD_ZERO(&w);
+  FD_SET(fd, &w);
+  struct timeval tv = {0, 0};
+  return select(fd + 1, nullptr, &w, nullptr, &tv) > 0;
+}
+
+// DIAG lines are optional: when the socket is backed up (host stopped reading) they are dropped rather than
+// stalling the loop in write().
 void sendLine(const char* line) {
-  if (cli && cli.connected()) cli.println(line);
+  if (!cli || !cli.connected() || !socketWritable()) return;
+  tcpOut.println(line);
 }
 
 void dropClient() {
+  tcpOut.discard();
   if (cli) cli.stop();
+}
+
+// Dead peers (host crashed / Wi-Fi gone) otherwise hold the single client slot until a write fails.
+static void enableKeepAlive() {
+  int fd = cli.fd();
+  if (fd < 0) return;
+  int on = 1, idle = 30, intvl = 10, cnt = 3;
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
 }
 
 static const char* stateName(State s) {
@@ -97,6 +166,7 @@ void connect(const char* ssid, const char* pass) {
 }
 
 static void closeSockets() {
+  tcpOut.discard();
   if (cli) {
     cli.stop();
     if (hd.onClientGone) hd.onClientGone();
@@ -188,21 +258,7 @@ void printStatus(Print& out) {
   out.println(s);
 }
 
-// SSIDs are arbitrary bytes; only valid UTF-8 can go into JSON (and be typed back).
-static bool validUtf8(const String& s) {
-  const uint8_t* p = (const uint8_t*)s.c_str();
-  while (*p) {
-    int extra = *p < 0x80 ? 0 : (*p >> 5) == 0x6 ? 1 : (*p >> 4) == 0xE ? 2 : (*p >> 3) == 0x1E ? 3 : -1;
-    if (extra < 0) return false;
-    p++;
-    while (extra--) {
-      if ((*p & 0xC0) != 0x80) return false;
-      p++;
-    }
-  }
-  return true;
-}
-
+// SSIDs are arbitrary bytes; only valid UTF-8 (utf8.h) can go into JSON (and be typed back).
 void printPair(Print& out, const char* token) {
   JsonDocument d;
   d["type"] = "pair";
@@ -232,7 +288,7 @@ bool printScan(Print& out) {
   std::vector<Found> found;
   for (int i = 0; i < n; i++) {
     String name = WiFi.SSID(i);
-    if (name.length() == 0 || name.length() > PROTO_SSID_MAX || !validUtf8(name)) continue;
+    if (name.length() == 0 || name.length() > PROTO_SSID_MAX || !validUtf8(name.c_str(), name.length())) continue;
     int rssi = WiFi.RSSI(i);
     bool sec = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
     bool dup = false;
@@ -283,16 +339,22 @@ bool printScan(Print& out) {
 static void pollTcp() {
   WiFiClient c = server.accept();
   if (c) {
-    if (cli) {
-      cli.stop();  // the newest client wins; the old one gets nothing
-      if (hd.onClientGone) hd.onClientGone();
+    if (cli && cli.connected() && hd.keepClient && hd.keepClient()) {
+      c.stop();  // an upgrade / image transfer is running on the current client: the newcomer waits outside
+    } else {
+      if (cli) {
+        cli.stop();  // the newest client wins; the old one gets nothing
+        tcpOut.discard();
+        if (hd.onClientGone) hd.onClientGone();
+      }
+      cli = c;
+      cli.setNoDelay(true);
+      enableKeepAlive();
+      lineLen = 0;
+      lineTooLong = false;
+      tcpOut.println(hd.ready);
+      if (hd.onClient) hd.onClient();
     }
-    cli = c;
-    cli.setNoDelay(true);
-    lineLen = 0;
-    lineTooLong = false;
-    cli.println(hd.ready);
-    if (hd.onClient) hd.onClient();
   }
   if (!cli) return;
   if (!cli.connected() && cli.available() <= 0) {

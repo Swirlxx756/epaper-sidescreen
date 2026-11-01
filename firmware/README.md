@@ -42,7 +42,7 @@ env 是 `platformio.ini` 里的一套构建配置，每种板子一个。
 | env | 板子 | 屏幕连接方式 |
 |---|---|---|
 | `waveshare_esp32`（默认） | 微雪 e-Paper ESP32 Driver Board | 屏幕排线插到板载 FPC 座，不需要接线 |
-| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.6.0，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
+| `waveshare_esp32_42tri` | 同上，接 **4.2 寸 400×300 三色屏**（黑/白 + 红或黄）。**正式三色版**，固件 1.7.0，参数按实屏校准固定，带 WiFi（第 10 节）。详见第 9 节 | 同上，详见第 9 节 |
 | `waveshare_esp32_42tri_calib` | 同上，**只用于诊断**：开机显示三色校准图 | 同上，见 9.5a |
 | `esp32s3` | 通用 ESP32-S3 DevKitC | 用杜邦线接屏幕转接板，见下表 |
 
@@ -276,7 +276,7 @@ build_flags =
 - **只显示最新数据**：等待期间收到的 stats 会直接覆盖旧数据，下一次刷新只显示最新的一份。
 - **串口不中断**：复位延时、写平面（每 50 字节一次）和等待 BUSY 时都会继续读串口并回复 `OK`。`OK` 只表示消息已收到，不表示已经显示到屏幕上。
 - **离线判断**和刷新无关：120 秒没收到合法消息就算离线，到下一次刷新时显示红/黄色的 `OFFLINE` 标记。
-- **BUSY 和初始化都有超时**。超时或自动读回无法判定时，固件输出故障诊断行，此后不再刷新屏幕，但串口协议照常工作。要重试，请检查接线或修改配置后**重新上电/复位**，固件不会自动反复重试。
+- **BUSY 和初始化都有超时**。超时或自动读回无法判定时，固件输出故障诊断行，此后不再刷新屏幕，但串口协议照常工作。要重试，请检查接线或修改配置后**重新上电/复位**；1.7.0 起固件自己会在故障约 3 分钟后重启一次再试，**最多连续 3 次**（`fault_recovery.h`，重启次数存在 RTC 内存，一次刷新成功就清零，断电也清零），3 次都没救回来就停下，`DIAG recovery: off ...`。BUSY 超时的那一刻固件还会不等 BUSY 直接发断电 / 深度睡眠命令（`DIAG epd fault sleep sent ...`），避免屏幕带着高压停在刷新中。
 
 ### 9.5 串口诊断行
 
@@ -371,13 +371,13 @@ bash test/preview/build_weather_b.sh
 完整契约见 [`docs/dashboard-v2-protocol.md`](../docs/dashboard-v2-protocol.md) 的「WiFi 传输」。这里只写固件怎么做。
 
 - 开关：`config.h` 的 `ENABLE_WIFI`，默认 0；只有 `waveshare_esp32_42tri` 在 `build_flags` 里写了 `-DENABLE_WIFI=1`。别的 env 不编译任何 WiFi / NVS 代码，收到配网命令回 `ERR unsupported`。
-- 端口：TCP `7330`（同时只服务一个客户端，新连接顶掉旧的，连上先发 `READY`）；UDP `7331`（收到 `{"v":2,"type":"discover"}` 就把 `here` 单播回去）。USB 和 WiFi 可以同时用，回复发回给发来那一行的连接。
+- 端口：TCP `7330`（同时只服务一个客户端，新连接顶掉旧的，连上先发 `READY`；1.7.0 起，旧客户端正在升级固件或传待办图片时新连接被直接关闭；每行回复一次 `write()` 发出，开了 TCP keepalive，写失败就关掉这个客户端）；UDP `7331`（收到 `{"v":2,"type":"discover"}` 就把 `here` 单播回去）。USB 和 WiFi 可以同时用，回复发回给发来那一行的连接。
 - 配网：用 USB 串口发 `wifi_scan`、`wifi_set`、`wifi_status`、`wifi_clear`、`reset_settings`。从 TCP 发这些命令回 `ERR usb_only`。SSID 和密码存在 NVS 的 `wifi` 命名空间，下次开机自动连。密码不会打印。
 - 状态：WiFi 状态变化时，固件在 USB 串口主动发一行 `WIFI {"type":"status",...}`；开机在 `READY` 之后也发一次。连不上（密码错、找不到）20 秒后记为 `failed`，之后每 30 秒重试；已连上的掉线会自动重连。
 - 断电保存：最近一次收到的 `dash` / `quota` / `models` / `heat` / `mouse` 原文存在 NVS 的 `snap` 命名空间。内容有变化且距上次写入满 10 分钟才写（保护闪存）；板子从没存过时第一次不等。开机先把存的几行重放一遍，开机画面直接是上次的仪表盘（显示离线）。
 - 恢复出厂：发 `reset_settings`，或开机后按住 BOOT 键（GPIO0）5 秒，串口打印 `DIAG settings cleared`。同时清掉 WiFi、保存的最后一屏和 WiFi 升级的配对码。
 - WiFi 升级固件（1.3.1 起，`ota.cpp`）：USB 发 `pair` 拿配对码（第一次要时随机生成，存在 NVS 的 `ota` 命名空间）；TCP 上 `ota_begin` 带对配对码后，接下来的字节直接写进另一个 OTA 分区，收满校验 MD5 再切启动分区、重启。升级期间不刷新屏幕；断开、换客户端或 10 秒没数据就放弃，旧固件不动。新固件第一次启动处于"待确认"，有 TCP 客户端连上或收到有效消息才确认（`verifyRollbackLater()` 返回 true，确认时调 `esp_ota_mark_app_valid_cancel_rollback()`）；确认前重启会自动回到旧固件。每个新 TCP 客户端在 `READY` 后收到 `DIAG fw version=...`。
-- 刷新墨水屏的 23 秒里，串口、TCP、UDP 照常应答（忙等回调里会调 `pollAll()`）。唯一会卡住的是 `wifi_scan`（2–4 秒）；NVS 只在主循环里写，不在回调里写。
+- 刷新墨水屏的 23 秒里，串口、TCP、UDP 照常应答（忙等回调里会调 `pollAll()`）。唯一会卡住的是 `wifi_scan`（2–4 秒）。周期性的快照写 NVS（`settings::service`）只在主循环里做；但在回调里收到的 `wx_cfg` / `page` / `wifi_set` / `img_end` / `reset_settings` 照常写 NVS 或闪存（几十毫秒，位移 SPI 没有时序要求，不影响刷屏）。1.7.0 之前这里写的"NVS 不在回调里写"是不对的。
 - 测试：`test_dash` 里有命令解析（含 `pair` / `ota_begin`）、`kind`、写入节奏的检查；WiFi 和升级本身（`net.cpp`、`ota.cpp`）只能上板验证，电脑上没有测试。
 
 ## 11. 离线天气（固件 1.5.0 起，同样只有 `waveshare_esp32_42tri`）
@@ -389,14 +389,14 @@ bash test/preview/build_weather_b.sh
 - TLS：`WiFiClientSecure::setCACert()` 校验服务器证书链，只信任 ISRG Root X1（`weather_net.cpp` 里的 PEM，到期 2035-06-04）。证书校验需要时间，所以任务先 SNTP 对时（最多等 15 秒，失败报 `sntp`）。页面上的时间用返回的当地时间，不依赖板子时区。
 - 解析：`weather_parse.cpp` 用 ArduinoJson 过滤文档只保留用到的字段，输出 `wxb::WeatherB`；提醒文字（雷暴 / 雪 / 暴雨 / 高温 / 低温）也在这里推出。
 - 页面只在内容签名变化时重画（`ViewState::signature()` 在天气模式下用 `wxb::signature(wx)`），走原来的 `RefreshScheduler`，所以两次刷新仍然至少隔 180 秒。
-- NVS 命名空间 `wx` 存 `on` / `place` / `lat` / `lon` / `after`；同样的 `wx_cfg` 重复发不会写 NVS。
+- NVS 命名空间 `wx` 存一个 46 字节的整块 `cfg`（`weather_policy.h` 的 `encodeCfg` / `decodeCfg`：版本、`on`、有无地点、`after`、`place`、`lat`、`lon`），一次写入、掉电不会写成一半；1.5.0 / 1.6.0 留下的分开的键（`on` / `place` / `lat` / `lon` / `after`）在没有整块时读一次，下次保存时迁移并删掉。同样的 `wx_cfg` 重复发不会写 NVS；地点换了会同时清掉上次失败的原因。
 - 只能上板验证的部分：WiFi + TLS + SNTP 的实际握手、证书链（电脑上用 `openssl s_client -CAfile` 验过链能到 ISRG Root X1，但没有在 mbedTLS 上跑过）、任务栈够不够、与刷屏同时进行时的表现。
 
 ## 12. 手动切页、待办页、立即刷新（固件 1.6.0 起）
 
 契约见 [`docs/dashboard-v2-protocol.md`](../docs/dashboard-v2-protocol.md) 的「手动切页、待办页、立即刷新」。
 
-- **切页**：`page` 把 `auto|dash|weather|todo` 存到 NVS 命名空间 `page`（`settings::pageSave`），`main.cpp` 的 `wxService()` 据此设置 `view.weather` / `view.todo`。强制 `weather` 时按 `page_policy.h` 的 `forcedFetchDue` 取数据（没有数据或超过 30 分钟，不要求 `wx_cfg` 开启），第一次取数据期间 `refreshIfNeeded()` 最多挂起 30 秒（`holdForFetch`）。`page_status` 回 `PAGE {...}`。
+- **切页**：`page` 把 `auto|dash|weather|todo` 存到 NVS 命名空间 `page`（`settings::pageSave`），`main.cpp` 的 `wxService()` 据此设置 `view.weather` / `view.todo`。强制 `weather` 时按 `page_policy.h` 的 `forcedFetchDue` 取数据（没有数据或超过 30 分钟，不要求 `wx_cfg` 开启），第一次取数据期间 `refreshIfNeeded()` 最多挂起 30 秒（`holdForFetch`）；等满 30 秒仍画了占位页时，数据随后取到会触发一次 `refreshNow`（`page_policy.h` 的 `bypassAfterFetch`，1.7.0 起），真实数据马上显示，不用再等 180 秒。`page_status` 回 `PAGE {...}`。
 - **待办图片**：`img_begin` / `img_chunk` / `img_end` 由 `img_rx.h` 的 `imgrx::Rx` 组装（暂存区是 `malloc(size)` 的堆缓冲，只在传输期间存在，20 秒没有新块就丢弃并发 `DIAG img timeout`），校验 crc32 和 RLE 之后才写入 `todo_store.cpp`：默认分区表里没用的 `spiffs` 数据分区（0x290000），直接 `esp_partition_*` 读写，16 字节头最后写。显示时 `ui.cpp` 的 `drawTodo()` 把压缩数据读进临时缓冲，直接解码进屏幕的两个平面再转成面板极性（`imgrx::hostToPanel`），不需要新字库、也没有额外的 30 KB 缓冲。没有图片画 `NO TODOS` 空状态页。
 - **立即刷新**：`refresh_now` 设 `RefreshScheduler::refreshNow`，`decideRefresh()` 看到它就跳过 `EPD_TRI_MIN_REFRESH_MS` 并且内容没变也重画，一次有效；刷新进行中收到的留到这次刷完立刻执行。自动更新仍然是 180 秒。厂商建议三色屏两次刷新至少隔 180 秒，频繁强刷由用户自己决定。
 - 这些命令都不算"上位机在线"。`reset_settings` / 长按 BOOT 会把页面清回 `auto` 并擦掉待办图片。
@@ -409,3 +409,30 @@ g++ -std=c++17 -Wall -Wextra -DARDUINO=100 -DARDUINOJSON_ENABLE_ARDUINO_STRING=0
   `test_img` 覆盖：crc32 / base64、RLE 编码（规范）与解码（含非法流）、共享整页样例、分块重组（乱序、重复、越界、`bad_crc`、`incomplete`、`bad_rle`、超时、重新开始）、`page` / `page_status` / `refresh_now` / `img_*` 的解析和错误码、强制页规则、`refresh_now` 只绕过一次间隔。
 - 只能上板验证的部分：`esp_partition` 读写 `spiffs` 分区、屏幕上的实际画面、与刷屏同时收图片时的表现、`low_mem` 阈值。
 - 固件体积：1.5.0 → 1.6.0 增加约 5 KB flash、0.9 KB RAM；OTA 应用分区 1.31 MB，1.6.0 用 85.1%。
+
+## 13. 1.7.0 可靠性改动
+
+只改稳定性，协议和画面不变。逐项对应的代码和测试：
+
+| 改动 | 代码 | 测试 |
+|---|---|---|
+| BUSY 超时 / 任何驱动故障：不等 BUSY 直接发断电 + 深度睡眠（`0x02` `0x07 0xA5`，v2_new 是 `0x10 0x03`） | `epd_tri.cpp` `emergencySleep()` | `test_tri`：三条路径 + 初始化超时 + 探测不稳定时不发 |
+| 故障 3 分钟后自动重启，RTC 计数最多连续 3 次，一次刷新成功清零，DIAG 报告 | `fault_recovery.h`、`main.cpp` `faultRecovery()` | `test_tri` `test_fault_recovery` |
+| `img_end` 和已存图片大小 + crc 相同：回 `OK` 不擦写 | `img_rx.h` `sameAsStored()`、`main.cpp` `runImg` | `test_img` |
+| OTA 确认失败不再当作已确认（`CONFIRM_OK` / `NOT_PENDING` / `FAILED`），下次再试 | `ota.cpp`、`main.cpp` `confirmFirmware()` | 只能上板 |
+| 星期推算：日期字段必须是数字，取模不出负数 | `weather_parse.cpp` | `test_weather` |
+| 天气 HTTP 正文流式读取，超过 `BODY_MAX`（12 KB）立即放弃，另有无数据 10 秒 / 总 30 秒超时 | `weather_net.cpp` `readBody()` | 只能上板 |
+| 回复 / DIAG 每行一次 `write()`；TCP keepalive；DIAG 在发送缓冲将满时丢弃；写失败关闭客户端 | `net.cpp` `TcpOut` | 只能上板 |
+| 升级 / 传图期间新 TCP 连接被关闭，不顶掉旧的 | `net.cpp` `pollTcp()`、`Handlers::keepClient` | 只能上板 |
+| 天气任务 90 秒看门狗（原因 `timeout`），任务真正退出前不开新取数据；每次取数据报栈余量；升级 / 传图时不取数据 | `weather_net.cpp`、`main.cpp` | `test_weather`（`fetchOverdue`）；任务本身只能上板 |
+| 天气地点必须是合法 UTF-8（和 Wi-Fi 扫描共用 `utf8.h`） | `weather_policy.h`、`utf8.h` | `test_weather` |
+| 强制天气页画了占位后数据到达：绕过一次 180 秒（选了"绕过"，没有拉长 30 秒等待） | `page_policy.h`、`main.cpp` | `test_img` |
+| 天气配置存成一个 NVS 整块，旧键读一次后迁移 | `settings.cpp`、`weather_policy.h` | `test_weather`（编码 / 解码 / 损坏） |
+| `signature()` 不再每轮循环重算：先看间隔是否允许刷新；有改动用 `markDirty()` 通知，最长 1 秒复查一次；刷新时间点不变 | `refresh_policy.h`、`main.cpp` | `test_img`（逐点对比刷新时刻、计数） |
+| 删掉证书 PEM 后多余的 `# ISRG Root X2` 文本；`toPct` 拒绝 nan / inf；换地点清掉上次失败原因；`test_tri` 的初始化器警告 | 各自文件 | `test_dash`、`test_tri`（用 `-Wall -Wextra` 编译无警告） |
+
+没做的：
+- **F18（三色版编译掉 v1 路径省 RAM）**：三色版仍接受 v1 消息（协议文档和测试都覆盖），能省的只有 `Stats` 结构里十几个 `String`，约几百字节，不值得加编译开关。
+- **F19（硬件 SPI 驱动屏幕）**：现在的位移 SPI 是照厂商时序写的，并且有模拟屏幕的测试，换成硬件 SPI 要重新在实屏上验证，不是小改动。
+
+测试命令和之前一样（`test_img` 必须在 `firmware/` 下跑）。固件体积：1.6.0 → 1.7.0，`waveshare_esp32_42tri` flash +2.3 KB、RAM +0.7 KB；`waveshare_esp32` flash +2.0 KB、RAM +0.1 KB。

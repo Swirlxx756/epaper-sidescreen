@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import queue
+import re
 import sys
 import tempfile
 import time
@@ -17,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dashboard_v2 as dv
 import epaper_host as host
 import gui
+import weather
 from test_dashboard_v2 import NOW, FakeMouse, FakeTm, V2Serial, reading, snapshot
 from test_wifi import FAULT_LINES, FW_LINE, OTA_TOKEN, REFRESH_LINE, SECRET, FakeBoard, WifiSerial, fw_image
 
@@ -34,7 +36,7 @@ class SaveConfigTests(unittest.TestCase):
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def test_creates_missing_file(self):
-        gui.save_v2_config(self.path, primary="total")
+        gui.save_config(self.path, v2=dict(primary="total"))
         self.assertEqual(self.read(), {"v2": {"primary": "total"}})
 
     def test_keeps_other_keys(self):
@@ -42,7 +44,7 @@ class SaveConfigTests(unittest.TestCase):
             "_comment": "说明 中文", "port": "COM9", "interval": 7,
             "v2": {"enabled": True, "tm_file": "x.json", "mouse": True, "primary": "today", "heat_weeks": 5},
         }, ensure_ascii=False), encoding="utf-8")
-        gui.save_v2_config(self.path, primary="total", heat_weeks=8, mouse=False)
+        gui.save_config(self.path, v2=dict(primary="total", heat_weeks=8, mouse=False))
         data = self.read()
         self.assertEqual(data["_comment"], "说明 中文")
         self.assertEqual((data["port"], data["interval"]), ("COM9", 7))
@@ -53,13 +55,13 @@ class SaveConfigTests(unittest.TestCase):
 
     def test_null_v2_becomes_object(self):
         self.path.write_text('{"v2": null, "port": null}', encoding="utf-8")
-        gui.save_v2_config(self.path, heat_weeks=6)
+        gui.save_config(self.path, v2=dict(heat_weeks=6))
         self.assertEqual(self.read(), {"v2": {"heat_weeks": 6}, "port": None})
 
     def test_broken_file_is_not_overwritten(self):
         self.path.write_text("{ not json", encoding="utf-8")
         with self.assertRaises(ValueError):
-            gui.save_v2_config(self.path, primary="total")
+            gui.save_config(self.path, v2=dict(primary="total"))
         self.assertEqual(self.path.read_text(encoding="utf-8"), "{ not json")
 
     def test_top_level_keys_keep_everything_else(self):
@@ -111,7 +113,7 @@ class SaveConfigTests(unittest.TestCase):
         self.assertEqual((cfg["transport"], cfg["wifi_addr"], cfg["interval"]), ("wifi", "192.168.1.50", 30))
 
     def test_saved_values_load_back_through_host(self):
-        gui.save_v2_config(self.path, primary="total", heat_weeks=9)
+        gui.save_config(self.path, v2=dict(primary="total", heat_weeks=9))
         opts = host.v2_options(host.load_config(self.path))
         self.assertEqual((opts["primary"], opts["heat_weeks"]), ("total", 9))
 
@@ -184,7 +186,7 @@ class LogHandlerTests(unittest.TestCase):
         t.start()
         t.join()
         logging.getLogger("mouse_rapoo").warning("mouse warn")
-        logging.getLogger("tm_source").error("tm err")
+        logging.getLogger("epaper_host.tm").error("tm err")
         logging.getLogger("unrelated").error("ignored")
         items = h.drain()
         self.assertEqual([lv for lv, _ in items], [logging.INFO, logging.WARNING, logging.ERROR])
@@ -489,6 +491,23 @@ class RealRendererTests(unittest.TestCase):
         offline, _ = gui.render_preview([str(self.exe)], gui.preview_input(self.msgs), False, RENDER_WAIT_S)
         self.assertNotEqual(ppm, offline)                  # 离线图标
 
+    def test_weather_page_from_open_meteo_body(self):
+        body = adelaide_body()
+        ppm, note = gui.render_weather([str(self.exe)], body, "上海", RENDER_WAIT_S)
+        if ppm is None and "太旧" in note:
+            self.skipTest("epaper_render 还不支持 --weather，请重新编译")
+        self.assertEqual(note, "")
+        self.assertEqual(ppm_size(ppm), (400, 300))
+        pixels = ppm[-400 * 300 * 3:]
+        self.assertEqual({pixels[i:i + 3] for i in range(0, len(pixels), 3)}, {b"\xff\xff\xff", b"\x00\x00\x00", b"\xc8\x14\x14"})
+        again, _ = gui.render_weather([str(self.exe)], body, "上海", RENDER_WAIT_S)
+        self.assertEqual(ppm, again)
+        other, _ = gui.render_weather([str(self.exe)], body, "Adelaide", RENDER_WAIT_S)
+        self.assertNotEqual(ppm, other)                              # 地名画在左上角
+        ppm, note = gui.render_weather([str(self.exe)], b'{"current": {}}', "x", RENDER_WAIT_S)
+        self.assertIsNone(ppm)
+        self.assertIn("解析失败", note)
+
     def test_same_image_as_the_offline_preview_tool(self):
         preview_exe = self.exe.with_name("preview.exe")
         if not preview_exe.is_file():
@@ -712,9 +731,9 @@ class WorkerWifiTests(unittest.TestCase):
         board = FakeBoard(ready=READY_V2 + FAULT_LINES + REFRESH_LINE.encode() + b"\n")
         self.addCleanup(board.close)
         self.start(port=board.url, real_serial=True)
-        events = drain_until(self.events, lambda ev: any(e[0] == "fault" for e in ev)
-                             and any(e[0] == "refreshed" for e in ev), timeout=10)
-        fault = next(e for e in events if e[0] == "fault")
+        events = drain_until(self.events, lambda ev: any(e[0] == "fault" and "display stopped" in e[1] for e in ev)
+                             and any(e[0] == "refreshed" for e in ev), timeout=10)   # 先到的是 "DIAG epd fault ..." 那一行
+        fault = next(e for e in events if e[0] == "fault" and "display stopped" in e[1])
         self.assertIn("display stopped", fault[1])
         self.assertIsInstance(next(e for e in events if e[0] == "refreshed")[1], datetime)
         board.drop_clients()        # 板子重启：连接断开，故障随连接清掉
@@ -779,16 +798,21 @@ class AppTestBase(unittest.TestCase):
         self.closed = False
         self.addCleanup(self.shutdown)
 
+    @staticmethod
+    def no_network(url, timeout):
+        raise OSError("no network in tests")
+
     def shutdown(self):
         if not self.closed and hasattr(self, "app"):
             self.app.on_close()
         elif not hasattr(self, "app"):
             self.root.destroy()
 
-    def make(self, file_dialog=None, renderer=None, geocode_fn=None, **cfg_extra):
+    def make(self, file_dialog=None, renderer=None, geocode_fn=None, weather_fetch=None, **cfg_extra):
         cfg = dict(host.DEFAULT_CONFIG, **cfg_extra)
         self.app = gui.App(self.root, cfg=cfg, config_path=self.path, ports_fn=lambda: [],
                            geocode_fn=geocode_fn or (lambda name: []),
+                           weather_fetch=weather_fetch or self.no_network,
                            worker_factory=FakeWorker, discover_fn=lambda: list(self.boards),
                            file_dialog=file_dialog, renderer=renderer)
         self.root.update()
@@ -821,7 +845,7 @@ class AppTests(AppTestBase):
         self.assertEqual(app.port_box.winfo_manager(), "grid")
         self.assertEqual(app.addr_box.winfo_manager(), "")
         self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
-        self.assertEqual(app.wifi_var.get(), "板子 WiFi：—")
+        self.assertEqual(app.wifi_var.get(), "Wi-Fi：—")
         self.assertEqual(FakeWorker.instances, [])
 
     def test_wifi_mode_shows_address_row_and_persists_choice(self):
@@ -911,13 +935,13 @@ class AppTests(AppTestBase):
         app = self.make(port="COM_TEST")
         app.toggle_connection()
         self.feed(("link", "serial", "v2"))
-        self.assertEqual(app.wifi_var.get(), "板子 WiFi：读取中…")
+        self.assertEqual(app.wifi_var.get(), "Wi-Fi：读取中…")
         self.assertEqual(str(app.wifi_btn.cget("state")), "normal")
         for st, text in (({"type": "status", "st": "connected", "ssid": "Home-2.4G", "ip": "192.168.1.50"},
-                          "板子 WiFi：已连接 Home-2.4G · 192.168.1.50"),
-                         ({"type": "status", "st": "off"}, "板子 WiFi：未配置"),
-                         ({"type": "status", "st": "connecting", "ssid": "Home-2.4G"}, "板子 WiFi：连接中 Home-2.4G"),
-                         ({"type": "status", "st": "failed"}, "板子 WiFi：连接失败（密码错或找不到网络）")):
+                          "Wi-Fi：已连接 Home-2.4G · 192.168.1.50"),
+                         ({"type": "status", "st": "off"}, "Wi-Fi：未配置"),
+                         ({"type": "status", "st": "connecting", "ssid": "Home-2.4G"}, "Wi-Fi：连接中 Home-2.4G"),
+                         ({"type": "status", "st": "failed"}, "Wi-Fi：连接失败（密码错或找不到网络）")):
             self.feed(("wifi", "status", st))
             self.assertEqual(app.wifi_var.get(), text)
         self.feed(("link", "serial", "v1"))
@@ -925,13 +949,13 @@ class AppTests(AppTestBase):
         self.feed(("link", "serial", "v2"))
         self.feed(("link", "tcp", "v2"))
         self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")      # WiFi 连接时不能配网
-        self.assertIn("已通过 WiFi 连接", app.wifi_var.get())
+        self.assertIn("已通过 Wi-Fi 连接", app.wifi_var.get())
 
     def test_tcp_label_shows_address_in_use(self):
         app = self.make(transport="wifi", wifi_addr="192.168.1.50")
         app.toggle_connection()
         self.feed(("link", "tcp", "v2"))
-        self.assertEqual(app.wifi_var.get(), "板子 WiFi：已通过 WiFi 连接 192.168.1.50")
+        self.assertEqual(app.wifi_var.get(), "Wi-Fi：已通过 Wi-Fi 连接 192.168.1.50")
 
     def test_old_firmware_marks_wifi_unsupported(self):
         app = self.make(port="COM_TEST")
@@ -947,7 +971,7 @@ class AppTests(AppTestBase):
         self.feed(("link", "serial", "v2"), ("wifi", "status", {"type": "status", "st": "off"}))
         app.toggle_connection()
         self.pump(lambda: app.worker is None)
-        self.assertEqual(app.wifi_var.get(), "板子 WiFi：—")
+        self.assertEqual(app.wifi_var.get(), "Wi-Fi：—")
         self.assertEqual(str(app.wifi_btn.cget("state")), "disabled")
 
     def test_screen_line_shows_fault_in_red_and_last_refresh(self):
@@ -997,8 +1021,6 @@ class AppTests(AppTestBase):
         app.cfg["ota_token"] = None
         app._update_wifi_ui()
         self.assertEqual(str(app.ota_btn.cget("state")), "disabled")         # 没配对
-        self.assertEqual(app.ota_btn.grid_info()["row"], app.screen_label.grid_info()["row"])  # 和屏幕状态同一行
-        self.assertEqual(app.screen_label.grid_info()["columnspan"], 3)
 
     def test_no_token_logs_a_pairing_hint_once(self):
         app = self.make(transport="wifi", wifi_addr="192.168.1.50")
@@ -1059,7 +1081,7 @@ class AppTests(AppTestBase):
         for err, text in (("ota_token", "用 USB 线连一次上位机"), ("ota_too_big", "固件太大"),
                           ("ota_md5", "校验失败，没有写入，板子仍是旧固件"), ("ota_timeout", "传输中断，板子仍是旧固件"),
                           ("disconnected", "传输中断"), ("bad_image", "这不是 ESP32 固件文件"),
-                          ("tcp_only", "只能在 WiFi 连接下升级"), ("ota_write", "ota_write")):
+                          ("tcp_only", "只能在 Wi-Fi 连接下升级"), ("ota_write", "ota_write")):
             with self.subTest(err=err):
                 app.ota_running = True
                 self.feed(("ota", "done", {"ok": False, "err": err}))
@@ -1088,9 +1110,22 @@ class AppTests(AppTestBase):
         app, worker = self.ota_app()
         with patch.object(app, "ask_yes_no", return_value=True):
             app.start_ota()
-        app.toggle_connection()
+        self.assertEqual(app.ota_bar.winfo_manager(), "grid")               # 升级期间显示进度条
+        self.feed(("ota", "progress", 15000, 30000))
+        self.assertEqual(int(float(app.ota_bar.cget("value"))), 50)
+        with patch.object(app, "ask_yes_no", return_value=False) as ask:   # 升级中断开要确认
+            app.toggle_connection()
+        ask.assert_called_once()
+        self.assertIsNotNone(app.worker)
+        self.assertTrue(app.ota_running)
+        with patch.object(app, "ask_yes_no", return_value=False) as ask:   # 升级中退出同样要确认
+            self.assertFalse(app.request_quit())
+        self.assertFalse(app._closing)
+        with patch.object(app, "ask_yes_no", return_value=True):
+            app.toggle_connection()
         self.pump(lambda: app.worker is None)
         self.assertFalse(app.ota_running)
+        self.assertEqual(app.ota_bar.winfo_manager(), "")
         self.assertEqual(str(app.ota_btn.cget("state")), "disabled")
 
     def open_dialog(self):
@@ -1151,7 +1186,7 @@ class AppTests(AppTestBase):
         self.feed(("wifi", "status", {"type": "status", "st": "connected", "ssid": "Home-2.4G",
                                       "ip": "192.168.1.50", "port": 7330}))
         self.assertIn("已连接 Home-2.4G · 192.168.1.50", dlg.status_var.get())
-        self.assertIn("切到 WiFi", dlg.hint_var.get())
+        self.assertIn("切到 Wi-Fi", dlg.hint_var.get())
         self.assertIn("192.168.1.50", dlg.hint_var.get())
         self.assertEqual(app.addr_var.get(), "192.168.1.50")
         data = self.read()
@@ -1360,6 +1395,244 @@ class AppPreviewTests(AppTestBase):
         self.assertEqual(app.summary.get(heads[0], heads[1]), "【Token】")
 
 
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+ADELAIDE = {"on": True, "place": "Adelaide", "lat": -34.9287, "lon": 138.5986, "after_min": 10}
+
+
+def adelaide_body() -> bytes:
+    return (FIXTURES / "open_meteo_adelaide.json").read_bytes()
+
+
+class WeatherPreviewHelperTests(unittest.TestCase):
+    """天气页预览的非界面部分：请求地址、10 分钟缓存、假渲染器、后台线程（不联网）。"""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.record = Path(self.dir.name) / "record.jsonl"
+
+    def test_forecast_url_is_the_one_the_firmware_builds(self):
+        src = gui.FIRMWARE_DIR / "src" / "weather_parse.cpp"
+        if not src.is_file():
+            self.skipTest("没有固件源码")
+        text = src.read_text(encoding="utf-8")
+        body = text[text.index("bool requestUrl"):]
+        fmt = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', body[:body.index("lat, lon")]))
+        self.assertEqual(weather.forecast_url(-34.9287, 138.5986), fmt.replace("%.4f", "{}").format("-34.9287", "138.5986"))
+
+    def test_forecast_cache_is_per_city_and_expires(self):
+        urls, now = [], [100.0]
+
+        def fetch(url, timeout):
+            urls.append(url)
+            return b"{}"
+
+        cache = weather.ForecastCache(fetch, clock=lambda: now[0], ttl=600)
+        cache.get(-34.9287, 138.5986)
+        cache.get(-34.9287, 138.5986)
+        self.assertEqual(len(urls), 1)
+        cache.get(31.23, 121.47)                                    # 换城市：重新拉
+        self.assertEqual(len(urls), 2)
+        cache.get(31.23, 121.47)
+        now[0] += 599
+        cache.get(31.23, 121.47)
+        self.assertEqual(len(urls), 2)
+        now[0] += 2                                                 # 超过 10 分钟
+        cache.get(31.23, 121.47)
+        self.assertEqual(len(urls), 3)
+        cache.get(31.23, 121.47, force=True)
+        self.assertEqual(len(urls), 4)
+
+    def test_render_weather_feeds_body_and_place(self):
+        ppm, note = gui.render_weather(fake_render_cmd(self.record), b'{"a":1}', "上海", RENDER_WAIT_S)
+        self.assertEqual((note, ppm_size(ppm)), ("", (400, 300)))
+        rec = read_records(self.record)[0]
+        self.assertEqual(rec["args"][-2:], ["--weather", "上海"])
+        self.assertEqual(rec["stdin"], '{"a":1}')
+
+    def test_render_weather_failures(self):
+        ppm, note = gui.render_weather(fake_render_cmd(self.record, "usage"), b"{}", "x", RENDER_WAIT_S)
+        self.assertIsNone(ppm)
+        self.assertIn("太旧", note)
+        self.assertIn("build.sh", note)
+        ppm, note = gui.render_weather(fake_render_cmd(self.record, "parse"), b"{}", "x", RENDER_WAIT_S)
+        self.assertIsNone(ppm)
+        self.assertIn("解析失败", note)
+        ppm, note = gui.render_weather(fake_render_cmd(self.record, "fail"), b"{}", "x", RENDER_WAIT_S)
+        self.assertIn("退出码 2", note)
+
+    def wait_event(self, q, timeout=RENDER_WAIT_S):
+        return q.get(timeout=timeout)
+
+    def test_previewer_fetches_once_per_city_and_reports(self):
+        q, urls = queue.Queue(), []
+
+        def fetch(url, timeout):
+            urls.append(url)
+            return b"{}"
+
+        pv = gui.WeatherPreviewer(fake_render_cmd(self.record), q, fetch=fetch)
+        pv.request(ADELAIDE)
+        ev = self.wait_event(q)
+        self.assertEqual((ev[0], ppm_size(ev[1]), ev[2]), ("wxpreview", (400, 300), ""))
+        pv.request(ADELAIDE)
+        self.assertIsNotNone(self.wait_event(q)[1])
+        self.assertEqual(len(urls), 1)                              # 第二次用缓存
+        self.assertIn("latitude=-34.9287&longitude=138.5986", urls[0])
+        self.assertEqual(len(read_records(self.record)), 2)
+
+    def test_previewer_no_city_failure_and_missing_renderer(self):
+        q = queue.Queue()
+        pv = gui.WeatherPreviewer(fake_render_cmd(self.record), q, fetch=lambda u, t: b"{}")
+        pv.request(None)
+        self.assertEqual(q.get_nowait(), ("wxpreview", None, gui.WX_PREVIEW_NO_CITY))
+        pv.request({**ADELAIDE, "lat": None, "lon": None})
+        self.assertIn("没有设置城市", q.get_nowait()[2])
+
+        def boom(url, timeout):
+            raise OSError("timed out")
+
+        pv = gui.WeatherPreviewer(fake_render_cmd(self.record), q, fetch=boom)
+        pv.request(ADELAIDE)
+        ev = self.wait_event(q)
+        self.assertIsNone(ev[1])
+        self.assertIn("拉取天气失败", ev[2])
+        self.assertIn("timed out", ev[2])
+        self.assertEqual(read_records(self.record), [])             # 没拿到数据就不跑渲染器
+        gui.WeatherPreviewer(None, q).request(ADELAIDE)
+        self.assertIn("build.sh", q.get_nowait()[2])
+
+
+class AppPageViewTests(AppTestBase):
+    """页面单选框只切换屏幕预览标签（不发给板子、不写 config）；天气页用假 HTTP + 假渲染器。"""
+
+    def setUp(self):
+        super().setUp()
+        p = patch.object(gui, "PREVIEW_DEBOUNCE_MS", 0)
+        p.start()
+        self.addCleanup(p.stop)
+        self.record = Path(self.dir.name) / "record.jsonl"
+        self.urls = []
+
+    def fetch(self, url, timeout):
+        self.urls.append(url)
+        return adelaide_body()
+
+    def select(self, app, page):
+        app.page_var.set(page)
+        app.on_page()
+
+    def test_weather_radio_fetches_renders_and_shows_in_preview_tab_without_sending(self):
+        app = self.make(renderer=fake_render_cmd(self.record), weather_fetch=self.fetch, v2={"weather": ADELAIDE})
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"))
+        w = FakeWorker.instances[-1]
+        app.data_tabs.select(app.data_tabs.tabs()[1])                # 先停在别的标签
+        self.select(app, "weather")
+        self.assertEqual(str(app.data_tabs.select()), str(app.preview_tab))
+        self.assertTrue(self.pump(lambda: app.wx_ppm is not None, RENDER_WAIT_S))
+        self.assertEqual(str(app.preview_label.cget("text")), "")
+        self.assertEqual(app._preview_img.width(), 400 * app.preview_scale)
+        self.assertIn("天气页", app.preview_note_var.get())
+        self.assertEqual(app.page_status_var.get(), "预览：天气 · 还没推送到屏幕")      # 连着板子：没有断开提示
+        self.assertEqual(app.page_board_var.get(), "屏幕当前：自动")
+        self.assertEqual(w.commands, [])                              # 什么也没发
+        self.assertFalse(self.path.exists())                          # 也没写 config
+        self.assertEqual(len(self.urls), 1)
+        self.assertIn("latitude=-34.9287&longitude=138.5986", self.urls[0])
+        rec = read_records(self.record)[-1]
+        self.assertEqual(rec["args"][-2:], ["--weather", "Adelaide"])
+        self.assertEqual(rec["stdin"].encode("utf-8"), adelaide_body())
+        self.select(app, "dash")                                      # 切回去再切过来：缓存，不再联网
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: len(read_records(self.record)) == 2, RENDER_WAIT_S))
+        self.assertEqual(len(self.urls), 1)
+        app.push_page()                                               # 推送才发 page + refresh_now
+        self.assertEqual(w.commands[-1][:2], ("page", [gui.todo_page.page_msg("weather"), gui.todo_page.refresh_now_msg()]))
+
+    def test_dashboard_radios_show_the_live_preview(self):
+        msgs = dv.build_all(snapshot(), reading(pct=68), NOW)
+        app = self.make(renderer=fake_render_cmd(self.record), weather_fetch=self.fetch, v2={"weather": ADELAIDE})
+        self.feed(*[("msg", k, m, datetime(2026, 10, 29, 20, 20)) for k, m in msgs.items()])
+        self.assertTrue(self.pump(lambda: app.preview_ppm is not None, RENDER_WAIT_S))
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: app.wx_ppm is not None, RENDER_WAIT_S))
+        self.assertIsNot(app._shown_ppm(), app.preview_ppm)
+        for page in ("auto", "dash"):
+            self.select(app, page)
+            self.assertIs(app._shown_ppm(), app.preview_ppm)
+            self.assertIn("按固件绘图代码渲染", app.preview_note_var.get())
+            self.assertIn(f"预览：{gui.PAGE_CN[page]} · " +
+                          ("就是屏幕当前的页面" if page == "auto" else "还没推送到屏幕"), app.page_status_var.get())
+        self.assertEqual(len(read_records(self.record)), 2)           # 一次仪表盘，一次天气；切换不重画仪表盘
+
+    def test_dashboard_updates_while_looking_at_weather_do_not_overwrite_it(self):
+        app = self.make(renderer=fake_render_cmd(self.record), weather_fetch=self.fetch, v2={"weather": ADELAIDE})
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: app.wx_ppm is not None, RENDER_WAIT_S))
+        shown, note = app._shown_ppm(), app.preview_note_var.get()
+        app._on_preview(b"P6\n400 300\n255\n" + b"\xff" * 360000, "")
+        self.assertIs(app._shown_ppm(), shown)
+        self.assertEqual(app.preview_note_var.get(), note)
+
+    def test_todo_radio_shows_the_rendered_todo_page(self):
+        items = [{"text": "写周报", "done": False, "important": True}]
+        app = self.make(renderer=fake_render_cmd(self.record), v2={"todo": {"items": items}})
+        self.select(app, "todo")
+        self.assertTrue(app._todo_view_ppm.startswith(b"P6\n400 300\n"))
+        self.assertIs(app._shown_ppm(), app._todo_view_ppm)
+        self.assertEqual(str(app.preview_label.cget("text")), "")
+        self.assertIn("待办页", app.preview_note_var.get())
+        self.assertIn("预览：待办 · 还没推送到屏幕", app.page_status_var.get())
+        self.assertEqual(read_records(self.record), [])               # 待办页不经过渲染器
+        app.scale_var.set(2)
+        app.on_preview_scale()
+        self.assertEqual(app._preview_img.width(), 800)
+
+    def test_weather_without_city_and_with_failed_fetch_show_text_in_preview_area(self):
+        app = self.make(renderer=fake_render_cmd(self.record))
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: "没有设置城市" in str(app.preview_label.cget("text"))))
+        self.assertIsNone(app.wx_ppm)
+        self.assertEqual(read_records(self.record), [])
+
+    def test_weather_fetch_failure_text(self):
+        app = self.make(renderer=fake_render_cmd(self.record), v2={"weather": ADELAIDE})   # 假 HTTP 抛 OSError
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: "拉取天气失败" in str(app.preview_label.cget("text")), RENDER_WAIT_S))
+        self.assertIn("no network", str(app.preview_label.cget("text")))
+        self.assertEqual(read_records(self.record), [])
+
+    def test_weather_without_renderer_shows_build_hint(self):
+        app = self.make(weather_fetch=self.fetch, v2={"weather": ADELAIDE})
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: "build.sh" in str(app.preview_label.cget("text"))))
+
+    def test_old_renderer_without_weather_mode_says_rebuild(self):
+        app = self.make(renderer=fake_render_cmd(self.record, "usage"), weather_fetch=self.fetch,
+                        v2={"weather": ADELAIDE})
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: "太旧" in str(app.preview_label.cget("text")), RENDER_WAIT_S))
+
+    def test_picking_another_city_updates_the_weather_preview(self):
+        app = self.make(renderer=fake_render_cmd(self.record), weather_fetch=self.fetch, v2={"weather": ADELAIDE})
+        self.select(app, "weather")
+        self.assertTrue(self.pump(lambda: len(read_records(self.record)) == 1, RENDER_WAIT_S))
+        app._save_wx(place="Perth", lat=-31.95, lon=115.86)
+        self.assertTrue(self.pump(lambda: len(read_records(self.record)) == 2, RENDER_WAIT_S))
+        self.assertEqual(read_records(self.record)[-1]["args"][-1], "Perth")
+        self.assertIn("latitude=-31.9500&longitude=115.8600", self.urls[-1])
+
+    def test_saved_page_is_the_board_page_and_the_starting_preview(self):
+        items = [{"text": "写周报", "done": False, "important": False}]
+        app = self.make(v2={"page": "todo", "todo": {"items": items}})
+        self.assertEqual((app.page, app.view_page, app.page_var.get()), ("todo", "todo", "todo"))
+        self.assertEqual(app.page_board_var.get(), "屏幕当前：待办")
+        self.assertIs(app._shown_ppm(), app._todo_view_ppm)
+        self.assertIsNotNone(app._todo_view_ppm)
+        self.assertIn(gui.DISCONNECTED_PAGE_TEXT, app.page_status_var.get())
+
+
 class FakeReg:
     """winreg 的替身：一个 dict 当 Run 键。"""
     HKEY_CURRENT_USER = "HKCU"
@@ -1445,20 +1718,23 @@ class AppTrayTests(AppTestBase):
         self.app = gui.App(self.root, cfg=dict(host.DEFAULT_CONFIG), config_path=self.path, ports_fn=lambda: [],
                            worker_factory=FakeWorker, discover_fn=lambda: [], renderer=renderer,
                            tray_factory=tray_factory, autostart=autostart, start_hidden=start_hidden)
+        self.app._tray_note_dialog = lambda: False        # 真实对话框会 wait_window 阻塞测试
         self.root.update()
         return self.app
 
     def test_window_close_hides_to_tray_and_keeps_worker(self):
         self.root.deiconify()
         app = self.make_tray()
+        self.note_calls = []
+        app._tray_note_dialog = lambda: self.note_calls.append(True) or False
         tray = FakeTray.instances[0]
         app.on_window_close()
         self.root.update()
         self.assertEqual(self.root.state(), "withdrawn")
         self.assertFalse(app._closing)              # 只是藏起来，轮询和推送照常
-        self.assertEqual(len(tray.notes), 1)
+        self.assertEqual(self.note_calls, [True])   # 第一次关窗口：弹一次性提示
         app.on_window_close()                       # 提示只出一次
-        self.assertEqual(len(tray.notes), 1)
+        self.assertEqual(self.note_calls, [True])
         self.feed(("tray", "show"))
         self.assertEqual(self.root.state(), "normal")
         self.closed = True
@@ -1528,6 +1804,216 @@ class AppTrayTests(AppTestBase):
     def test_no_autostart_backend_no_checkbox(self):
         app = self.make_tray()
         self.assertFalse(hasattr(app, "autostart_var"))
+
+    def test_tray_note_dont_show_again_is_saved(self):
+        self.root.deiconify()
+        app = self.make_tray()
+        app._tray_note_dialog = lambda: True
+        app.on_window_close()
+        self.assertTrue(self.read()["tray_note_off"])
+        self.assertTrue(app.cfg["tray_note_off"])
+        self.assertEqual(self.root.state(), "withdrawn")
+
+    def test_tray_note_skipped_when_turned_off_and_dialog_has_checkbox(self):
+        self.root.deiconify()
+        calls = []
+        FakeTray.instances = []
+        app = gui.App(self.root, cfg=dict(host.DEFAULT_CONFIG, tray_note_off=True), config_path=self.path,
+                      ports_fn=lambda: [], worker_factory=FakeWorker, discover_fn=lambda: [], renderer=None,
+                      tray_factory=FakeTray)
+        self.app = app
+        app._tray_note_dialog = lambda: calls.append(1) or False
+        app.on_window_close()
+        self.assertEqual(calls, [])
+        self.assertEqual(self.root.state(), "withdrawn")
+        top, dont, ok = app._build_tray_note()                 # 对话框本身：「不再提示」默认不勾
+        self.assertFalse(dont.get())
+        top.destroy()
+
+
+class AppLayoutTests(AppTestBase):
+    """布局 / 首次运行 / 反馈 / 键盘。"""
+
+    def test_two_columns_and_fits_default_window(self):
+        app = self.make()
+        self.root.update_idletasks()
+        self.assertEqual(int(app.conn_btn.master.master.grid_info()["column"]), 0)       # 左列：连接 / 板子 / 页面 / 设置
+        self.assertLessEqual(self.root.winfo_reqheight(), app.S(gui.DEFAULT_H) + 40)       # 不是 900 像素的单列
+        self.assertLessEqual(self.root.winfo_reqwidth(), app.S(gui.DEFAULT_W) + 40)
+        self.assertEqual(int(app.data_tabs.master.grid_info()["column"]), 1)               # 右列：预览 + 日志
+        self.assertEqual([app.data_tabs.tab(i, "text") for i in range(4)], ["屏幕预览", "数据明细", "待办", "设置"])
+
+    def test_empty_port_list_shows_hint_and_auto_entry(self):
+        app = self.make()
+        self.assertEqual(app.conn_hint_var.get(), gui.NO_PORT_HINT)
+        self.assertEqual(str(app.refresh_btn.cget("text")), "重新扫描")
+        self.assertEqual(list(app.port_box["values"])[0], gui.AUTO_PORT)
+        self.assertEqual(app.port_var.get(), gui.AUTO_PORT)
+        self.assertIsNone(app.selected_port())
+
+    def test_auto_port_passes_none_and_ports_fn_to_worker(self):
+        ports = [SimpleNamespace(device="COM7", vid=0x303A, pid=0x1001, description="USB JTAG")]
+        app = self.make()
+        app._ports_fn = lambda: ports
+        app.refresh_ports()
+        self.assertEqual(app.conn_hint_var.get(), "")
+        values = list(app.port_box["values"])
+        self.assertEqual((values[0], len(values)), (gui.AUTO_PORT, 2))
+        app.toggle_connection()
+        worker = FakeWorker.instances[0]
+        self.assertIsNone(worker.port)
+        app.toggle_connection()
+        self.pump(lambda: app.worker is None)
+        app.port_var.set(values[1])
+        self.assertEqual(app.selected_port(), "COM7")
+
+    def test_retry_error_keeps_inputs_editable(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.assertEqual(str(app.port_box.cget("state")), "disabled")
+        self.feed(("status", "error", "无法打开串口 COM_TEST，稍后重试（详见日志）"))
+        self.assertEqual(str(app.port_box.cget("state")), "normal")
+        self.assertIn("断开", app.conn_hint_var.get())
+        self.feed(("status", "connecting", "连接中…"))
+        self.assertEqual(str(app.port_box.cget("state")), "disabled")
+
+    def test_silent_event_shows_unresponsive_and_clears(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"), ("status", "v2", "已连接 v2"))
+        self.feed(("silent", True, 120.0))
+        self.assertIn("无响应", app.status_var.get())
+        self.feed(("silent", False, 3.0))
+        self.assertEqual(app.status_var.get(), "已连接 v2")
+
+    def test_fw_reboot_port_and_todo_auto_events(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"), ("fw", "1.6.0"))
+        self.assertEqual(app.fw_var.get(), "固件：1.6.0")
+        self.feed(("refreshed", datetime(2026, 10, 29, 23, 48, 5)))
+        with self.assertLogs(gui.log, "INFO"):
+            self.feed(("reboot",))
+        self.assertIsNone(app.last_refresh)
+        app._port_map = {"COM9  desc": "COM9"}
+        app.port_var.set("COM_TEST")
+        self.feed(("port", "COM9"))
+        self.assertEqual(app.port_var.get(), "COM9  desc")
+        self.feed(("todo_auto", {"ok": True, "err": "", "sent": 5, "total": 5}))
+        self.assertIn("自动重新推送", app.todo_status_var.get())
+
+    def test_save_error_is_shown(self):
+        self.path.write_text("{ not json", encoding="utf-8")
+        app = self.make()
+        app.primary_var.set("total")
+        app.on_primary()
+        self.assertIn("保存设置失败", app.save_error_var.get())
+        self.path.write_text("{}", encoding="utf-8")
+        app.primary_var.set("today")
+        app.on_primary()
+        self.assertEqual(app.save_error_var.get(), "")
+
+    def test_weather_minutes_validated_and_city_placeholder_and_saved_label(self):
+        app = self.make()
+        self.assertEqual(app.wx_city_var.get(), gui.WX_PLACEHOLDER)
+        app.search_city()                                              # 占位文字不当城市名
+        self.assertIn("先输入城市名", app.wx_status_var.get())
+        app.wx_after_var.set("999")
+        app.on_wx_after(revert=True)
+        self.assertIn("1–240", app.wx_status_var.get())
+        self.assertEqual(app.wx_after_var.get(), "10")
+        self.assertFalse(self.path.exists())
+        app.wx_after_var.set("abc")
+        app.on_wx_after()
+        self.assertIn("整数", app.wx_status_var.get())
+        app._wx_results = [{"place": "上海", "lat": 31.2, "lon": 121.5, "label": "上海"}]
+        app.wx_pick_box["values"] = ["上海"]
+        app.wx_pick_box.current(0)
+        app.on_wx_pick()
+        self.assertTrue(app.wx_place_var.get().startswith("已保存：上海"))
+
+    def test_weeks_validation_message(self):
+        app = self.make()
+        app.weeks_var.set("99")
+        app.on_weeks()
+        self.assertIn("4–26", app.settings_status_var.get())
+        app._weeks_focus_out()
+        self.assertEqual(app.weeks_var.get(), str(app.opts["heat_weeks"]))
+
+    def test_log_menu_copy_and_clear(self):
+        app = self.make()
+        app.log_handler.queue.put((logging.INFO, "第一行日志"))
+        app._drain_log()
+        self.assertIn("第一行日志", app.log_text.get("1.0", "end"))
+        app.log_copy()
+        self.assertIn("第一行日志", self.root.clipboard_get())
+        app.log_clear()
+        self.assertEqual(app.log_text.get("1.0", "end-1c"), "")
+
+    def test_text_widgets_use_theme_colours(self):
+        app = self.make()
+        self.assertEqual(str(app.log_text.cget("background")), app.colors["field"])
+        self.assertEqual(str(app.log_text.cget("foreground")), app.colors["fg"])
+        self.assertNotIn("#fbfbfb", (str(app.log_text.cget("background")).lower(), str(app.summary.cget("background")).lower()))
+
+    def test_dark_mode_follows_system_and_native_fallback_still_builds(self):
+        try:
+            import sv_ttk  # noqa: F401
+        except ImportError:
+            self.skipTest("没装 sv-ttk")
+        with patch.object(gui, "system_dark", return_value=True):
+            app = self.make()
+        self.assertEqual((app.theme, app.dark), ("dark", True))
+        self.assertEqual(app.colors["bg"], "#1c1c1c")
+        self.assertEqual(app.colors["err"], "#ff6b6b")
+        self.closed = True
+        app.on_close()
+
+    def test_without_sv_ttk_falls_back_to_native_theme(self):
+        with patch.object(gui, "apply_theme", return_value=""):
+            app = self.make()
+        self.assertEqual(app.theme, "")
+        self.assertTrue(app.colors["fg"])
+        self.assertEqual(app.conn_btn.winfo_manager(), "grid")
+
+    def test_wrap_lengths_follow_layout_not_fixed_pixels(self):
+        app = self.make()
+        self.root.deiconify()
+        self.root.geometry("1300x700")
+        self.pump(lambda: False, 0.3)
+        wide = int(str(app.conn_hint.cget("wraplength")))
+        self.root.geometry("900x700")
+        self.pump(lambda: False, 0.3)
+        narrow = int(str(app.conn_hint.cget("wraplength")))
+        self.assertLessEqual(narrow, wide)
+        self.assertGreaterEqual(narrow, app.S(240))
+
+    def test_wifi_dialog_keys_grab_and_centre(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"), ("wifi", "status", {"type": "status", "st": "off"}))
+        app.open_wifi_dialog()
+        dlg = app.wifi_dialog
+        self.root.update()
+        dlg.ssid_var.set("Home-2.4G")
+        self.assertTrue(dlg.top.bind("<Return>"))
+        self.assertTrue(dlg.top.bind("<Escape>"))
+        dlg._on_return()                                   # Return = 写入
+        self.assertEqual(FakeWorker.instances[0].commands[-1][0], "set")
+        self.feed(("cmd", "set", {"ok": True, "err": "", "status": None, "scan": None}))
+        dlg.close()                                        # Esc 绑定的就是 close
+        self.assertIsNone(app.wifi_dialog)
+
+    def test_wifi_dialog_is_modal_once_visible(self):
+        self.root.deiconify()
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"), ("wifi", "status", {"type": "status", "st": "off"}))
+        app.open_wifi_dialog()
+        dlg = app.wifi_dialog
+        self.pump(lambda: self.root.grab_current() is not None, 1.0)
+        self.assertEqual(self.root.grab_current(), dlg.top)
+        dlg.close()
 
 
 if __name__ == "__main__":

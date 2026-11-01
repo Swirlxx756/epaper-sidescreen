@@ -31,9 +31,12 @@ void abort();
 // Session open and no data for `idleMs`.
 bool idle(uint32_t now, uint32_t idleMs);
 
-// Mark the running image valid if it is still pending verification. True
-// only on the call that actually confirmed it.
-bool confirm();
+// Mark the running image valid if it is still pending verification.
+//   CONFIRM_OK          this call confirmed it
+//   CONFIRM_NOT_PENDING nothing to do (USB-flashed / already valid build): do not ask again
+//   CONFIRM_FAILED      could not read the state or the confirm call failed: ask again later
+enum Confirm : uint8_t { CONFIRM_NOT_PENDING, CONFIRM_OK, CONFIRM_FAILED };
+Confirm confirm();
 
 }  // namespace ota
 #endif

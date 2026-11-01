@@ -64,6 +64,7 @@ static int toPct(JsonVariantConst v) {
   } else {
     return -1;
   }
+  if (!isfinite(d)) return -1;  // "nan" / "inf" parse as numbers; lround() of them is undefined
   return constrain((int)lround(d), 0, 100);
 }
 

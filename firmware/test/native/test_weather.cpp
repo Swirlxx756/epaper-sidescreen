@@ -190,6 +190,89 @@ static void test_url_dow() {
   CHECK(wxb::dayOfWeek(2024, 2, 29) == 4);   // Thursday
   CHECK(wxb::dayOfWeek(2000, 1, 1) == 6);    // Saturday
   CHECK(wxb::dayOfWeek(2026, 12, 31) == 4);
+  // Never negative, never out of range, for any input the parser could hand over.
+  for (int y : {-5, 0, 1, 2026})
+    for (int m = 0; m <= 13; m++)
+      for (int d : {0, 1, 31, 99}) {
+        int w = wxb::dayOfWeek(y, m, d);
+        CHECK(w >= 0 && w <= 6);
+      }
+  CHECK(wxb::dayOfWeek(-1, 1, 1) >= 0 && wxb::dayOfWeek(0, 1, -40) >= 0);  // negative sums used to give -1..-6
+}
+
+static void test_daily_date_digits() {
+  printf("daily dates must be digits\n");
+  wxb::WeatherB w;
+  std::string j = replaceAll(FIXTURE, "\"2026-11-03\"", "\"20x6-11-03\"");
+  CHECK(j != FIXTURE);
+  CHECK(!parse(j, w));
+  j = replaceAll(FIXTURE, "\"2026-11-04\"", "\"2026-1a-04\"");
+  CHECK(!parse(j, w));
+  j = replaceAll(FIXTURE, "\"2026-11-05\"", "\"2026-11-0z\"");
+  CHECK(!parse(j, w));
+  CHECK(parse(FIXTURE, w));
+}
+
+static void test_utf8_place_blob() {
+  printf("UTF-8 place check, config blob\n");
+  // validUtf8
+  CHECK(validUtf8("", 0) && validUtf8("abc", 3) && validUtf8("\xE4\xB8\x8A\xE6\xB5\xB7", 6));
+  CHECK(validUtf8("\xC2\xA2", 2) && validUtf8("\xF0\x9F\x98\x80", 4) && validUtf8("\xF4\x8F\xBF\xBF", 4));
+  CHECK(!validUtf8("\x80", 1));                  // stray continuation
+  CHECK(!validUtf8("\xE4\xB8", 2));             // truncated
+  CHECK(!validUtf8("\xE4\xB8" "a", 3));         // bad continuation
+  CHECK(!validUtf8("\xC0\x80", 2) && !validUtf8("\xC1\xBF", 2));  // overlong
+  CHECK(!validUtf8("\xE0\x80\x80", 3) && !validUtf8("\xF0\x80\x80\x80", 4));
+  CHECK(!validUtf8("\xED\xA0\x80", 3));        // surrogate
+  CHECK(!validUtf8("\xF4\x90\x80\x80", 4) && !validUtf8("\xF5\x80\x80\x80", 4) && !validUtf8("\xFF", 1));
+  // validPlace: the protocol / storage check
+  using namespace wxp;
+  CHECK(validPlace("\xE4\xB8\x8A\xE6\xB5\xB7", 6));
+  CHECK(!validPlace("\xE4\xB8", 2) && !validPlace("ab\xFF", 3) && !validPlace("\xC0\xAF", 2));
+  // ... and through the protocol
+  ViewState v;
+  const char* badLine = "{\"v\":2,\"type\":\"wx_cfg\",\"on\":true,\"place\":\"\xE4\xB8\",\"lat\":31.2,\"lon\":121.4}";
+  HandleResult r = handleLine(v, badLine, strlen(badLine));
+  CHECK(!r.ok && strstr(r.err, "bad_field") != nullptr);
+
+  // Blob round trip.
+  Cfg c;
+  c.on = true;
+  c.hasLoc = true;
+  strcpy(c.place, "\xE4\xB8\x8A\xE6\xB5\xB7");
+  c.lat = 31.23;
+  c.lon = 121.47;
+  c.afterMin = 45;
+  uint8_t blob[WX_BLOB_SIZE];
+  encodeCfg(c, blob);
+  Cfg d;
+  CHECK(decodeCfg(blob, sizeof blob, d));
+  CHECK(d.on && d.hasLoc && d.afterMin == 45 && d.lat == 31.23 && d.lon == 121.47 && strcmp(d.place, c.place) == 0);
+  Cfg none;  // no location, off, default minutes
+  encodeCfg(none, blob);
+  Cfg e;
+  e.on = true;
+  CHECK(decodeCfg(blob, sizeof blob, e));
+  CHECK(!e.on && !e.hasLoc && e.afterMin == WX_AFTER_MIN_DEFAULT);
+  // Corrupt blobs are refused and leave the target alone.
+  encodeCfg(c, blob);
+  Cfg keep = d;
+  CHECK(!decodeCfg(blob, sizeof blob - 1, d));
+  uint8_t bad[WX_BLOB_SIZE];
+  memcpy(bad, blob, sizeof bad); bad[0] = 2;  CHECK(!decodeCfg(bad, sizeof bad, d));   // version
+  memcpy(bad, blob, sizeof bad); bad[1] = 7;  CHECK(!decodeCfg(bad, sizeof bad, d));   // flag
+  memcpy(bad, blob, sizeof bad); bad[4] = 0; bad[5] = 0; CHECK(!decodeCfg(bad, sizeof bad, d));  // after_min 0
+  memcpy(bad, blob, sizeof bad); bad[4] = 0xFF; bad[5] = 0xFF; CHECK(!decodeCfg(bad, sizeof bad, d));
+  memcpy(bad, blob, sizeof bad); bad[6 + WX_PLACE_MAX] = 'x'; CHECK(!decodeCfg(bad, sizeof bad, d));  // not terminated
+  memcpy(bad, blob, sizeof bad); bad[6] = '"'; CHECK(!decodeCfg(bad, sizeof bad, d));  // quote in place
+  memcpy(bad, blob, sizeof bad); bad[7] = 0xFF; CHECK(!decodeCfg(bad, sizeof bad, d));  // bad UTF-8
+  memcpy(bad, blob, sizeof bad); memset(bad + 30, 0xFF, 8); CHECK(!decodeCfg(bad, sizeof bad, d));  // lat NaN
+  double big = 91.0;
+  memcpy(bad, blob, sizeof bad); memcpy(bad + 30, &big, 8); CHECK(!decodeCfg(bad, sizeof bad, d));
+  CHECK(d.afterMin == keep.afterMin && strcmp(d.place, keep.place) == 0 && d.lat == keep.lat);
+  // Watchdog helper.
+  CHECK(!fetchOverdue(1000, 1000 + WX_TASK_MAX_MS - 1) && fetchOverdue(1000, 1000 + WX_TASK_MAX_MS));
+  CHECK(fetchOverdue(0xFFFFFF00u, 0xFFFFFF00u + (uint32_t)WX_TASK_MAX_MS));  // millis() wrap
 }
 
 static HandleResult feed(ViewState& v, const std::string& line) { return handleLine(v, line.c_str(), line.size()); }
@@ -385,6 +468,8 @@ int main() {
   test_parse_edge();
   test_alert();
   test_url_dow();
+  test_daily_date_digits();
+  test_utf8_place_blob();
   test_wx_cfg();
   test_status_json();
   test_policy();
