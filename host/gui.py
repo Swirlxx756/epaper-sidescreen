@@ -415,7 +415,6 @@ def ota_error_text(err: str) -> str:
 
 
 PAGE_CN = dict(todo_page.PAGES)
-TODO_LIST_ROWS = 6
 OLD_FW_TEXT = "板子固件太旧，还不支持这个功能（升级到 1.6.0 以上）"
 
 
@@ -523,7 +522,7 @@ LOG_FONTS = ("Cascadia Mono", "Consolas")
 UI_FONT = "Microsoft YaHei UI"
 UI_PT = 10
 GAP = 10                   # 分组之间的间距（96 DPI 下的像素）
-OWN_WHEEL = ("Treeview", "Text", "Listbox")      # 自己处理滚轮的控件，左列不跟着滚
+OWN_WHEEL = ("Text", "Listbox")                  # 自己处理滚轮的控件，左列不跟着滚
 NO_WHEEL = ("TCombobox", "TSpinbox")              # 左列里这些控件不让滚轮改值（容易误调），滚轮照样滚左列
 DEFAULT_W, DEFAULT_H = 1000, 680    # 默认窗口大小（96 DPI；高分屏按缩放放大）
 MIN_W, MIN_H = 900, 600
@@ -1425,7 +1424,7 @@ class App:
         self.summary.tag_configure("muted", foreground=self.colors["muted"])
 
     def _build_todo(self, parent):
-        """左列的「待办」分组：列表 + 编辑行，下面是待办页缩略图和预览 / 推送。返回分组，由调用方摆放。"""
+        """左列的「待办」分组：列表 + 编辑行。列表有几条就几行高，不自己滚动（左列整体滚）。返回分组，由调用方摆放。"""
         tk, ttk, S = self.tk, self.ttk, self.S
         td = ttk.LabelFrame(parent, text="待办", padding=(S(10), S(6), S(10), S(8)))
         td.columnconfigure(0, weight=1)
@@ -1433,19 +1432,16 @@ class App:
         lf.grid(row=0, column=0, sticky="nsew")
         lf.columnconfigure(0, weight=1)
         self.todo_tree = ttk.Treeview(lf, columns=("done", "imp", "text"), show="headings",
-                                      height=TODO_LIST_ROWS, selectmode="browse")
+                                      height=1, selectmode="browse")
         for col, text, width, anchor in (("done", "完成", 48, "center"), ("imp", "重要", 48, "center"),
                                          ("text", "内容", 190, "w")):
             self.todo_tree.heading(col, text=text)
             self.todo_tree.column(col, width=S(width), anchor=anchor, stretch=col == "text")
-        tsb = ttk.Scrollbar(lf, command=self.todo_tree.yview)
-        self.todo_tree.configure(yscrollcommand=tsb.set)
         self.todo_tree.grid(row=0, column=0, sticky="nsew")
-        tsb.grid(row=0, column=1, sticky="ns")
         self.todo_tree.bind("<<TreeviewSelect>>", lambda _e: self._on_todo_select())
         self.todo_tree.bind("<Delete>", lambda _e: self.todo_delete())
         self.todo_tree.bind("<Double-1>", self._on_todo_double)
-        self.todo_empty = tk.Label(self.todo_tree, text="还没有待办。\n在下面输入内容，按 Enter 添加。", justify="center",
+        self.todo_empty = tk.Label(self.todo_tree, text="还没有待办", justify="center",
                                    bg=self.colors["field"], fg=self.colors["muted"], font=self.font_text)
         side = ttk.Frame(td)
         side.grid(row=1, column=0, sticky="w", pady=(S(6), 0))
@@ -2137,13 +2133,14 @@ class App:
         t.delete(*t.get_children())
         for i, it in enumerate(self.todo_items):
             t.insert("", "end", iid=str(i), values=todo_row(it))
+        t.configure(height=max(1, len(self.todo_items)))      # 有几条就几行高，加一条长一行
         if select is not None and 0 <= select < len(self.todo_items):
             t.selection_set(str(select))
             t.see(str(select))
         if self.todo_items:
             self.todo_empty.place_forget()
         else:
-            self.todo_empty.place(relx=0.5, rely=0.5, anchor="center")
+            self.todo_empty.place(relx=0.5, rely=1.0, y=-self.S(2), anchor="s")   # 放在唯一那一行里，不压住表头
         self._on_todo_select()
 
     def _selected_todo(self) -> int | None:

@@ -503,6 +503,7 @@ class AppTodoTests(AppTestBase):
         app = self.make()
         self.assertEqual(str(app.todo_update_btn.cget("state")), "disabled")
         self.assertNotEqual(app.todo_empty.place_info(), {})                            # 空状态提示
+        self.assertEqual(int(str(app.todo_tree.cget("height"))), 1)
         app.todo_text_var.set("写周报")
         app.todo_commit()
         self.assertEqual(app.todo_empty.place_info(), {})
@@ -511,6 +512,7 @@ class AppTodoTests(AppTestBase):
         app.todo_text_var.set("买牛奶")
         app.todo_commit()
         self.assertEqual(len(app.todo_items), 2)
+        self.assertEqual(int(str(app.todo_tree.cget("height"))), 2)                    # 有几条就几行高
         app.todo_tree.selection_set("0")
         self.root.update()
         self.assertEqual(app.todo_text_var.get(), "写周报")
