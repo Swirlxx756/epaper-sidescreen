@@ -314,10 +314,8 @@ class AppTodoTests(AppTestBase):
 
     def test_buttons_disabled_until_v2_link(self):
         app = self.make()
-        self.assertEqual(str(app.refresh_now_btn.cget("state")), "disabled")
         self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")
         self.connect(app)
-        self.assertEqual(str(app.refresh_now_btn.cget("state")), "normal")
         self.assertEqual(str(app.push_page_btn.cget("state")), "normal")
 
     def saved_page(self):
@@ -333,7 +331,7 @@ class AppTodoTests(AppTestBase):
         self.assertEqual(w.commands, [])                              # 点单选框什么也不发
         self.assertIsNone(self.saved_page())                          # 也不保存
         self.assertEqual(app.view_page, "dash")
-        self.assertEqual(app.page_status_var.get(), "预览：仪表盘 · 还没推送到屏幕")
+        self.assertEqual(app.page_status_var.get(), "")                # 只是预览：没有状态文字
         self.assertEqual(app.page_board_var.get(), "屏幕当前：自动")
         self.assertEqual(str(app.data_tabs.select()), str(app.preview_tab))      # 切到屏幕预览标签
         app.push_page()
@@ -346,15 +344,13 @@ class AppTodoTests(AppTestBase):
         self.assertEqual(app.page_board_var.get(), "屏幕当前：仪表盘")
         self.assertEqual(app.page_status_var.get(), gui.REFRESHING_TEXT)       # 固件没有开始事件：自己进入刷新中
         self.assertTrue(app.refreshing)
-        for w in (app.push_page_btn, app.refresh_now_btn):
-            self.assertEqual(str(w.cget("state")), "disabled")
+        self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")
         for r in app.page_radios:                                     # 单选框只是预览，刷新中也能点
             self.assertEqual(str(r.cget("state")), "normal")
         self.feed(("refreshed", datetime(2026, 10, 29, 23, 48, 5)))
         self.assertEqual(app.page_status_var.get(), "屏幕已刷新 23:48:05")
         self.assertFalse(app.refreshing)
-        for w in (app.push_page_btn, app.refresh_now_btn):
-            self.assertEqual(str(w.cget("state")), "normal")
+        self.assertEqual(str(app.push_page_btn.cget("state")), "normal")
 
     def test_failed_page_push_is_not_saved(self):
         app = self.make()
@@ -398,35 +394,29 @@ class AppTodoTests(AppTestBase):
         with patch.object(gui, "REFRESH_TIMEOUT_MS", 30):
             app = self.make()
             self.connect(app)
-            app.refresh_now()
-            self.feed(("cmd", "refresh", {"ok": True, "err": ""}))
+            app.push_page()
+            self.feed(("cmd", "page", {"ok": True, "err": ""}))
             self.assertTrue(app.refreshing)
             self.assertTrue(self.pump(lambda: not app.refreshing))
         self.assertIn("没有收到刷新完成", app.page_status_var.get())
-        self.assertEqual(str(app.refresh_now_btn.cget("state")), "normal")
+        self.assertEqual(str(app.push_page_btn.cget("state")), "normal")
 
-    def test_ctrl_r_refreshes_only_when_free(self):
+    def test_ctrl_r_pushes_only_when_free(self):
         app = self.make()
         self.assertEqual(app._on_ctrl_r(), "break")                   # 没连接：什么也不发
         w = self.connect(app)
-        app._on_ctrl_r()
-        self.assertEqual(w.commands[-1][:2], ("refresh", [tp.refresh_now_msg()]))
-        self.feed(("cmd", "refresh", {"ok": True, "err": ""}))
+        app._on_ctrl_r()                                              # 推送选中的页面并马上刷新
+        self.assertEqual(w.commands[-1][:2], ("page", [tp.page_msg("auto"), tp.refresh_now_msg()]))
+        self.feed(("cmd", "page", {"ok": True, "err": ""}))
         app._on_ctrl_r()
         self.assertEqual(len(w.commands), 1)                          # 刷新中不重复发
-
-    def test_refresh_now_button(self):
-        app = self.make()
-        w = self.connect(app)
-        app.refresh_now()
-        self.assertEqual(w.commands[-1][:2], ("refresh", [tp.refresh_now_msg()]))
 
     def test_page_without_connection_previews_but_sends_nothing(self):
         app = self.make()
         app.page_var.set("dash")
         app.on_page()
         self.assertEqual(app.view_page, "dash")
-        self.assertEqual(app.page_status_var.get(), "预览：仪表盘 · 还没推送到屏幕\n" + gui.DISCONNECTED_PAGE_TEXT)
+        self.assertEqual(app.page_status_var.get(), "")
         self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")
         app.push_page()
         self.assertEqual(FakeWorker.instances, [])

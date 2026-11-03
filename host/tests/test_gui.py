@@ -1534,7 +1534,7 @@ class AppPageViewTests(AppTestBase):
         self.assertEqual(str(app.preview_label.cget("text")), "")
         self.assertEqual(app._preview_img.width(), 400 * app.preview_scale)
         self.assertIn("天气页", app.preview_note_var.get())
-        self.assertEqual(app.page_status_var.get(), "预览：天气 · 还没推送到屏幕")      # 连着板子：没有断开提示
+        self.assertEqual(app.page_status_var.get(), "")                # 只是预览：没有状态文字
         self.assertEqual(app.page_board_var.get(), "屏幕当前：自动")
         self.assertEqual(w.commands, [])                              # 什么也没发
         self.assertFalse(self.path.exists())                          # 也没写 config
@@ -1562,8 +1562,6 @@ class AppPageViewTests(AppTestBase):
             self.select(app, page)
             self.assertIs(app._shown_ppm(), app.preview_ppm)
             self.assertIn("按固件绘图代码渲染", app.preview_note_var.get())
-            self.assertIn(f"预览：{gui.PAGE_CN[page]} · " +
-                          ("就是屏幕当前的页面" if page == "auto" else "还没推送到屏幕"), app.page_status_var.get())
         self.assertEqual(len(read_records(self.record)), 2)           # 一次仪表盘，一次天气；切换不重画仪表盘
 
     def test_dashboard_updates_while_looking_at_weather_do_not_overwrite_it(self):
@@ -1583,7 +1581,6 @@ class AppPageViewTests(AppTestBase):
         self.assertIs(app._shown_ppm(), app._todo_view_ppm)
         self.assertEqual(str(app.preview_label.cget("text")), "")
         self.assertIn("待办页", app.preview_note_var.get())
-        self.assertIn("预览：待办 · 还没推送到屏幕", app.page_status_var.get())
         self.assertEqual(read_records(self.record), [])               # 待办页不经过渲染器
         app.scale_var.set(2)
         app.on_preview_scale()
@@ -1630,7 +1627,7 @@ class AppPageViewTests(AppTestBase):
         self.assertEqual(app.page_board_var.get(), "屏幕当前：待办")
         self.assertIs(app._shown_ppm(), app._todo_view_ppm)
         self.assertIsNotNone(app._todo_view_ppm)
-        self.assertIn(gui.DISCONNECTED_PAGE_TEXT, app.page_status_var.get())
+        self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")          # 没连板子不能推送
 
 
 class FakeReg:
@@ -1933,14 +1930,6 @@ class AppLayoutTests(AppTestBase):
         app.wx_pick_box.current(0)
         app.on_wx_pick()
         self.assertTrue(app.wx_place_var.get().startswith("已保存：上海"))
-
-    def test_weeks_validation_message(self):
-        app = self.make()
-        app.weeks_var.set("99")
-        app.on_weeks()
-        self.assertIn("4–26", app.settings_status_var.get())
-        app._weeks_focus_out()
-        self.assertEqual(app.weeks_var.get(), str(app.opts["heat_weeks"]))
 
     def test_log_menu_copy_and_clear(self):
         app = self.make()

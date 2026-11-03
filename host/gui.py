@@ -46,7 +46,6 @@ log = logging.getLogger("epaper_host.gui")
 LOG_LOGGERS = ("epaper_host", "mouse_rapoo")     # tm_source / weather / todo 的日志器是 epaper_host 的子日志器
 LOG_MAX_LINES = 500
 POLL_MS = 200
-SPIN_DEBOUNCE_MS = 400
 CLOSE_JOIN_S = 8.0
 SCAN_TIMEOUT_S = 10.0   # 板子扫描 WiFi 约 2–4 秒
 PREVIEW_DEBOUNCE_MS = 500   # 一轮推送的几条消息陆续到，攒一下再渲染
@@ -421,7 +420,7 @@ OLD_FW_TEXT = "板子固件太旧，还不支持这个功能（升级到 1.6.0 �
 
 
 def page_error_text(err: str) -> str:
-    """页面 / 待办 / 立即刷新命令失败时的一句话。旧固件回 unknown_type：只提示，不重试。"""
+    """推送页面 / 待办失败时的一句话。旧固件回 unknown_type：只提示，不重试。"""
     if todo_page.is_unsupported(err):
         return OLD_FW_TEXT
     if "too_big" in err:
@@ -531,7 +530,7 @@ SCREEN_MARGIN = 80         # 任务栏 + 标题栏
 
 AUTO_PORT = "自动"
 NO_PORT_HINT = "没有找到串口：用数据线连接板子，然后点「重新扫描」"
-DISCONNECTED_PAGE_TEXT = "连接板子后才能推送到屏幕，现在只能预览"
+DISCONNECTED_PAGE_TEXT = "没连接板子，不能推送"
 WX_PREVIEW_NO_CITY = "没有设置城市\n到「设置」标签的天气一栏搜索并选一个城市，这里就能预览天气页。"
 REFRESHING_TEXT = "屏幕刷新中，约 20 秒…"
 REFRESH_TIMEOUT_MS = 45000          # 固件没有「开始刷新」事件：最多等这么久再放开按钮
@@ -997,7 +996,6 @@ class App:
         self._closing = False
         self._in_tray = False                     # 窗口收在托盘里：不渲染预览，显示时补渲染一次
         self._user_stop = False
-        self._spin_job = None
         self._port_map: dict[str, str] = {}
         self._conn_error = False                  # 工作线程在重试连接
         self.refreshing = False                   # 屏幕正在刷新（命令成功后到 refreshed / 超时）
@@ -1223,15 +1221,13 @@ class App:
         acts = ttk.Frame(pg)
         acts.grid(row=1, column=0, sticky="w", pady=(S(6), 0))
         self.push_page_btn = ttk.Button(acts, text="推送到屏幕", style="Accent.TButton", command=self.push_page)
-        self.push_page_btn.pack(side="left", padx=(0, S(8)))
-        self.refresh_now_btn = ttk.Button(acts, text="立即刷新屏幕", command=self.refresh_now)
-        self.refresh_now_btn.pack(side="left")
+        self.push_page_btn.pack(side="left")
+        ttk.Label(acts, text="Ctrl+R", style="Muted.TLabel").pack(side="left", padx=(S(6), 0))
         self.resend_btn = ttk.Button(acts, text="重新推送数据", command=self.resend)
-        self.resend_btn.pack(side="left", padx=(S(8), 0))
-        ttk.Label(acts, text="Ctrl+R", style="Muted.TLabel").pack(side="left", padx=(S(8), 0))
-        self.page_status_var = tk.StringVar()
-        self._wrap(ttk.Label(pg, textvariable=self.page_status_var, style="Status.TLabel")).grid(
-            row=2, column=0, sticky="ew", pady=(S(6), 0))
+        self.resend_btn.pack(side="left", padx=(S(12), 0))
+        self.page_status_var = tk.StringVar()                  # 只写推送 / 刷新的进度和错误
+        self._grid_when_set(self._wrap(ttk.Label(pg, textvariable=self.page_status_var, style="Status.TLabel")),
+                            self.page_status_var, row=2, column=0, sticky="ew", pady=(S(6), 0))
         self.page_board_var = tk.StringVar()
         self._wrap(ttk.Label(pg, textvariable=self.page_board_var, style="Muted.TLabel")).grid(
             row=3, column=0, sticky="ew", pady=(S(2), 0))
@@ -1324,17 +1320,6 @@ class App:
         for key in dashboard_v2.PRIMARIES:
             ttk.Radiobutton(prim, text=PRIMARY_CN.get(key, key), value=key, variable=self.primary_var,
                             command=self.on_primary).pack(side="left", padx=(0, S(10)))
-        lo, hi = dashboard_v2.HEAT_WEEKS
-        weeks = ttk.Frame(sets)
-        weeks.grid(row=0, column=2, sticky="w", padx=(S(16), 0))
-        ttk.Label(weeks, text="活动周数").pack(side="left")
-        self.weeks_var = tk.StringVar(value=str(self.opts["heat_weeks"]))
-        self.weeks_spin = ttk.Spinbox(weeks, from_=lo, to=hi, width=4, textvariable=self.weeks_var,
-                                      command=self._schedule_weeks)
-        self.weeks_spin.pack(side="left", padx=S(6))
-        self.weeks_var.trace_add("write", lambda *_: self._schedule_weeks())
-        self.weeks_spin.bind("<FocusOut>", lambda _e: self._weeks_focus_out())
-        ttk.Label(weeks, text=f"{lo}–{hi}", style="Muted.TLabel").pack(side="left")
         checks = ttk.Frame(sets)
         checks.grid(row=1, column=0, columnspan=3, sticky="w", pady=(S(6), 0))
         self.calendar_var = tk.BooleanVar(value=bool(self.opts["calendar"]))
@@ -1833,8 +1818,7 @@ class App:
         self.worker = self._worker_factory(
             self.cfg, port, self.events, ports_fn=self._ports_fn,
             options={**self.opts, "primary": self.primary_var.get(), "mouse": self.mouse_var.get(),
-                     "calendar": bool(self.calendar_var.get()),
-                     "heat_weeks": self._weeks() or self.opts["heat_weeks"]})
+                     "calendar": bool(self.calendar_var.get())})
         self.worker.start()
         self.conn_btn.configure(text="断开")
         self._lock_inputs(True)
@@ -1863,14 +1847,6 @@ class App:
             self.tray.set_title(f"{TRAY_TITLE} · {text}")
 
     # -- 显示设置 ----------------------------------------------------------
-    def _weeks(self) -> int | None:
-        try:
-            v = int(self.weeks_var.get())
-        except ValueError:
-            return None
-        lo, hi = dashboard_v2.HEAT_WEEKS
-        return v if lo <= v <= hi else None
-
     def _report_save(self, err: str) -> None:
         self.save_error_var.set(f"保存设置失败：{err}。改动只在本次运行里有效。" if err else "")
 
@@ -1914,33 +1890,6 @@ class App:
         if self.worker is not None:
             self.worker.request_options(calendar=calendar)
         self._save(calendar=calendar)
-
-    def _schedule_weeks(self) -> None:
-        if self._spin_job is not None:
-            self.root.after_cancel(self._spin_job)
-        self._spin_job = self.root.after(SPIN_DEBOUNCE_MS, self.on_weeks)
-
-    def _weeks_focus_out(self) -> None:
-        if self._weeks() is None:
-            self.weeks_var.set(str(self.opts["heat_weeks"]))
-            self.settings_status_var.set("")
-
-    def on_weeks(self) -> None:
-        if self._spin_job is not None:
-            self.root.after_cancel(self._spin_job)       # 直接调用时别让排好的那次再来一遍
-            self._spin_job = None
-        weeks = self._weeks()
-        lo, hi = dashboard_v2.HEAT_WEEKS
-        if weeks is None:
-            self.settings_status_var.set(f"活动周数要填 {lo}–{hi} 之间的整数（现在仍是 {self.opts['heat_weeks']}）")
-            return
-        self.settings_status_var.set("")
-        if weeks == self.opts["heat_weeks"]:
-            return
-        self.opts["heat_weeks"] = weeks
-        if self.worker is not None:
-            self.worker.request_options(heat_weeks=weeks)
-        self._save(heat_weeks=weeks)
 
     def on_mouse(self) -> None:
         self.opts["mouse"] = bool(self.mouse_var.get())
@@ -2063,7 +2012,7 @@ class App:
         else:
             self.wx_status_var.set(f"板子没有接受天气设置（{cmd_error_text(str(data))}）")
 
-    # -- 页面 / 立即刷新 / 待办 ----------------------------------------------------
+    # -- 页面 / 推送 / 待办 ----------------------------------------------------
     def can_send_page(self) -> bool:
         return self.worker is not None and self.link_info[1] == "v2"
 
@@ -2073,13 +2022,8 @@ class App:
 
     def _update_page_ui(self) -> None:
         free = self._controls_free()
-        self.refresh_now_btn.configure(state="normal" if free else "disabled")
         self.push_page_btn.configure(state="normal" if free and not self._todo_busy else "disabled")
         self.page_board_var.set(f"屏幕当前：{PAGE_CN[self.page]}")
-        if not self.can_send_page() and not self.refreshing:
-            self._set_view_status()                    # 预览那一行 + 断开时的提示
-        elif DISCONNECTED_PAGE_TEXT in self.page_status_var.get():
-            self._set_view_status()
 
     def _send_ui_command(self, tag: str, msg, timeout: float, doing: str) -> bool:
         if not self._controls_free():
@@ -2087,13 +2031,6 @@ class App:
             return False
         self.page_status_var.set(doing)
         return self.send_command(tag, msg, timeout)
-
-    def _set_view_status(self) -> None:
-        v = self.view_page
-        text = f"预览：{PAGE_CN[v]} · " + ("就是屏幕当前的页面" if v == self.page else "还没推送到屏幕")
-        if not self.can_send_page():
-            text += "\n" + DISCONNECTED_PAGE_TEXT
-        self.page_status_var.set(text)
 
     def on_page(self) -> None:
         """点单选框：只切换屏幕预览标签的内容，什么也不发给板子（要推送点「推送到屏幕」）。"""
@@ -2103,11 +2040,10 @@ class App:
         self.view_page = page
         self.data_tabs.select(self.preview_tab)
         self._show_view()
-        if not self.refreshing:                        # 刷新中保留进度文字
-            self._set_view_status()
 
     def push_page(self) -> None:
-        """把选中的页面推给板子：page + refresh_now。待办页要是改过 / 还没推过，先带上待办图（一条命令，只刷新一次）。"""
+        """把选中的页面推给板子并马上刷新：page + refresh_now（不受最短间隔限制）。
+        待办页要是改过 / 还没推过，先带上待办图（一条命令，只刷新一次）。"""
         page = self.page_var.get()
         if page not in todo_page.PAGE_KEYS:
             return
@@ -2139,12 +2075,9 @@ class App:
         self._save(page=page)
         self.page_board_var.set(f"屏幕当前：{PAGE_CN[page]}")
 
-    def refresh_now(self) -> None:
-        self._send_ui_command("refresh", [todo_page.refresh_now_msg()], 5.0, "已请求立即刷新屏幕…")
-
     def _on_ctrl_r(self, _event=None) -> str:
-        if self._controls_free():
-            self.refresh_now()
+        if self._controls_free() and not self._todo_busy:
+            self.push_page()
         return "break"
 
     def _begin_refresh(self, src: str) -> None:
@@ -2372,7 +2305,7 @@ class App:
                     self._on_auto_status(ev[2])
                 elif ev[1] == "auto_pair":
                     self._on_auto_pair(ev[2])
-                elif ev[1] in ("todo", "page", "refresh"):
+                elif ev[1] in ("todo", "page"):
                     self._on_ui_cmd(ev[1], ev[2])
                 elif self.wifi_dialog is not None:
                     self.wifi_dialog.handle(ev)
@@ -2718,10 +2651,10 @@ class App:
 
     def on_close(self) -> None:
         self._closing = True
-        for job in (self._spin_job, self._preview_job, self._refresh_job):
+        for job in (self._preview_job, self._refresh_job):
             if job is not None:
                 self.root.after_cancel(job)
-        self._spin_job = self._preview_job = self._refresh_job = None
+        self._preview_job = self._refresh_job = None
         if self._poll_job is not None:
             self.root.after_cancel(self._poll_job)
             self._poll_job = None
