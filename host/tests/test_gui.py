@@ -1535,7 +1535,6 @@ class AppPageViewTests(AppTestBase):
         self.assertEqual(app._preview_img.width(), 400 * app.preview_scale)
         self.assertIn("天气页", app.preview_note_var.get())
         self.assertEqual(app.page_status_var.get(), "")                # 只是预览：没有状态文字
-        self.assertEqual(app.page_board_var.get(), "屏幕当前：自动")
         self.assertEqual(w.commands, [])                              # 什么也没发
         self.assertFalse(self.path.exists())                          # 也没写 config
         self.assertEqual(len(self.urls), 1)
@@ -1624,7 +1623,6 @@ class AppPageViewTests(AppTestBase):
         items = [{"text": "写周报", "done": False, "important": False}]
         app = self.make(v2={"page": "todo", "todo": {"items": items}})
         self.assertEqual((app.page, app.view_page, app.page_var.get()), ("todo", "todo", "todo"))
-        self.assertEqual(app.page_board_var.get(), "屏幕当前：待办")
         self.assertIs(app._shown_ppm(), app._todo_view_ppm)
         self.assertIsNotNone(app._todo_view_ppm)
         self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")          # 没连板子不能推送
@@ -1837,6 +1835,11 @@ class AppLayoutTests(AppTestBase):
         self.assertEqual(int(app.left_canvas.master.grid_info()["column"]), 0)            # 左列（可滚动）
         for w in (app.conn_btn, app.page_radios[0], app.todo_tree, app.refresh_box, app.wx_city_entry):
             self.assertTrue(str(w).startswith(str(app.left_canvas)), w)                   # 连接 / 页面 / 待办 / 设置
+        rows = [int(f.grid_info()["row"]) for f in (app.conn_btn.master, app.refresh_box.master,
+                                                     app.page_radios[0].master.master, app.todo_tree.master.master)]
+        self.assertEqual(rows, sorted(rows))                                              # 连接 / 显示设置 / 页面 / 待办
+        for w in (app.refresh_box, app.wx_after_spin, app.wx_pick_box, app.addr_box):
+            self.assertTrue(w.bind("<MouseWheel>"), w)                                    # 滚轮不改值，改成滚左列
         self.assertLessEqual(self.root.winfo_reqheight(), app.S(gui.DEFAULT_H) + 40)       # 不是 900 像素的单列
         self.assertLessEqual(self.root.winfo_reqwidth(), app.S(gui.DEFAULT_W) + 40)
         self.assertEqual(int(app.data_tabs.master.grid_info()["column"]), 1)               # 右列：预览 + 日志

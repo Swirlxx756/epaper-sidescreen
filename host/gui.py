@@ -523,7 +523,8 @@ LOG_FONTS = ("Cascadia Mono", "Consolas")
 UI_FONT = "Microsoft YaHei UI"
 UI_PT = 10
 GAP = 10                   # 分组之间的间距（96 DPI 下的像素）
-OWN_WHEEL = ("Treeview", "Text", "Listbox", "TCombobox", "TSpinbox")   # 自己处理滚轮的控件，左列不跟着滚
+OWN_WHEEL = ("Treeview", "Text", "Listbox")      # 自己处理滚轮的控件，左列不跟着滚
+NO_WHEEL = ("TCombobox", "TSpinbox")              # 左列里这些控件不让滚轮改值（容易误调），滚轮照样滚左列
 DEFAULT_W, DEFAULT_H = 1000, 680    # 默认窗口大小（96 DPI；高分屏按缩放放大）
 MIN_W, MIN_H = 900, 600
 SCREEN_MARGIN = 80         # 任务栏 + 标题栏
@@ -1039,8 +1040,6 @@ class App:
             self._show_placeholder("")
             root.update_idletasks()
         root.protocol("WM_DELETE_WINDOW", self.on_window_close)
-        root.bind("<Control-r>", self._on_ctrl_r)
-        root.bind("<Control-R>", self._on_ctrl_r)
         if tray_factory is not None:
             try:
                 self.tray = tray_factory(self.events)
@@ -1207,7 +1206,7 @@ class App:
 
         # ---- 页面 ----
         pg = ttk.LabelFrame(left, text="页面", padding=(S(10), S(6), S(10), S(8)))
-        pg.grid(row=2, column=0, sticky="ew", pady=(gap, 0))
+        pg.grid(row=3, column=0, sticky="ew", pady=(gap, 0))
         pg.columnconfigure(0, weight=1)
         radios = ttk.Frame(pg)
         radios.grid(row=0, column=0, sticky="w")
@@ -1221,26 +1220,25 @@ class App:
         acts = ttk.Frame(pg)
         acts.grid(row=1, column=0, sticky="w", pady=(S(6), 0))
         self.push_page_btn = ttk.Button(acts, text="推送到屏幕", style="Accent.TButton", command=self.push_page)
-        self.push_page_btn.pack(side="left")
-        ttk.Label(acts, text="Ctrl+R", style="Muted.TLabel").pack(side="left", padx=(S(6), 0))
+        self.push_page_btn.pack(side="left", padx=(0, S(8)))
+        self.refresh_now_btn = ttk.Button(acts, text="立即刷新屏幕", command=self.refresh_now)
+        self.refresh_now_btn.pack(side="left")
         self.resend_btn = ttk.Button(acts, text="重新推送数据", command=self.resend)
-        self.resend_btn.pack(side="left", padx=(S(12), 0))
+        self.resend_btn.pack(side="left", padx=(S(8), 0))
         self.page_status_var = tk.StringVar()                  # 只写推送 / 刷新的进度和错误
         self._grid_when_set(self._wrap(ttk.Label(pg, textvariable=self.page_status_var, style="Status.TLabel")),
                             self.page_status_var, row=2, column=0, sticky="ew", pady=(S(6), 0))
-        self.page_board_var = tk.StringVar()
-        self._wrap(ttk.Label(pg, textvariable=self.page_board_var, style="Muted.TLabel")).grid(
-            row=3, column=0, sticky="ew", pady=(S(2), 0))
 
-        # ---- 待办 / 设置 ----
-        todo = self._build_todo(left)
-        todo.grid(row=3, column=0, sticky="ew", pady=(gap, 0))
+        # ---- 显示设置（在页面上面）/ 待办 / 离线天气页 ----
         sets = ttk.LabelFrame(left, text="显示设置", padding=(S(10), S(6), S(10), S(8)))
-        sets.grid(row=4, column=0, sticky="ew", pady=(gap, 0))
+        sets.grid(row=2, column=0, sticky="ew", pady=(gap, 0))
         self._build_display_settings(sets)
+        todo = self._build_todo(left)
+        todo.grid(row=4, column=0, sticky="ew", pady=(gap, 0))
         wx = ttk.LabelFrame(left, text="离线天气页", padding=(S(10), S(6), S(10), S(8)))
         wx.grid(row=5, column=0, sticky="ew", pady=(gap, 0))
         self._build_weather_settings(wx)
+        self._block_value_wheel(left)
 
         # 保存失败放在左列最上面：左列能滚动，放底下会被滚出视野；没出错时不占位置
         self.save_error_var = tk.StringVar()
@@ -1296,6 +1294,13 @@ class App:
         self.root.bind_all("<MouseWheel>", self._on_left_wheel, add="+")
         self.left_canvas = canvas
         return inner
+
+    def _block_value_wheel(self, parent) -> None:
+        """下拉框 / 数字框：滚轮不改值，改成滚左列（控件自己的绑定先于类绑定，返回 break 挡住类绑定）。"""
+        for w in parent.winfo_children():
+            if w.winfo_class() in NO_WHEEL:
+                w.bind("<MouseWheel>", lambda e: (self._on_left_wheel(e), "break")[1])
+            self._block_value_wheel(w)
 
     def _on_left_wheel(self, event) -> None:
         canvas = self.left_canvas
@@ -2012,7 +2017,7 @@ class App:
         else:
             self.wx_status_var.set(f"板子没有接受天气设置（{cmd_error_text(str(data))}）")
 
-    # -- 页面 / 推送 / 待办 ----------------------------------------------------
+    # -- 页面 / 推送 / 立即刷新 / 待办 ----------------------------------------------
     def can_send_page(self) -> bool:
         return self.worker is not None and self.link_info[1] == "v2"
 
@@ -2022,8 +2027,8 @@ class App:
 
     def _update_page_ui(self) -> None:
         free = self._controls_free()
+        self.refresh_now_btn.configure(state="normal" if free else "disabled")
         self.push_page_btn.configure(state="normal" if free and not self._todo_busy else "disabled")
-        self.page_board_var.set(f"屏幕当前：{PAGE_CN[self.page]}")
 
     def _send_ui_command(self, tag: str, msg, timeout: float, doing: str) -> bool:
         if not self._controls_free():
@@ -2073,12 +2078,10 @@ class App:
         """命令成功：这一页就是屏幕当前的页面，保存到 config。"""
         self.page = page
         self._save(page=page)
-        self.page_board_var.set(f"屏幕当前：{PAGE_CN[page]}")
 
-    def _on_ctrl_r(self, _event=None) -> str:
-        if self._controls_free() and not self._todo_busy:
-            self.push_page()
-        return "break"
+    def refresh_now(self) -> None:
+        """只让屏幕马上整屏刷新当前内容（refresh_now），不换页。"""
+        self._send_ui_command("refresh", [todo_page.refresh_now_msg()], 5.0, "已请求立即刷新屏幕…")
 
     def _begin_refresh(self, src: str) -> None:
         """命令成功后：固件没有「开始刷新」事件，自己进入「刷新中」，等 refreshed 或超时。"""
@@ -2305,7 +2308,7 @@ class App:
                     self._on_auto_status(ev[2])
                 elif ev[1] == "auto_pair":
                     self._on_auto_pair(ev[2])
-                elif ev[1] in ("todo", "page"):
+                elif ev[1] in ("todo", "page", "refresh"):
                     self._on_ui_cmd(ev[1], ev[2])
                 elif self.wifi_dialog is not None:
                     self.wifi_dialog.handle(ev)
