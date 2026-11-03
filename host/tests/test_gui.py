@@ -1837,11 +1837,13 @@ class AppLayoutTests(AppTestBase):
     def test_two_columns_and_fits_default_window(self):
         app = self.make()
         self.root.update_idletasks()
-        self.assertEqual(int(app.conn_btn.master.master.grid_info()["column"]), 0)       # 左列：连接 / 板子 / 页面 / 设置
+        self.assertEqual(int(app.left_canvas.master.grid_info()["column"]), 0)            # 左列（可滚动）
+        for w in (app.conn_btn, app.page_radios[0], app.todo_tree, app.refresh_box, app.wx_city_entry):
+            self.assertTrue(str(w).startswith(str(app.left_canvas)), w)                   # 连接 / 页面 / 待办 / 设置
         self.assertLessEqual(self.root.winfo_reqheight(), app.S(gui.DEFAULT_H) + 40)       # 不是 900 像素的单列
         self.assertLessEqual(self.root.winfo_reqwidth(), app.S(gui.DEFAULT_W) + 40)
         self.assertEqual(int(app.data_tabs.master.grid_info()["column"]), 1)               # 右列：预览 + 日志
-        self.assertEqual([app.data_tabs.tab(i, "text") for i in range(4)], ["屏幕预览", "数据明细", "待办", "设置"])
+        self.assertEqual([app.data_tabs.tab(t, "text") for t in app.data_tabs.tabs()], ["屏幕预览", "数据明细"])
 
     def test_empty_port_list_shows_hint_and_auto_entry(self):
         app = self.make()
