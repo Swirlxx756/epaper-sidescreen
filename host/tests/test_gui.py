@@ -768,7 +768,7 @@ class FakeWorker:
         pass
 
     def request_reset(self):
-        pass
+        self.resets = getattr(self, "resets", 0) + 1
 
     def request_ota(self, image, token):
         self.otas.append((image, token))
