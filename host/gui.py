@@ -1402,6 +1402,8 @@ class App:
             ttk.Radiobutton(row, text=f"{s}×", value=s, variable=self.scale_var,
                             command=self.on_preview_scale).pack(side="right", padx=(S(8), 0))
         ttk.Label(row, text="缩放", style="Muted.TLabel").pack(side="right")
+        self.refresh_data_btn = ttk.Button(row, text="立即刷新数据", command=self.refresh_data)
+        self.refresh_data_btn.pack(side="right", padx=(0, S(12)))
         self.preview_note_var = tk.StringVar()
         self._wrap(ttk.Label(row, textvariable=self.preview_note_var, style="Muted.TLabel"), S(420)).pack(
             side="left", fill="x", expand=True)
@@ -2341,6 +2343,9 @@ class App:
                 elif ev[1] == "quit":
                     if self.request_quit():
                         return
+            elif kind == "local_msgs":
+                if self._on_local_msgs(ev[1], ev[2]):
+                    changed = True
             elif kind == "preview":
                 self._on_preview(ev[1], ev[2])
             elif kind == "wxpreview":
@@ -2422,6 +2427,36 @@ class App:
             t.insert("end", line, tag)
         t.configure(state="disabled")
         self._schedule_preview()
+
+    def refresh_data(self) -> None:
+        """立即刷新数据：马上重读 Token Monitor 文件，按当前显示设置重算数据块，只更新屏幕预览和数据明细，
+        什么也不发给板子（板子照常按推送节奏拿数据）。鼠标沿用最近一次推送的那条（读鼠标要等接收器的报告）。"""
+        self.refresh_data_btn.configure(state="disabled")
+        o = self.opts
+        args = (o.get("tm_file"), self.primary_var.get(), o["heat_rows"], o["heat_weeks"],
+                bool(self.calendar_var.get()), o["refresh_min"])
+
+        def run():      # 读文件不放在 Tk 线程里
+            tm_file, primary, rows, weeks, calendar, refresh_min = args
+            try:
+                snap = tm_source.TmSource(tm_file).snapshot()
+                msgs = dashboard_v2.build_all(snap, None, datetime.now().astimezone(), primary, rows, weeks,
+                                              calendar, refresh_min)
+                self.events.put(("local_msgs", msgs, ""))
+            except Exception as e:  # noqa: BLE001 - 读坏了只记日志
+                self.events.put(("local_msgs", None, f"{type(e).__name__}: {e}"))
+        threading.Thread(target=run, name="refresh-data", daemon=True).start()
+
+    def _on_local_msgs(self, msgs: dict | None, err: str) -> bool:
+        self.refresh_data_btn.configure(state="normal")
+        if msgs is None:
+            log.warning("刷新数据失败：%s", err)
+            return False
+        if "mouse" in self.msgs:
+            msgs.pop("mouse")                        # 鼠标保留最近一次推送的读数
+        self.msgs.update(msgs)
+        log.info("已刷新预览数据（没有发给板子）")
+        return True
 
     # -- 屏幕预览 ------------------------------------------------------------
     def _schedule_preview(self) -> None:
