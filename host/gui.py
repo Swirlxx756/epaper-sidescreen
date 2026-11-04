@@ -44,6 +44,7 @@ from worker import COMMAND_MAX_S, WIFI_PROBE_S, HostWorker, ObservedPusher  # no
 log = logging.getLogger("epaper_host.gui")
 
 LOG_LOGGERS = ("epaper_host", "mouse_rapoo")     # tm_source / weather / todo 的日志器是 epaper_host 的子日志器
+LOG_FILE = Path.home() / "AppData" / "Local" / "epaper-sidescreen" / "gui.log"
 LOG_MAX_LINES = 500
 POLL_MS = 200
 CLOSE_JOIN_S = 8.0
@@ -492,6 +493,26 @@ def attach_log_handler(handler: logging.Handler, names=LOG_LOGGERS) -> None:
         lg.addHandler(handler)
         if lg.level == logging.NOTSET or lg.level > logging.INFO:
             lg.setLevel(logging.INFO)
+
+
+def setup_file_log(path: Path = LOG_FILE) -> None:
+    """pythonw 没有控制台：日志、没接住的异常和硬崩溃都写进一个小文件（满 256 KB 轮换一次），出问题时能查。"""
+    import faulthandler
+    import logging.handlers
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(path, maxBytes=256 * 1024, backupCount=1, encoding="utf-8")
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    attach_log_handler(handler)
+    sys.excepthook = lambda t, e, tb: log.critical("未处理的异常", exc_info=(t, e, tb))
+    threading.excepthook = lambda a: log.critical("线程 %s 未处理的异常", a.thread and a.thread.name,
+                                                  exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    try:
+        faulthandler.enable(handler.stream)
+    except (AttributeError, ValueError, OSError):
+        pass
 
 
 def detach_log_handler(handler: logging.Handler, names=LOG_LOGGERS) -> None:
@@ -1027,8 +1048,9 @@ class App:
         if tray_factory is not None:
             try:
                 self.tray = tray_factory(self.events)
+                log.info("托盘图标已创建")
             except Exception as e:  # noqa: BLE001 - 没有 pystray / Pillow 等：关窗口就是退出
-                log.warning("托盘图标不可用，关闭窗口会直接退出：%s", e)
+                log.warning("托盘图标不可用，关闭窗口会直接退出：%s", e, exc_info=True)
         if start_hidden and self.tray is not None:
             root.withdraw()
             self._in_tray = True
@@ -2598,6 +2620,7 @@ class App:
     def on_window_close(self) -> None:
         """窗口的 ×：有托盘就收进托盘（连接和推送照常，升级也照常），没有托盘就退出。"""
         if self.tray is None:
+            log.info("关闭窗口：没有托盘，直接退出")
             self.request_quit()
             return
         if not self._tray_hint_shown:
@@ -2682,8 +2705,11 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="墨水屏副屏上位机（窗口 + 托盘）")
     ap.add_argument("--tray", action="store_true", help="启动时不显示窗口，只在托盘里运行")
     args = ap.parse_args(argv)
+    setup_file_log()
+    log.info("上位机启动（%s）", sys.executable)
     instance = acquire_single_instance()
     if instance is None:   # 已经有一个在跑（多半在托盘里）：两个会抢同一块板子
+        log.info("已经有一个上位机在运行，这次不启动")
         if not args.tray:
             from tkinter import messagebox
             r = tk.Tk()
@@ -2706,6 +2732,7 @@ def main(argv: list[str] | None = None) -> int:
     app = App(root, tray_factory=Tray, autostart=autostart, start_hidden=args.tray)
     root.after(300, app.auto_connect)  # 打开即按保存的方式（串口 / Wi-Fi）自动连接
     root.mainloop()
+    log.info("上位机退出")
     return 0
 
 
