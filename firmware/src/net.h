@@ -38,6 +38,9 @@ void begin(const Handlers& h);
 void connect(const char* ssid, const char* pass);
 // Forget credentials, close sockets, radio off.
 void disconnect();
+// Schedule connect/disconnect after delayMs so a TCP reply ("OK") can flush before tearing down the socket.
+void scheduleConnect(const char* ssid, const char* pass, uint32_t delayMs = 150);
+void scheduleDisconnect(uint32_t delayMs = 150);
 
 void poll();
 

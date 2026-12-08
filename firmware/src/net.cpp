@@ -32,6 +32,21 @@ static uint32_t failedMs = 0;
 static State repState = WST_OFF;
 static IPAddress repIp;
 
+// Deferred connect/disconnect scheduled by TCP provisioning commands so "OK" goes out first.
+enum PendOp : uint8_t { PEND_NONE, PEND_CONNECT, PEND_DISCONNECT };
+static PendOp pendOp = PEND_NONE;
+static uint32_t pendAtMs = 0;
+static uint32_t pendDelayMs = 0;
+static char pendSsid[PROTO_SSID_MAX + 1];
+static char pendPass[PROTO_PASS_MAX + 1];
+
+static void clearPending() {
+  pendOp = PEND_NONE;
+  pendAtMs = pendDelayMs = 0;
+  memset(pendSsid, 0, sizeof(pendSsid));
+  memset(pendPass, 0, sizeof(pendPass));
+}
+
 // Sockets.
 static WiFiServer server(WIFI_TCP_PORT);
 static WiFiUDP udp;
@@ -156,15 +171,6 @@ void begin(const Handlers& h) {
   repState = publicState();
 }
 
-void connect(const char* ssid, const char* pass) {
-  if (!begun) return;
-  strlcpy(ssid_, ssid, sizeof(ssid_));
-  strlcpy(pass_, pass, sizeof(pass_));
-  haveCreds = true;
-  retrying = false;
-  startAttempt();
-}
-
 static void closeSockets() {
   tcpOut.discard();
   if (cli) {
@@ -180,7 +186,20 @@ static void closeSockets() {
   }
 }
 
+void connect(const char* ssid, const char* pass) {
+  if (!begun) return;
+  clearPending();
+  closeSockets();
+  WiFi.disconnect(false, false);
+  strlcpy(ssid_, ssid, sizeof(ssid_));
+  strlcpy(pass_, pass, sizeof(pass_));
+  haveCreds = true;
+  retrying = false;
+  startAttempt();
+}
+
 void disconnect() {
+  clearPending();
   haveCreds = false;
   ssid_[0] = pass_[0] = '\0';
   retrying = false;
@@ -189,6 +208,24 @@ void disconnect() {
   closeSockets();
   WiFi.disconnect(true, false);
   WiFi.mode(WIFI_OFF);
+}
+
+void scheduleConnect(const char* ssid, const char* pass, uint32_t delayMs) {
+  if (!begun) return;
+  clearPending();
+  strlcpy(pendSsid, ssid, sizeof(pendSsid));
+  strlcpy(pendPass, pass, sizeof(pendPass));
+  pendAtMs = millis();
+  pendDelayMs = delayMs;
+  pendOp = PEND_CONNECT;
+}
+
+void scheduleDisconnect(uint32_t delayMs) {
+  if (!begun) return;
+  clearPending();
+  pendAtMs = millis();
+  pendDelayMs = delayMs;
+  pendOp = PEND_DISCONNECT;
 }
 
 static void startListening() {
@@ -430,6 +467,20 @@ static void pollUdp() {
 
 void poll() {
   if (!begun) return;
+  if (pendOp != PEND_NONE && (uint32_t)(millis() - pendAtMs) >= pendDelayMs) {
+    PendOp op = pendOp;
+    char s[PROTO_SSID_MAX + 1], p[PROTO_PASS_MAX + 1];
+    memcpy(s, pendSsid, sizeof(s));
+    memcpy(p, pendPass, sizeof(p));
+    clearPending();
+    if (op == PEND_CONNECT) {
+      connect(s, p);
+    } else if (op == PEND_DISCONNECT) {
+      disconnect();
+    }
+    memset(s, 0, sizeof(s));
+    memset(p, 0, sizeof(p));
+  }
   pollStation(millis());
   if (listening) {
     pollTcp();

@@ -29,12 +29,12 @@
 
 ### 0.1 工作方式
 
-1. 电脑上的 Python 程序（`host/epaper_host.py`）每 30 秒收集一次数据，组成一行 JSON。
-2. 它通过 USB 串口（电脑上叫 COM 口）发给 ESP32，格式是“协议 v1”。
-3. ESP32 收到后回复 `OK`，内容有变化就刷新墨水屏。
+1. 电脑上的图形界面上位机（`host/gui.py`，或命令行 `host/epaper_host.py`）聚合系统状态、AI Token / 额度、鼠标电量、待办与自定义画布。
+2. 它通过 USB 串口（115200）或 Wi-Fi TCP（7330 端口）按协议 v2 / 整图模式发给 ESP32。
+3. ESP32 收到后回复 `OK`，按物理刷新保护策略刷新墨水屏；电脑离线后可自主切到 Open-Meteo 天气页。
 
-```
-电脑 (epaper_host.py) --USB 串口 115200--> ESP32 --SPI--> 墨水屏
+```text
+电脑 (gui.py / epaper_host.py) --USB 115200 / Wi-Fi TCP 7330--> ESP32 --SPI--> 墨水屏
 ```
 
 墨水屏刷新一次要一两秒，局部刷新有残影，适合“偶尔看一眼”，不适合看视频。
@@ -487,7 +487,10 @@ python epaper_host.py --dry-run --once
 
 它打印一行 JSON 然后退出。检查：`cpu` / `mem` / `disk` 是 0 到 100 的数字；`net_up` / `net_down` 是 `120K`、`3.4M` 这样的字符串；有 NVIDIA 显卡才有 `gpu` / `gpu_temp`。token 字段第一次可能要等一会儿，不想等按 `Ctrl + C`。
 
-### 6.6 正式运行
+### 6.6 正式运行（图形界面推荐 / 命令行备选）
+
+* **图形界面（日常推荐）**：直接启动 `pyw -3.14 host\gui.py`（或带控制台 `py -3.14 host\gui.py`）。支持 USB 与 Wi-Fi 切换、页面预览、画布工坊 V4、待办、离线天气设置、Wi-Fi OTA 升级，以及「推送 / 配置 Wi-Fi…」直接向板子推送新 Wi-Fi（USB 首次连接自动配对后，无线状态也能直接改 Wi-Fi）。详细说明见 [`host/README.md`](../host/README.md)。
+* **命令行模式**：
 
 ```bat
 python epaper_host.py --port COM5

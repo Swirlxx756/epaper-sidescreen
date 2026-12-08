@@ -7,11 +7,35 @@ from gui_helpers import (
     SSID_MAX_BYTES,
     center_over,
     cmd_error_text,
+    current_pc_wifi_ssid,
     format_wifi_status,
     signal_text,
 )
 
 SCAN_TIMEOUT_S = 10.0   # 板子扫描 WiFi 约 2–4 秒
+
+
+def build_tray_note_window(app, tray_title: str):
+    """一次性托盘提示窗（还没 grab / 显示）-> (Toplevel, 「不再提示」变量, 确定按钮)。"""
+    tk, ttk, S = app.tk, app.ttk, app.S
+    top = tk.Toplevel(app.root)
+    top.title(tray_title)
+    top.transient(app.root)
+    top.resizable(False, False)
+    outer = ttk.Frame(top, padding=S(16))
+    outer.pack(fill="both", expand=True)
+    ttk.Label(outer, text="已收进托盘", style="Status.TLabel").pack(anchor="w")
+    ttk.Label(outer, wraplength=S(340), justify="left",
+              text="窗口关了，但上位机还在托盘里运行，继续给屏幕推送。\n"
+                   "点托盘图标可以再打开窗口；右键托盘图标选「退出」才会真正退出。"
+              ).pack(anchor="w", pady=(S(6), S(10)))
+    dont = tk.BooleanVar(value=False)
+    ttk.Checkbutton(outer, text="不再提示", variable=dont).pack(anchor="w")
+    ok = ttk.Button(outer, text="知道了", command=top.destroy)
+    ok.pack(anchor="e", pady=(S(10), 0))
+    top.bind("<Return>", lambda _e: top.destroy())
+    top.bind("<Escape>", lambda _e: top.destroy())
+    return top, dont, ok
 
 
 class WifiDialog:
@@ -23,7 +47,7 @@ class WifiDialog:
         self.app = app
         tk, ttk = app.tk, app.ttk
         self.top = tk.Toplevel(app.root)
-        self.top.title("给板子配 Wi-Fi")
+        self.top.title("推送 / 配置板子 Wi-Fi")
         self.top.minsize(app.S(480), app.S(460))
         self.top.transient(app.root)
         self.top.protocol("WM_DELETE_WINDOW", self.close)
@@ -43,9 +67,13 @@ class WifiDialog:
 
         bar = ttk.Frame(outer)
         bar.pack(fill="x", pady=(8, 4))
-        self.scan_btn = ttk.Button(bar, text="扫描", width=8, command=self.scan)
+        self.scan_btn = ttk.Button(bar, text="扫描", width=7, command=self.scan)
         self.scan_btn.pack(side="left")
-        ttk.Label(bar, text="  选一个网络，或在下面直接填名称（隐藏网络）").pack(side="left")
+        self.pc_ssid_btn = ttk.Button(bar, text="填入本机 Wi-Fi", command=self.fill_pc_ssid)
+        self.pc_ssid_btn.pack(side="left", padx=(6, 0))
+        self.status_btn = ttk.Button(bar, text="刷新状态", command=self.query_status)
+        self.status_btn.pack(side="left", padx=(6, 0))
+        ttk.Label(bar, text="  选网络或直接填名称").pack(side="left")
 
         tree_frame = ttk.Frame(outer)
         tree_frame.pack(fill="both", expand=True)
@@ -77,7 +105,7 @@ class WifiDialog:
 
         btns = ttk.Frame(outer)
         btns.pack(fill="x", pady=(8, 0))
-        self.write_btn = ttk.Button(btns, text="写入", width=8, command=self.write)
+        self.write_btn = ttk.Button(btns, text="推送 Wi-Fi", width=10, command=self.write)
         self.write_btn.pack(side="left")
         self.clear_btn = ttk.Button(btns, text="清除 Wi-Fi", command=self.clear)
         self.clear_btn.pack(side="left", padx=6)
@@ -88,7 +116,7 @@ class WifiDialog:
         app._wrap(ttk.Label(outer, textvariable=self.status_var)).pack(fill="x", pady=(10, 0))
         self.hint_var = tk.StringVar()
         app._wrap(ttk.Label(outer, textvariable=self.hint_var, style="Status.TLabel")).pack(fill="x", pady=(4, 0))
-        self._buttons = (self.scan_btn, self.write_btn, self.clear_btn, self.reset_btn)
+        self._buttons = (self.scan_btn, self.status_btn, self.write_btn, self.clear_btn, self.reset_btn)
         center_over(self.top, app.root)
         self._grab_tries = 0
         self.top.after(0, self._grab)
@@ -154,6 +182,18 @@ class WifiDialog:
         self.status_var.set(doing)
 
     # -- 动作 ----------------------------------------------------------------
+    def fill_pc_ssid(self) -> None:
+        ssid = current_pc_wifi_ssid()
+        if not ssid:
+            self.status_var.set("未检测到本机正在连接的 Wi-Fi，可扫描或手动输入")
+            return
+        self.ssid_var.set(ssid)
+        self.status_var.set(f"已填入本机当前 Wi-Fi：{ssid}，请填写密码后点「推送 Wi-Fi」")
+        self.pass_entry.focus_set()
+
+    def query_status(self) -> None:
+        self._send("status", {"v": 2, "type": "wifi_status"}, 5.0, "正在查询板子 Wi-Fi 状态…")
+
     def scan(self) -> None:
         self._send("scan", {"v": 2, "type": "wifi_scan"}, SCAN_TIMEOUT_S, "扫描中…（最多约 10 秒）")
 
@@ -206,7 +246,7 @@ class WifiDialog:
                 self.expect_connect = False
                 self.hint_var.set("连接失败：检查密码，并确认这是 2.4 GHz 网络、不是访客网络。")
             return
-        if ev[0] != "cmd" or ev[1] not in ("scan", "set", "clear", "reset"):
+        if ev[0] != "cmd" or ev[1] not in ("scan", "status", "set", "clear", "reset"):
             return
         tag, res = ev[1], ev[2]
         self._set_busy(False)
@@ -219,6 +259,12 @@ class WifiDialog:
             nets = res.get("scan") or []
             self.fill_networks(nets)
             self.status_var.set(f"找到 {len(nets)} 个网络" if nets else "没扫到网络（板子附近没有 2.4 GHz Wi-Fi？）")
+        elif tag == "status":
+            st = res.get("status")
+            if st:
+                self.status_var.set("板子 Wi-Fi：" + format_wifi_status(st))
+            else:
+                self.status_var.set("已查询板子 Wi-Fi 状态")
         elif tag == "set":
             self.status_var.set(f"已写入，板子正在连接 {self.pending_ssid}…")
             if self._via_tcp():

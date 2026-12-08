@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -872,3 +873,45 @@ def list_serial_ports() -> list:
     if host.list_ports is None:
         return []
     return list(host.list_ports.comports())
+
+
+def current_pc_wifi_ssid(run_fn=subprocess.run) -> str:
+    """读取本机当前已连接的 Wi-Fi 名称（SSID）；绝不读取或接触任何密码。非 Windows 或未连 Wi-Fi 返回空串。"""
+    if sys.platform != "win32" and run_fn is subprocess.run:
+        return ""
+    kwargs = {"capture_output": True, "timeout": 2.0}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = run_fn(["netsh", "wlan", "show", "interfaces"], **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if getattr(res, "returncode", 1) != 0:
+        return ""
+    raw = getattr(res, "stdout", b"") or b""
+    if isinstance(raw, str):
+        text = raw
+    else:
+        for enc in ("utf-8", "gbk", "mbcs"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = raw.decode("utf-8", errors="replace")
+    state_ok = False
+    ssid = ""
+    for line in text.splitlines():
+        s = line.strip()
+        m_state = re.match(r"^(?:State|状态)\s*[:：]\s*(.+)$", s, re.IGNORECASE)
+        if m_state:
+            val = m_state.group(1).strip().lower()
+            state_ok = ("connected" in val and "disconnected" not in val) or ("已连接" in val)
+            continue
+        m_ssid = re.match(r"^SSID\s*[:：]\s*(.*)$", s)
+        if m_ssid and not s.upper().startswith("BSSID"):
+            cand = m_ssid.group(1).strip()
+            if cand:
+                ssid = cand
+    return ssid if (state_ok or ssid) else ""

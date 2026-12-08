@@ -1203,7 +1203,41 @@ class AppTests(AppTestBase):
                          ("set", {"v": 2, "type": "wifi_set", "ssid": "Office-2.4G", "pass": SECRET, "token": "tok-1234"}))
         self.feed(("cmd", "set", {"ok": True, "err": "", "status": None, "scan": None}))
         self.assertIn("搜索", dlg.hint_var.get())
+        dlg.query_status()
+        self.assertEqual(worker.commands[-1][:2], ("status", {"v": 2, "type": "wifi_status", "token": "tok-1234"}))
+        self.feed(("cmd", "status", {"ok": True, "err": "",
+                                     "status": {"type": "status", "st": "connected", "ssid": "Office-2.4G", "ip": "10.0.0.5"}}))
+        self.assertIn("已连接 Office-2.4G", dlg.status_var.get())
         dlg.close()
+
+    def test_dialog_fill_pc_ssid_and_unpaired_tcp_hint(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50")
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        self.assertIn("首次用 USB", app.wifi_perm_hint_var.get())
+        self.assertEqual(str(app.settings_wifi_btn.cget("state")), "disabled")
+        app2, dlg, worker = self.open_dialog()
+        with patch("gui_dialogs.current_pc_wifi_ssid", return_value="Studio-2.4G"):
+            dlg.fill_pc_ssid()
+        self.assertEqual(dlg.ssid_var.get(), "Studio-2.4G")
+        self.assertIn("Studio-2.4G", dlg.status_var.get())
+        self.assertEqual(worker.commands, [])
+        with patch("gui_dialogs.current_pc_wifi_ssid", return_value=""):
+            dlg.fill_pc_ssid()
+        self.assertIn("未检测到", dlg.status_var.get())
+        dlg.close()
+
+    def test_current_pc_wifi_ssid_parses_netsh_output_and_ignores_bssid(self):
+        sample = (
+            "Name                   : WLAN\n"
+            "State                  : connected\n"
+            "SSID                   : MyHome-2.4G\n"
+            "AP BSSID               : aa:bb:cc:dd:ee:ff\n"
+        )
+        fake_res = SimpleNamespace(returncode=0, stdout=sample.encode("utf-8"))
+        self.assertEqual(gui.current_pc_wifi_ssid(run_fn=lambda *a, **k: fake_res), "MyHome-2.4G")
+        bad_res = SimpleNamespace(returncode=1, stdout=b"")
+        self.assertEqual(gui.current_pc_wifi_ssid(run_fn=lambda *a, **k: bad_res), "")
 
     def test_dialog_scan_lists_networks_and_selection_fills_ssid(self):
         app, dlg, worker = self.open_dialog()

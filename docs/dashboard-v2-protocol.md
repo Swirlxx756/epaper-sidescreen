@@ -118,9 +118,11 @@ v2 消息与 v1 一样回 `OK` / `ERR <原因>`。`READY` 行改为 `READY epape
 - `id`：MAC 后 6 位十六进制，用来区分多块屏；`busy`：当前是否已有 TCP 客户端。
 - 广播被路由器拦住时（少数 Mesh 路由器会拦 2.4G 和 5G 之间的广播），上位机改用手动填的 IP 或上次连过的地址。
 
-### 配网命令（只接受 USB 串口）
+### 配网命令（USB 直通；TCP 需带配对码 `token`）
 
-从 TCP 发来这些命令时回 `ERR usb_only`。
+- USB 串口：免 `token` 直接受理。
+- TCP（Wi-Fi）：`pair` 始终回 `ERR usb_only`；其余 5 条命令须附带与板子 NVS 中一致的 `"token"` 字段（无 `token` 回 `ERR usb_only`，不匹配回 `ERR ota_token`）。
+- 切换时序：通过 TCP 执行 `wifi_set` / `wifi_clear` / `reset_settings` 时，固件先向当前客户端写回 `OK`，再延迟约 `150 ms`（`scheduleConnect` / `scheduleDisconnect`）关闭旧连接并切网或断开，确保上位机稳定收到 `OK`。
 
 | 命令 | 作用 | 回复 |
 |---|---|---|

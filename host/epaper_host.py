@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import hashlib
 import json
 import logging
@@ -1587,6 +1588,66 @@ def cmd_ota(path: Path, port: str | None, baud: int, cfg: dict) -> int:
     return 0
 
 
+def cmd_wifi_set(ssid: str, password: str, port: str | None, baud: int, cfg: dict) -> int:
+    """Push new 2.4 GHz Wi-Fi credentials to the board over USB serial or paired TCP."""
+    ssid_clean = ssid.strip("\r\n")
+    if not ssid_clean or "\0" in ssid_clean or len(ssid_clean.encode("utf-8")) > 32:
+        log.error("invalid Wi-Fi SSID (must be 1..32 UTF-8 bytes without NUL/newlines)")
+        return 1
+    if "\0" in password or len(password.encode("utf-8")) > 63:
+        log.error("invalid Wi-Fi password (must be 0..63 UTF-8 bytes without NUL)")
+        return 1
+
+    target = port
+    if not target and cfg.get("transport") == "wifi" and cfg.get("wifi_addr"):
+        addr = str(cfg["wifi_addr"]).strip()
+        target = addr if is_tcp_port(addr) else f"tcp://{addr}"
+    elif not target and cfg.get("wifi_addr") and list_ports is not None and find_port(list(list_ports.comports())) is None:
+        addr = str(cfg["wifi_addr"]).strip()
+        target = addr if is_tcp_port(addr) else f"tcp://{addr}"
+
+    tcp = is_tcp_port(target)
+    msg: dict = {"v": 2, "type": "wifi_set", "ssid": ssid_clean, "pass": password}
+    if tcp:
+        token = cfg.get("ota_token")
+        if not token:
+            log.error("no ota_token in the config: run --pair once with the board on USB before pushing Wi-Fi wirelessly")
+            return 1
+        msg["token"] = token
+
+    wifi_events: list[dict] = []
+    link = Link(target, baud)
+    if not tcp:
+        link.on_wifi = lambda kind, data: wifi_events.append(data) if kind == "status" else None
+    try:
+        if not link.connect() or not link.wait_handshake(10.0):
+            log.error("no response from the board on %s", target or "(auto-detected port)")
+            return 2
+        res = link.command(msg, 5.0)
+        if not res.ok:
+            log.error("wifi_set failed: %s", res.err)
+            return 2
+        if tcp:
+            print(f"Wi-Fi credentials pushed for {ssid_clean!r}; the board is switching networks.")
+            return 0
+        deadline = time.monotonic() + 22.0
+        while time.monotonic() < deadline:
+            for st in wifi_events:
+                if st.get("ssid") not in (None, "", ssid_clean):
+                    continue
+                if st.get("st") == "connected":
+                    print(f"Board connected to {ssid_clean!r} at {st.get('ip', '?')}:{st.get('port', 7330)}.")
+                    return 0
+                if st.get("st") == "failed":
+                    log.error("board failed to connect to %r (check password / 2.4 GHz / AP isolation)", ssid_clean)
+                    return 2
+            time.sleep(0.1)
+    finally:
+        link.close()
+    print(f"Wi-Fi credentials saved for {ssid_clean!r}; board is still connecting.")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="ESP32 e-paper side screen host")
     ap.add_argument("--port", help="serial port, e.g. COM5 (default: auto-detect), or tcp://HOST[:7330] for a WiFi board")
@@ -1609,6 +1670,12 @@ def main(argv=None) -> int:
     ap.add_argument("--ota", type=Path, metavar="FIRMWARE_BIN",
                     help="upgrade the board's firmware over WiFi (--port tcp://IP or the config's port / wifi_addr; "
                          "needs ota_token from --pair) and exit")
+    ap.add_argument("--wifi-set", metavar="SSID",
+                    help="push new 2.4 GHz Wi-Fi credentials to the board (USB serial, or paired WiFi via tcp://IP / wifi_addr) and exit")
+    ap.add_argument("--wifi-pass", metavar="PASS",
+                    help="Wi-Fi password for --wifi-set (omit to prompt securely, or pass --open-wifi for open networks)")
+    ap.add_argument("--open-wifi", action="store_true",
+                    help="with --wifi-set: connect to an open network with no password")
     ap.add_argument("--log", type=Path, help="also write the log to this file")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     args = ap.parse_args(argv)
@@ -1643,13 +1710,24 @@ def main(argv=None) -> int:
     port = args.port or cfg["port"]
     interval = clamp_interval(args.interval or cfg["interval"])
 
-    if args.pair or args.ota:
+    if args.pair or args.ota or args.wifi_set is not None:
         if serial is None:
             log.error("pyserial is not installed: pip install -r requirements.txt")
             return 1
         if args.pair:
             return cmd_pair(port, baud, args.config or default_config_path())
-        return cmd_ota(args.ota, port, baud, cfg)
+        if args.ota:
+            return cmd_ota(args.ota, port, baud, cfg)
+        if args.open_wifi:
+            pw = ""
+        elif args.wifi_pass is not None:
+            pw = args.wifi_pass
+        elif sys.stdin is not None and sys.stdin.isatty():
+            pw = getpass.getpass(f"Wi-Fi password for {args.wifi_set!r} (empty for open): ")
+        else:
+            log.error("--wifi-set needs --wifi-pass or --open-wifi when stdin is not interactive")
+            return 1
+        return cmd_wifi_set(args.wifi_set, pw, port, baud, cfg)
 
     if args.dry_run_v2:
         return cmd_dry_run_v2(cfg, args.primary)

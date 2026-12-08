@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import queue
+import shutil
 import socket
 import sys
 import tempfile
@@ -124,8 +125,24 @@ class FakeBoard:
                         continue
                     self.received.append(msg)
                     kind = msg.get("type")
-                    if kind in USB_ONLY or kind == "pair":
+                    if kind == "pair":
                         conn.sendall(b"ERR usb_only\n")
+                    elif kind in USB_ONLY:
+                        tok = msg.get("token")
+                        if not tok:
+                            conn.sendall(b"ERR usb_only\n")
+                        elif tok != self.token:
+                            conn.sendall(b"ERR ota_token\n")
+                        elif kind == "wifi_scan":
+                            conn.sendall(b'WIFI {"type":"scan","nets":[{"ssid":"Home-2.4G","rssi":-52,"sec":true}]}\nOK\n')
+                        elif kind == "wifi_status":
+                            conn.sendall(b'WIFI {"type":"status","st":"connected","ssid":"Home-2.4G","ip":"192.168.1.50","rssi":-52,"port":7330,"id":"a1b2c3"}\nOK\n')
+                        elif kind in ("wifi_set", "wifi_clear", "reset_settings"):
+                            conn.sendall(b"OK\n")
+                            if kind == "wifi_set":
+                                self.wifi_written = (msg.get("ssid"), msg.get("pass"))
+                            time.sleep(0.05)
+                            return
                     elif kind == "ota_begin":
                         if self.ota == "silent_begin":
                             continue
@@ -205,6 +222,12 @@ class TcpLinkTests(unittest.TestCase):
         res = self.link.command({"v": 2, "type": "wifi_status"}, 3)
         self.assertFalse(res.ok)
         self.assertEqual(res.err, "usb_only")
+        res = self.link.command({"v": 2, "type": "wifi_status", "token": "wrong"}, 3)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.err, "ota_token")
+        res = self.link.command({"v": 2, "type": "wifi_status", "token": OTA_TOKEN}, 3)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.wifi_status["ssid"], "Home-2.4G")
         res = self.link.command({"v": 2, "type": "ping"}, 3)
         self.assertTrue(res.ok)
 
@@ -825,6 +848,59 @@ class OtaCliTests(unittest.TestCase):
         self.assertEqual(board.connections, 0)
         self.assertEqual(self.run_main("--ota", str(self.bin), "--port", board.url)[0], 2)   # 配对码不对
         self.assertIsNone(board.image)
+
+
+class WifiSetCliTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.cfg = self.dir / "config.json"
+        self.cfg.write_text("{}", encoding="utf-8")
+        self.logs = io.StringIO()
+        self.handler = logging.StreamHandler(self.logs)
+        host.log.addHandler(self.handler)
+        self.addCleanup(host.log.removeHandler, self.handler)
+
+    def run_main(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = host.main(["--config", str(self.cfg), *args])
+        return code, out.getvalue()
+
+    def test_wifi_set_over_paired_tcp_succeeds_and_never_logs_secret(self):
+        board = FakeBoard()
+        self.addCleanup(board.close)
+        self.cfg.write_text(json.dumps({"ota_token": OTA_TOKEN, "wifi_addr": f"127.0.0.1:{board.port}"}),
+                            encoding="utf-8")
+        code, out = self.run_main("--wifi-set", "Office-2.4G", "--wifi-pass", SECRET)
+        self.assertEqual(code, 0)
+        self.assertIn("Office-2.4G", out)
+        self.assertEqual(board.wifi_written, ("Office-2.4G", SECRET))
+        self.assertNotIn(SECRET, out + self.logs.getvalue())
+        self.assertNotIn(OTA_TOKEN, out + self.logs.getvalue())
+
+    def test_wifi_set_over_tcp_requires_ota_token(self):
+        board = FakeBoard()
+        self.addCleanup(board.close)
+        code, _ = self.run_main("--port", board.url, "--wifi-set", "Office-2.4G", "--open-wifi")
+        self.assertEqual(code, 1)
+        self.assertEqual(board.connections, 0)
+
+    def test_wifi_set_over_usb_waits_for_connected_status(self):
+        class WifiSerial(FakeSerial):
+            def write(self, data):
+                n = super().write(data)
+                if self.writes[-1].get("type") == "wifi_set":
+                    self.rx.put(b'WIFI {"type":"status","st":"connected","ssid":"Home-2.4G","ip":"192.168.1.88","port":7330}\n')
+                return n
+
+        ser = WifiSerial()
+        ser.rx.put(READY_V2)
+        with patch.object(host, "serial", SimpleNamespace(Serial=lambda: ser, SerialException=OSError)):
+            code, out = self.run_main("--port", "COM_TEST", "--wifi-set", "Home-2.4G", "--wifi-pass", SECRET)
+        self.assertEqual(code, 0)
+        self.assertIn("192.168.1.88", out)
+        self.assertNotIn(SECRET, out + self.logs.getvalue())
 
 
 # ---------------------------------------------------------------------------

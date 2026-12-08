@@ -74,12 +74,15 @@ static Print& sinkFor(Transport t) {
 // DIAG line (the BOOT button has no reply channel).
 static void wxReset();
 static void imgAbort();
-static void resetSettings(bool announce) {
+static void resetSettings(bool announce, bool deferNet = false) {
   settings::resetAll(millis());
   todostore::clear();
   imgAbort();
   wxReset();
-  net::disconnect();
+  if (deferNet)
+    net::scheduleDisconnect(150);
+  else
+    net::disconnect();
   if (announce) diag("DIAG settings cleared");
 }
 
@@ -447,8 +450,13 @@ static void runCommand(Transport t, const HandleResult& r, Print& out) {
         out.println("ERR nvs_write");
         break;
       }
-      net::connect(r.ssid, r.pass);  // the result arrives as an unsolicited WIFI status line
-      out.println("OK");
+      if (t == TR_TCP) {
+        out.println("OK");
+        net::scheduleConnect(r.ssid, r.pass, 150);
+      } else {
+        net::connect(r.ssid, r.pass);  // the result arrives as an unsolicited WIFI status line
+        out.println("OK");
+      }
       break;
     case CMD_WIFI_STATUS:
       net::printStatus(out);
@@ -456,23 +464,18 @@ static void runCommand(Transport t, const HandleResult& r, Print& out) {
       break;
     case CMD_WIFI_CLEAR:
       settings::clearWifi();
-      net::disconnect();
-      out.println("OK");
+      if (t == TR_TCP) {
+        out.println("OK");
+        net::scheduleDisconnect(150);
+      } else {
+        net::disconnect();
+        out.println("OK");
+      }
       break;
     case CMD_RESET_SETTINGS:
-      resetSettings(false);
+      resetSettings(false, t == TR_TCP);
       out.println("OK");
       break;
-    case CMD_PAIR: {
-      char tok[17];
-      if (!settings::otaToken(tok, true)) {
-        out.println("ERR nvs_write");
-        break;
-      }
-      net::printPair(out, tok);
-      out.println("OK");
-      break;
-    }
     default:
       out.println("ERR unknown_type");
       break;
