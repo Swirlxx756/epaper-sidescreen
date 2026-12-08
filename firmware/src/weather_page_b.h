@@ -1,8 +1,9 @@
 #pragma once
-// Offline weather page, variant B ("dashboard twin"): same two-column structure, fonts, dotted
-// separators and uppercase titles as dashboard_v2. Left = current conditions, right = NEXT 12H
-// (temperature line + precipitation bars) and 3 DAYS. Draws only through Adafruit_GFX + U8g2.
-// Pure drawing: no networking; the caller fills WeatherB (e.g. from Open-Meteo later).
+// Weather page, variant B ("dashboard twin"): same two-column structure, fonts, dotted
+// separators and uppercase titles as dashboard_v2. Left = header (city + date/weekday),
+// current conditions, today's metrics & range; right = NEXT 12H (temperature line +
+// precipitation bars) and 3 DAYS. Draws only through Adafruit_GFX + U8g2.
+// Pure drawing: no networking; the caller fills WeatherB (e.g. from Open-Meteo).
 
 #include <Adafruit_GFX.h>
 #include <U8g2_for_Adafruit_GFX.h>

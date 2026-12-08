@@ -336,11 +336,65 @@ static void test_rx() {
   CHECK(!rx.idle(1u << 30, IMG_IDLE_MS));  // nothing running, nothing to time out
   CHECK(IMG_IDLE_MS == 20000UL);
 
-  // Worst case sizes: a noisy plane cannot be sent (RLE expands), the limit is on the compressed bytes.
-  Bytes noisy(IMG_PLANE_BYTES);
+  // Worst case sizes: IMG_MAX_COMPRESSED (32768) guarantees ANY 400x300 dual-plane dithered image fits
+  // (worst-case PackBits RLE = 2 * (15000 + ceil(15000 / 128)) = 30236 bytes <= 32768).
+  CHECK(IMG_MAX_COMPRESSED == 32768UL);
+  Bytes worstBlack(IMG_PLANE_BYTES), worstRed(IMG_PLANE_BYTES);
+  // Alternating distinct bytes (no 3-byte runs anywhere) hit exact PackBits worst-case expansion (15118 B/plane).
+  for (size_t i = 0; i < IMG_PLANE_BYTES; i++) {
+    worstBlack[i] = (uint8_t)(((i * 73u + 19u) ^ (i >> 3)) & 0xAAu);
+    worstRed[i] = (uint8_t)(((i * 131u + 7u) ^ (i >> 2)) & 0x55u);  // mutually exclusive with worstBlack
+    if (i >= 2 && worstBlack[i] == worstBlack[i - 1] && worstBlack[i] == worstBlack[i - 2]) worstBlack[i] ^= 0x80u;
+    if (i >= 2 && worstRed[i] == worstRed[i - 1] && worstRed[i] == worstRed[i - 2]) worstRed[i] ^= 0x40u;
+  }
+  Bytes pbWorst = encode(worstBlack), prWorst = encode(worstRed);
+  CHECK(pbWorst.size() == 15000u + (15000u + 127u) / 128u);  // 15118
+  CHECK(prWorst.size() == 15000u + (15000u + 127u) / 128u);  // 15118
+  Bytes worstPayload = pbWorst;
+  worstPayload.insert(worstPayload.end(), prWorst.begin(), prWorst.end());
+  CHECK(worstPayload.size() == 30236u);
+  CHECK(worstPayload.size() <= IMG_MAX_COMPRESSED);
+
+  // Full Rx::begin -> 600-byte Rx::chunk -> Rx::end -> decodeImage roundtrip on worst-case 30,236-byte image.
+  uint32_t worstCrc = imgrx::crc32(worstPayload.data(), worstPayload.size());
+  Bytes rxWorst(worstPayload.size());
+  CHECK(!rx.begin(rxWorst.data(), worstPayload.size(), worstCrc, 100));
+  for (size_t off = 0; off < worstPayload.size(); off += 600) {
+    size_t n = worstPayload.size() - off < 600 ? worstPayload.size() - off : 600;
+    CHECK(!rx.chunk(off, worstPayload.data() + off, n, 100 + (uint32_t)off));
+  }
+  CHECK(!rx.end());
+  CHECK(rxWorst == worstPayload);
+  Bytes decBlack(IMG_PLANE_BYTES), decRed(IMG_PLANE_BYTES);
+  CHECK(imgrx::decodeImage(rxWorst.data(), rxWorst.size(), decBlack.data(), decRed.data()));
+  CHECK(decBlack == worstBlack && decRed == worstRed);
+
+  // High-entropy pseudorandom dual-plane dithered image also roundtrips cleanly.
+  Bytes ditherBlack(IMG_PLANE_BYTES), ditherRed(IMG_PLANE_BYTES);
   uint32_t x = 12345;
-  for (auto& b : noisy) { x = x * 1664525u + 1013904223u; b = (uint8_t)(x >> 24); }
-  CHECK(encode(noisy).size() > IMG_MAX_COMPRESSED);
+  for (size_t i = 0; i < IMG_PLANE_BYTES; i++) {
+    x = x * 1664525u + 1013904223u;
+    uint8_t b = (uint8_t)(x >> 24);
+    x = x * 1664525u + 1013904223u;
+    uint8_t r = (uint8_t)((x >> 24) & ~b);  // mutually exclusive red/black ink
+    ditherBlack[i] = b;
+    ditherRed[i] = r;
+  }
+  Bytes ditherPayload = encode(ditherBlack);
+  Bytes ditherRedRle = encode(ditherRed);
+  ditherPayload.insert(ditherPayload.end(), ditherRedRle.begin(), ditherRedRle.end());
+  CHECK(ditherPayload.size() > 12288u && ditherPayload.size() <= IMG_MAX_COMPRESSED);
+  uint32_t ditherCrc = imgrx::crc32(ditherPayload.data(), ditherPayload.size());
+  Bytes rxDither(ditherPayload.size());
+  CHECK(!rx.begin(rxDither.data(), ditherPayload.size(), ditherCrc, 0));
+  for (size_t off = 0; off < ditherPayload.size(); off += 600) {
+    size_t n = ditherPayload.size() - off < 600 ? ditherPayload.size() - off : 600;
+    CHECK(!rx.chunk(off, ditherPayload.data() + off, n, (uint32_t)off));
+  }
+  CHECK(!rx.end());
+  CHECK(imgrx::decodeImage(rxDither.data(), rxDither.size(), decBlack.data(), decRed.data()));
+  CHECK(decBlack == ditherBlack && decRed == ditherRed);
+
   // A blank page is tiny.
   Bytes blank(IMG_PLANE_BYTES, 0);
   CHECK(encode(blank).size() == 236);
@@ -383,7 +437,16 @@ static void test_protocol() {
   CHECK(r.ok && r.cmd == CMD_IMG_BEGIN && r.imgSize == 1000 && r.imgCrc == 4294967295u);
   r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"todo\",\"size\":12288,\"crc\":0}");
   CHECK(r.ok && r.imgSize == 12288);
-  r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"todo\",\"size\":12289,\"crc\":0}");
+  r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"todo\",\"size\":30236,\"crc\":0}");
+  CHECK(r.ok && r.imgSize == 30236);
+  r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"todo\",\"size\":32768,\"crc\":0}");
+  CHECK(r.ok && r.imgSize == 32768);
+  r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"todo\",\"size\":32769,\"crc\":0}");
+  CHECK(!r.ok); CHECK_STR(r.err, "too_big");
+  // "canvas" alias for studio layouts / dithered images
+  r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"canvas\",\"size\":32768,\"crc\":123456}");
+  CHECK(r.ok && r.cmd == CMD_IMG_BEGIN && r.imgSize == 32768 && r.imgCrc == 123456u);
+  r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"canvas\",\"size\":32769,\"crc\":0}");
   CHECK(!r.ok); CHECK_STR(r.err, "too_big");
   r = feed("{\"v\":2,\"type\":\"img_begin\",\"id\":\"todo\",\"size\":0,\"crc\":0}");
   CHECK(!r.ok); CHECK_STR(r.err, "bad_field size");
@@ -437,6 +500,10 @@ static void test_protocol() {
   // img_end
   r = feed("{\"v\":2,\"type\":\"img_end\",\"id\":\"todo\"}");
   CHECK(r.ok && r.cmd == CMD_IMG_END);
+  r = feed("{\"v\":2,\"type\":\"img_chunk\",\"id\":\"canvas\",\"off\":30000,\"d\":\"TWFu\"}");
+  CHECK(r.ok && r.cmd == CMD_IMG_CHUNK && r.imgOff == 30000 && r.imgLen == 3 && !memcmp(r.imgData, "Man", 3));
+  r = feed("{\"v\":2,\"type\":\"img_end\",\"id\":\"canvas\"}");
+  CHECK(r.ok && r.cmd == CMD_IMG_END);
   r = feed("{\"v\":2,\"type\":\"img_end\"}");
   CHECK(!r.ok); CHECK_STR(r.err, "missing_field id");
   r = feed("{\"v\":2,\"type\":\"img_other\",\"id\":\"todo\"}");
@@ -449,8 +516,12 @@ static void test_page_policy() {
   CHECK(parseMode("weather", m) && m == PG_WEATHER);
   CHECK(!parseMode("", m) && !parseMode("TODO", m) && !parseMode("auto ", m));
   CHECK_STR(modeName(PG_TODO), "todo");
+  CHECK_STR(modeName(PG_AUTO_IMG), "auto_img");
   CHECK_STR(shownName(SH_WEATHER), "weather");
-  CHECK(validStored(0) && validStored(3) && !validStored(4) && !validStored(255));
+  // 1.9.0: auto_img 追加在最后，存储值 4 合法；更大的仍然拒绝
+  CHECK(validStored(0) && validStored(3) && validStored(4) && !validStored(5) && !validStored(255));
+  CHECK(parseMode("auto_img", m) && m == PG_AUTO_IMG);
+  CHECK(!parseMode("auto-img", m) && !parseMode("auto img", m));
   // Shown page: auto follows the offline rule, the others ignore it.
   CHECK(shown(PG_AUTO, false) == SH_DASH);
   CHECK(shown(PG_AUTO, true) == SH_WEATHER);
@@ -458,6 +529,14 @@ static void test_page_policy() {
     CHECK(shown(PG_DASH, aw) == SH_DASH);
     CHECK(shown(PG_WEATHER, aw) == SH_WEATHER);
     CHECK(shown(PG_TODO, aw) == SH_TODO);
+    // auto_img：离线规则生效（想天气就显示天气）；在线显示上位机推来的整图（复用图片/待办槽）
+    CHECK(shown(PG_AUTO_IMG, aw) == (aw ? SH_WEATHER : SH_TODO));
+    CHECK(offlineRules(PG_AUTO_IMG) && offlineRules(PG_AUTO));
+    CHECK(!offlineRules(PG_DASH) && !offlineRules(PG_WEATHER) && !offlineRules(PG_TODO));
+    // 强制天气 / 占位 / 拉取后立即刷新只属于 PG_WEATHER，auto_img 不参与
+    CHECK(!holdForFetch(PG_AUTO_IMG, false, true, 1000, 0, 30000));
+    CHECK(!placeholderDrawn(PG_AUTO_IMG, true, false));
+    CHECK(!bypassAfterFetch(PG_AUTO_IMG, true, true));
   }
   // Forced weather fetch: no data = now; fresh data (< 30 min) = no; older = yes; failed = wait the retry gap.
   wxp::Fetch f;

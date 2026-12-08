@@ -187,6 +187,9 @@ static bool parseModels(JsonObjectConst o, Models& m, HandleResult& r) {
   m = Models();
   m.got = true;
   if (!parseSt(o, m.st, r)) return false;
+  // `view`: "speed" = generation speed panel, anything else / missing = token share; also kept on st:"na".
+  JsonVariantConst vw = o["view"];
+  m.speed = vw.is<const char*>() && strcmp(vw.as<const char*>(), "speed") == 0;
   if (m.st == ST_NA) return true;
   getStr(o["scope"], m.scope, sizeof(m.scope));
   JsonVariantConst mv = o["m"];
@@ -362,7 +365,8 @@ static bool parseWxCfg(JsonObjectConst o, HandleResult& r) {
 static bool parseImgId(JsonObjectConst o, HandleResult& r) {
   JsonVariantConst id = o["id"];
   if (id.isNull()) return fail(r, "missing_field", "id");
-  if (!id.is<const char*>() || strcmp(id.as<const char*>(), "todo") != 0) return fail(r, "bad_field", "id");
+  const char* s = id.is<const char*>() ? id.as<const char*>() : nullptr;
+  if (!s || (strcmp(s, "todo") != 0 && strcmp(s, "canvas") != 0)) return fail(r, "bad_field", "id");
   return true;
 }
 
@@ -487,6 +491,7 @@ HandleResult handleLine(ViewState& view, const char* line, size_t len) {
   } else if (strcmp(type, "wifi_scan") == 0 || strcmp(type, "wifi_set") == 0 || strcmp(type, "wifi_status") == 0 ||
              strcmp(type, "wifi_clear") == 0 || strcmp(type, "reset_settings") == 0) {
     if (ver != 2) return fail(r, "bad_version"), r;
+    if (!getWifiStr(root["token"], "token", 1, PROTO_TOKEN_MAX, false, r.token, r)) return r;
     if (strcmp(type, "wifi_set") == 0) {
       if (!parseWifiSet(root, r)) return r;  // `view` is never touched by commands
       r.cmd = CMD_WIFI_SET;

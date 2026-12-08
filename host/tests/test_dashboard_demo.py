@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_host
 import dashboard_demo as demo
 from test_host import FakeSerial, eventually
 

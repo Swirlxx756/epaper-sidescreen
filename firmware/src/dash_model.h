@@ -27,11 +27,11 @@ constexpr int HEAT_CELL = 18;       // calendar cell edge, no gap between cells
 constexpr int HEAT_LEVELS = 12;     // heat density 1..12 (0 = no use)
 constexpr uint8_t UNKNOWN = 0xFF;  // heat / trend cell without data
 
-constexpr int MAX_PROVIDERS = 4;
-constexpr int MAX_ITEMS = 3;  // the host sends at most 2; 3 is tolerated
+constexpr int MAX_PROVIDERS = 6;
+constexpr int MAX_ITEMS = 4;  // supports expanded secondary bars (e.g. 5h/Wk/CG5/CGW or 5h/Wk/Mo)
 constexpr int MAX_SEGS = 3;   // quota text segments per provider
 constexpr int MAX_MODELS = 5;
-constexpr int MODEL_NAME_CHARS = 18;  // longer names are cut to 17 chars + '~'
+constexpr int MODEL_NAME_CHARS = 24;  // longer names are cut to 23 chars + '~'
 
 enum St : uint8_t { ST_OK = 0, ST_STALE, ST_NA, ST_OFF };
 
@@ -203,8 +203,8 @@ struct Top {  // "dash": TOKENS block + corner time
 };
 
 struct QItem {
-  char label[6] = "";  // <= 4 characters
-  int8_t left = -1;    // 0..100, -1 = unknown
+  char label[10] = "";  // e.g. 5h / Week / Month / Gem 5h / C/G Wk
+  int8_t left = -1;     // 0..100, -1 = unknown
   char reset[10] = "";
 };
 
@@ -232,7 +232,7 @@ struct Quota {
 };
 
 struct ModelRow {
-  char name[24] = "";
+  char name[32] = "";
   char tok[10] = "";
   int8_t pct = -1;
 };
@@ -240,7 +240,8 @@ struct ModelRow {
 struct Models {
   bool got = false;
   St st = ST_OK;
-  char scope[8] = "";  // TODAY / TOTAL, shown in the title
+  char scope[8] = "";  // TODAY / TOTAL (share view) or TODAY / 7D / MONTH / ALL (speed view)
+  bool speed = false;  // `view`:"speed": rows are [name, tok/s, -1]; panel titled SPEED
   uint8_t n = 0;
   ModelRow m[MAX_MODELS];
 };
@@ -393,6 +394,7 @@ inline uint64_t Dash::signature() const {
   }
 
   f.blk(models.got, models.st);
+  f.byte(models.speed);
   f.str(models.scope);
   f.byte(models.n);
   for (int i = 0; i < models.n; i++) {

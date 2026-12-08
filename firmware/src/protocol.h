@@ -23,7 +23,7 @@
 enum Kind : uint8_t { KIND_NONE = 0, KIND_DASH, KIND_QUOTA, KIND_MODELS, KIND_HEAT, KIND_MOUSE, KIND_COUNT };
 
 // Device commands (v2 only). They never touch `view`; the transport layer
-// executes them (and refuses them on WiFi: they are USB-only, except
+// executes them (pair is USB-only; ota_begin is TCP-only; wifi_* / reset_settings allow TCP with pairing token).
 // ota_begin which is TCP-only).
 enum Cmd : uint8_t {
   CMD_NONE = 0,
@@ -88,8 +88,8 @@ struct HandleResult {
 // returned lowercase) and token (1..32 bytes). wx_cfg (v2): "on" (bool, required); when on, optional
 // place (1..23 bytes) + lat (-90..90) + lon (-180..180) which must come together, and after_min (1..240);
 // wx_status (v2) takes no fields. page (v2): p = auto|dash|weather|todo; page_status / refresh_now take no fields.
-// img_begin (v2): id "todo", size (1..IMG_MAX_COMPRESSED, larger = too_big), crc (uint32); img_chunk: id, off (uint32),
-// d (base64, 1..IMG_CHUNK_MAX bytes); img_end: id. Wrong id = bad_field id.
+// img_begin (v2): id "todo" or "canvas", size (1..IMG_MAX_COMPRESSED, larger = too_big), crc (uint32); img_chunk: id,
+// off (uint32), d (base64, 1..IMG_CHUNK_MAX bytes); img_end: id. Wrong id = bad_field id.
 HandleResult handleLine(ViewState& view, const char* line, size_t len);
 
 // The transport dropped an oversized line before it got here.

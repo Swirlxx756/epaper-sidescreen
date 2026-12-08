@@ -1,8 +1,9 @@
 #pragma once
-// Last good TODO image (compressed, <= IMG_MAX_COMPRESSED bytes) kept across reboots in the otherwise unused
-// "spiffs" data partition (default partition table, 1.4 MB at 0x290000), used raw through esp_partition: the NVS
-// partition is only 20 KB and already holds the dashboard snapshot. Layout: 16-byte header (magic, size, crc32
-// of the data) + data; the header is written last, so a power cut mid-write leaves "no image".
+// Last good TODO/canvas image (compressed, <= IMG_MAX_COMPRESSED = 32768 bytes) kept across reboots in the
+// otherwise unused "spiffs" data partition (default partition table, 1.4 MB at 0x290000), used raw through
+// esp_partition: the NVS partition is only 20 KB and already holds the dashboard snapshot. Layout: 36864-byte
+// slot (9 x 4096-byte sectors) holding a 16-byte header (magic, size, crc32 of the data) + payload; the header
+// is written last, so a power cut mid-write leaves "no image". Existing stored headers remain compatible.
 // Only built with ENABLE_WIFI.
 
 #include <stddef.h>

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_dashboard_v2 / test_gui
 import dashboard_v2 as dv
 import epaper_host as host
 import gui
@@ -79,18 +80,20 @@ class RenderTests(unittest.TestCase):
         self.assertNotEqual(tp.pack_plane(self.planes([item("写周报")])[0]), tp.pack_plane(self.planes([item("买牛奶")])[0]))
 
     def test_important_open_items_use_red_only(self):
+        body = (0, tp.HEADER_H, tp.W, tp.H - tp.FOOTER_H)
         b, r = self.planes([item("普通")])
-        self.assertEqual(sum(tp.pack_plane(r)), 0)
+        self.assertIsNone(r.crop(body).getbbox())
         b2, r2 = self.planes([item("普通"), item("重要的事", important=True)])
-        self.assertGreater(sum(tp.pack_plane(r2)), 0)
-        # 红色那一行里黑平面没有墨（红色条目不同时画黑）
-        row_y0 = 34 + 4 + 19 + 4 + 4
-        rows = b2.crop((10, row_y0, 380, row_y0 + 19))
-        self.assertEqual(rows.getbbox(), None)
+        self.assertIsNotNone(r2.crop(body).getbbox())
+        # 红色那一行里黑平面没有墨（红色条目不同时画黑；分隔线在 row_y0 - ROW_PAD）
+        row_y0 = tp.HEADER_H + tp.ROW_PAD + tp.LINE_H + tp.ROW_PAD + tp.ROW_PAD
+        rows = b2.crop((tp.MARGIN, row_y0, tp.W - tp.MARGIN, row_y0 + tp.LINE_H))
+        self.assertIsNone(rows.getbbox())
 
     def test_done_items_are_dithered_and_struck_through(self):
+        body = (0, tp.HEADER_H, tp.W, tp.H - tp.FOOTER_H)
         _, r = self.planes([item("重要但完成", done=True, important=True)])
-        self.assertEqual(sum(tp.pack_plane(r)), 0)            # 完成的项不再红
+        self.assertIsNone(r.crop(body).getbbox())             # 列表主体里完成的项不再红
         b_open, _ = self.planes([item("重要但完成")])
         b_done, _ = self.planes([item("重要但完成", done=True)])
         self.assertNotEqual(tp.pack_plane(b_open), tp.pack_plane(b_done))
@@ -252,6 +255,8 @@ class WorkerSequenceTests(unittest.TestCase):
         p = patch.object(host, "serial", SimpleNamespace(Serial=lambda: ser, SerialException=OSError))
         p.start()
         self.addCleanup(p.stop)
+        # 这些用例只关心待办 / 页面命令序列：固定在 todo 页，避免 1.9.0 的自动整图推送插入 img_* 消息
+        self.cfg["v2"] = {"page": "todo"}
         opts = host.v2_options(self.cfg)
         opts["mouse"] = False
         self.w = gui.HostWorker(self.cfg, "COM_TEST", self.events, tm_factory=lambda _p: FakeTm(snapshot()),
@@ -346,8 +351,10 @@ class AppTodoTests(AppTestBase):
         self.assertTrue(app.refreshing)
         for w in (app.push_page_btn, app.push_now_btn):
             self.assertEqual(str(w.cget("state")), "disabled")
-        for r in app.page_radios:                                     # 单选框只是预览，刷新中也能点
-            self.assertEqual(str(r.cget("state")), "normal")
+        app.page_tiles.click("dash")                                  # 页面块只是预览，刷新中也能点
+        self.assertEqual(app.view_page, "dash")
+        self.assertTrue(app.page_tiles.tiles["dash"].selected)
+        self.assertEqual(app.page_status_var.get(), gui.REFRESHING_TEXT)
         self.feed(("refreshed", datetime(2026, 10, 29, 23, 48, 5)))
         self.assertEqual(app.page_status_var.get(), "屏幕已刷新 23:48:05")
         self.assertFalse(app.refreshing)
@@ -435,7 +442,13 @@ class AppTodoTests(AppTestBase):
         app.push_page()
         self.assertEqual(FakeWorker.instances, [])
         self.assertIsNone(self.saved_page())                          # 没推送就没有保存
-        self.assertEqual(str(app.page_radios[0].cget("state")), "normal")   # 没有悄悄灰掉
+        # 没有悄悄灰掉：点另一页的页面块仍然能切预览
+        app.page_tiles.click("weather")
+        self.assertEqual(app.page_var.get(), "weather")
+        self.assertEqual(app.view_page, "weather")
+        self.assertTrue(app.page_tiles.tiles["weather"].selected)
+        app.page_tiles.click("dash")
+        self.assertEqual((app.page_var.get(), app.view_page), ("dash", "dash"))
         w = self.connect(app)                                          # 连上后不会补发
         self.assertEqual(w.commands, [])
         self.assertIsNone(self.saved_page())

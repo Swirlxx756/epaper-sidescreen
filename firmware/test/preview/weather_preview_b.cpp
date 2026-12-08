@@ -46,7 +46,7 @@ static WeatherB base() {
   strcpy(w.place, "上海");  // UTF-8 source file
   strcpy(w.sunrise, "06:12");
   strcpy(w.sunset, "17:08");
-  strcpy(w.updated_at, "10-31 08:00");
+  strcpy(w.updated_at, "11-02 08:00");
   w.status = WX_OK;
   w.is_day = true;
   return w;
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
     w.today_max = 24; w.today_min = 16; w.today_precip = 20;
     setHours(w, 8, {22, 23, 24, 24, 23, 22, 21, 20, 19, 18, 18, 17}, {5, 5, 10, 15, 20, 20, 15, 10, 5, 5, 0, 0});
     setDays(w, {{"MON", 3, 23, 15, 25}, {"TUE", 61, 20, 14, 65}, {"WED", 71, 8, 1, 40}});
-    strcpy(w.updated_at, "10-30 22:00");
+    strcpy(w.updated_at, "11-01 22:00");
     sc[4] = {"wx_stale", w};
   }
   { // no location

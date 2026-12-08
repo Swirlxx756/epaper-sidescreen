@@ -104,7 +104,7 @@ python epaper_host.py --log host.log     日志同时写入文件
 | `ccusage_cmd` | `null` | ccusage 的路径。`null` 表示在 PATH 里查找 `ccusage.cmd` |
 | `disk` | `null` | 统计哪个盘的占用率，例如 `"D:\\"`。`null` 表示系统盘 |
 | `gpu` | `true` | 是否调用 `nvidia-smi` |
-| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse`、`primary`、`heat_rows`、`heat_weeks`、`calendar`、`refresh_min`、`weather` |
+| `v2` | 见第 8 节 | 仪表盘 v2 的选项：`enabled`、`tm_file`、`mouse`、`primary`、`heat_rows`、`heat_weeks`、`calendar`、`models_view`、`speed_window`、`refresh_min`、`weather` |
 
 ## 4. 发送的数据
 
@@ -217,6 +217,15 @@ Token Monitor 是 Hub，大约每分钟把两台电脑的数据写进这个文�
 | `heat_rows` | `7`（默认，按星期对齐）/ `5` | 热图每列几格 |
 | `heat_weeks` | `10`（默认），范围 4–26 | 热图和趋势取最近几个整周（屏上日历 7 行 × 最多 10 列，多于 10 周只显示最后 10 周） |
 | `calendar` | `false`（默认）/ `true` | `true`：ACTIVITY 块画成当月日历，标题变成 CALENDAR（`heat` 消息带 `"view":"cal"`）。图形界面的「活动显示为日历」就是它，改了立即重发 |
+| `models_view` | `"share"`（默认）/ `"speed"` | MODELS 面板显示什么：`share` = 各模型 token 占比；`speed` = 各模型平均生成速率（tok/s，来自 tokscale，标题 SPEED，`models` 消息带 `"view":"speed"`，需固件 1.8.1+；1.8.2 起行与顺序跟占比视图完全一致，没有速率记录的模型显示 `--`，最后一列写 `tok/s`），改了立即重发 |
+| `speed_window` | `"today"`（默认）/ `"week"` / `"month"` / `"all"` | 速率视图的统计窗口（平均速率，没有实时窗口；旧配置里的 `"live"` 视为非法，回落 `"today"`），标题右侧显示 TODAY / 7D / MONTH / ALL；Token Monitor 没数据时面板显示占位 `--` |
+
+> **主屏 TOK/S 与模型速率不是同一个口径。** Studio 主屏的 `TOK/S` 绑定 `{zc.decode_tok_s|num}`，来自 ZCode 账本：
+> `Σ output_tokens / Σ(duration_ms - time_to_first_token_ms)`，只算已完成、非 `session_title`、TTFT>0 且 duration>TTFT 的主会话调用；
+> `output_tokens` 已含 `reasoning_tokens`，不再另加。会话优先取 session-stats hook 的 `_active.json.last`，否则取最近更新的顶层会话；
+> 可在 config 顶层用 `zcode_db` / `zcode_session` 覆盖。
+> MODELS 的 `speed` 视图仍是 tokscale 口径（`timedOutputTokens + timedReasoningTokens` ÷ `totalDurationMs`，整次调用），两者不要直接对比。
+> tokscale 默认扫描全部客户端；Antigravity 的 `antigravity` / `antigravity-cli` / `antigravity-extension` 三种 id 的 reasoning 都已计入模型速率。
 | `refresh_min` | `3`（默认），可选 3 / 5 / 10 / 15 / 30 / 60 | 屏幕最多几分钟刷新一次（`dash` 消息带 `every` 秒数）。3 = 三色屏最短间隔，也就是原来的行为；画面没变化时不会刷新。开机后第一个数据画面不受它影响。图形界面的「屏幕刷新」就是它，改了立即发给板子 |
 | `weather` | 不设 = 不管天气 | 离线天气页：`{"on", "place", "lat", "lon", "after_min"}`（`after_min` 1–240）。图形界面「离线天气页」里搜城市、勾选即写入；每次（重）连接和改动后，GUI 与 `epaper_host.py` 都会发 `wx_cfg` 给板子（`on:false` 或没位置时只发关闭）。旧固件回 `ERR` 时只记一条日志、不再重试。城市搜索用 Open-Meteo 地理编码，逻辑在 `weather.py` |
 | `todo` | 不设 = 空列表 | 待办页内容：`{"items":[{"text","done","important"}]}`。图形界面「待办」标签里增删改、排序、勾选完成 / 重要；`page` 记住上次成功推送的页面（`auto`/`dash`/`weather`/`todo`，只用来决定启动时选中哪个单选按钮，不会在连接时重发；点单选框不写它，推送成功后才写）。渲染、PackBits 压缩和分块都在 `todo_page.py`（Pillow，中文用 Windows 自带的微软雅黑 / 黑体，二值化、无抗锯齿） |
@@ -256,7 +265,7 @@ pyw -3.14 gui.py --tray   不弹窗口，直接在托盘里运行（开机自启
 **右列**（上面是标签页，下面是日志）
 
 - **屏幕预览**：默认（页面选「自动」/「仪表盘」）把最近推送的五条消息画成墨水屏上的样子（400×300，白 / 黑 / 红），数据一变就重画（攒 0.5 秒）。不用等板子约 23 秒的刷新就能看到效果。没连着板子时画的是板子离线时的样子（带离线图标）。选「待办」显示按现在的待办渲染的整页；选「天气」时上位机在后台线程里用 `v2.weather` 的经纬度向 Open-Meteo 取一份预报（地址、字段和固件 `wxb::requestUrl` 一样，响应缓存约 10 分钟，换城市重新取），喂给 `epaper_render --weather <地名>`，由固件自己的解析和绘图代码画出板子上的天气页（底部那行 OFFLINE · WEATHER 也照画）。没选城市时预览区写「没有设置城市」，取不到数据写「拉取天气失败」。预览固定放大 2 倍（`config.json` 里旧的 `preview_scale` 不再生效）。「立即刷新数据」马上重读 Token Monitor 文件、按当前显示设置重算数据块，只更新屏幕预览和数据明细，不发给板子（鼠标沿用最近一次推送的读数）；没连板子时也能用。
-- **数据明细**：最近一次推送的文字摘要（Token、鼠标、各家额度、模型排行、活动窗口）。
+- **数据明细**：表格式明细，只保留 token/模型相关分区：概览（今日 / 本月 / 累计）、模型按客户端（前 10）、模型汇总（前 10）、额度（全部）、每日活动（前 10 天）、设备（前 10）。累计 = Token Monitor 的 allTime。表格由 `detail_view.py` 在一个 Canvas 上自绘（不用 Treeview）：两级表头（Tokens / 占比 / 费用 / 速度分组）、数字列表头右对齐，悬停高亮整行整列并提示「行 · 分组 · 列」和完整值，长表表头吸顶；每张表按内容自然宽度排版，窄表放得下就并排，放不下时依次收紧内边距 → token 改紧凑写法（如 `345.3M`）→ 名字省略号 → 横向滚动，数字和表头不截断。数据页只在标签页可见时构建，数据没变就不重绘，变了只重画变化的表；ZCode 账本查询在后台线程，避免卡 UI。DSH 的 `deepseek-flash` 和 workbuddy-global 的 `deepseek-v4.1-flash-sg` 按 **DeepSeek V4.1 Flash** 合并显示；「按客户端」表仍保留原始 id 和各自费用。
 - **日志**：`epaper_host` / `mouse_rapoo` / `tm_source` 的日志，只保留最近 500 行；右键菜单有「复制」（有选中就复制选中，否则复制全部）和「清空」。
 - **保存失败**：配置文件写不进去（文件被占用、JSON 坏了等）时，左列最上面用红字显示原因，改动只在本次运行里有效。
 - **托盘**：点窗口的 × 只是收进托盘，连接和推送照常；第一次会弹一个「已收进托盘」的小窗口，勾「不再提示」后以后不再弹（记在 `config.json` 顶层的 `tray_note_off`）。左键单击托盘图标或右键「显示窗口」打开窗口，右键「退出」才真正退出（升级固件期间会先确认）。鼠标停在图标上显示连接状态。同一时间只能开一个：再打开一次会提示已经在运行。

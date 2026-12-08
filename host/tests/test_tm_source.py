@@ -46,40 +46,92 @@ class SnapshotTests(unittest.TestCase):
         self.assertAlmostEqual(snap.today_cost, 300.0)
         self.assertEqual(snap.total_tokens, 6_500_000_000)  # 累计不受影响
 
-    def test_models_top5_by_tokens_with_share_of_total(self):
+    def test_models_top8_by_tokens_with_share_of_total(self):
+        # 快照保留前 8（models 消息仍只发前 5，见 test_dashboard_v2.ModelsTests）
         self.assertEqual([(m.name, m.tokens, m.pct) for m in self.snap.models], [
             ("claude-opus-5-5", 4_200_000_000, 65),
             ("gpt-6.1-sol", 1_000_000_000, 15),
             ("claude-sonnet-5-5", 500_000_000, 8),
-            ("deepseek-flash", 300_000_000, 5),   # 与 gpt-5.6-sol 同量，按名字排
+            ("deepseek-v4.1-flash", 300_000_000, 5),   # 与 gpt-5.6-sol 同量，按名字排
             ("gpt-5.6-sol", 300_000_000, 5),
+            ("claude-haiku-5-5", 100_000_000, 2),
+            ("other-model", 50_000_000, 1),       # 与 tiny-model 同量，按名字排
+            ("tiny-model", 50_000_000, 1),
         ])
 
     def test_today_models_sum_live_devices_with_today_total_as_denominator(self):
         self.assertEqual([(m.name, m.tokens, m.pct) for m in self.snap.today_models], [
             ("claude-opus-5-5", 730_000_000, 65), ("claude-sonnet-5-5", 300_000_000, 27),
-            ("deepseek-flash", 100_000_000, 9)])
+            ("deepseek-v4.1-flash", 100_000_000, 9)])
         self.raw["devices"]["dev-b"]["periodWindows"]["today"]["endsAt"] = "2026-10-28T08:00:00.000Z"
         snap = build_snapshot(self.raw, NOW)   # dev-b 的今天已过：不计入今日模型
         self.assertEqual([(m.name, m.pct) for m in snap.today_models],
-                         [("claude-opus-5-5", 60), ("claude-sonnet-5-5", 30), ("deepseek-flash", 10)])
+                         [("claude-opus-5-5", 60), ("claude-sonnet-5-5", 30), ("deepseek-v4.1-flash", 10)])
 
     def test_quota_has_only_the_four_providers_in_fixed_order(self):
-        self.assertEqual([p.name for p in self.snap.quota], ["Claude", "Codex", "Antigrav", "DeepSeek"])
+        self.assertEqual([p.name for p in self.snap.quota], ["Claude", "Codex", "Antigravity", "DeepSeek"])
+
+    def test_all_quota_includes_extra_configured_providers(self):
+        self.raw["devices"]["dev-a"]["limits"]["providers"].extend([
+            {"provider": "opencode", "status": "ok", "accountLabel": "Go",
+             "updatedAt": "2026-10-28T09:09:00.000Z",
+             "windows": [{"kind": "session", "usedPercent": 20}, {"kind": "weekly", "usedPercent": 50}]},
+            {"provider": "zai", "status": "ok", "updatedAt": "2026-10-28T09:09:00.000Z",
+             "balance": {"amount": 12.5, "currency": "CNY"}},
+            {"provider": "workbuddy", "status": "notConfigured"},
+        ])
+        snap = build_snapshot(self.raw, NOW)
+        self.assertEqual([p.key for p in snap.quota], ["claude", "codex", "antigravity", "deepseek"])
+        self.assertEqual([p.key for p in snap.all_quota], ["claude", "codex", "antigravity", "deepseek", "opencode", "zai"])
+        oc = next(p for p in snap.all_quota if p.key == "opencode")
+        self.assertEqual((oc.name, oc.plan, items(oc)), ("OpenCode", "Go", [("5h", 80), ("Week", 50)]))
+        zai = next(p for p in snap.all_quota if p.key == "zai")
+        self.assertEqual((zai.name, zai.bal), ("GLM", "¥12.50"))
+
+    def test_opencode_monthly_billing_window_becomes_text_when_two_bars_exist(self):
+        self.raw["devices"]["dev-a"]["limits"]["providers"].append({
+            "provider": "opencode", "status": "ok", "accountLabel": "Go",
+            "updatedAt": "2026-10-28T09:09:00.000Z",
+            "windows": [
+                {"kind": "session", "label": "", "usedPercent": 0, "resetsAt": "2026-10-28T14:00:00.000Z"},
+                {"kind": "weekly", "label": "", "usedPercent": 4, "resetsAt": "2026-11-02T00:00:00.000Z"},
+                {"kind": "billing", "label": "", "usedPercent": 25, "resetsAt": "2026-11-20T20:12:36.000Z",
+                 "windowMinutes": 43200},
+            ],
+        })
+        snap = build_snapshot(self.raw, NOW)
+        oc = next(p for p in snap.all_quota if p.key == "opencode")
+        self.assertEqual(items(oc), [("5h", 100), ("Week", 96)])
+        self.assertEqual([(t.name, t.lefts) for t in oc.txt], [("Month", (75,))])
+        self.assertEqual(oc.txt[0].resets, (datetime(2026, 11, 20, 20, 12, 36, tzinfo=timezone.utc),))
+        self.assertIsNone(oc.bal)
+
+    def test_monthly_billing_window_becomes_bar_when_slots_available(self):
+        dev = self.raw["devices"]["dev-a"]
+        codex = next(x for x in dev["limits"]["providers"] if x["provider"] == "codex")
+        codex["accountLabel"] = "Free"
+        codex["windows"] = [{
+            "kind": "billing", "label": "Monthly", "usedPercent": 2,
+            "resetsAt": "2026-11-17T01:21:25.000Z", "windowMinutes": 43200,
+        }]
+        snap = build_snapshot(self.raw, NOW)
+        p = provider(snap, "codex")
+        self.assertEqual((p.plan, items(p), p.txt, p.bal), ("Free", [("Month", 98)], (), None))
+        self.assertEqual(p.items[0].resets_at, datetime(2026, 11, 17, 1, 21, 25, tzinfo=timezone.utc))
 
     def test_quota_picks_newest_ok_reading_across_devices(self):
         claude = provider(self.snap, "claude")  # dev-b 的 ok 读数（09:09:50）比 dev-a（09:09:00）新；unavailable 被忽略
         self.assertTrue(claude.ok)
         self.assertEqual(claude.plan, "Max 5x")
-        self.assertEqual(items(claude), [("5h", 60), ("Wk", 63)])   # 带标签的 Fable 窗口不要
+        self.assertEqual(items(claude), [("5h", 60), ("Week", 63)])   # 带标签的 Fable 窗口不要
         codex = provider(self.snap, "codex")      # dev-a 更新（09:09:40 vs 09:05:00）
-        self.assertEqual(items(codex), [("5h", 53), ("Wk", 93)])
+        self.assertEqual(items(codex), [("5h", 53), ("Week", 93)])
         self.assertEqual(codex.items[0].resets_at, datetime(2026, 10, 28, 11, 56, tzinfo=timezone.utc))
 
     def test_antigravity_gemini_is_two_bars_and_other_groups_are_text(self):
         p = provider(self.snap, "antigravity")
         # Gemini 5h 100% / 周 96.8% 各一条（不再合并）；Claude/GPT 5h 71.7% / 周 63.6%；Argon 周 0%
-        self.assertEqual(items(p), [("5h", 100), ("Wk", 97)])
+        self.assertEqual(items(p), [("Gem 5h", 100), ("Gem Week", 97)])
         self.assertEqual(p.items[0].resets_at, datetime(2026, 10, 28, 14, 9, tzinfo=timezone.utc))
         self.assertEqual([(t.name, t.lefts) for t in p.txt], [("4 Argon", (0,)), ("C/G", (72, 64))])
         self.assertEqual(p.txt[1].resets[1], datetime(2026, 10, 30, 6, 14, 46, tzinfo=timezone.utc))
@@ -93,7 +145,7 @@ class SnapshotTests(unittest.TestCase):
             {"kind": "weekly", "label": "Brand New Group weekly", "usedPercent": 1},
         ]
         p = provider(build_snapshot(self.raw, NOW), "antigravity")
-        self.assertEqual(items(p), [("5h", 90)])                    # 没有 Gemini 周窗口：只有一条
+        self.assertEqual(items(p), [("Gem 5h", 90)])                    # 没有 Gemini 周窗口：只有一条
         self.assertEqual([(t.name, t.lefts) for t in p.txt], [("C/G", (None, 5))])   # 缺 5h：写 --
         ag["windows"] = []
         p = provider(build_snapshot(self.raw, NOW), "antigravity")
@@ -118,11 +170,21 @@ class SnapshotTests(unittest.TestCase):
         self.raw["devices"]["dev-a"]["limits"]["providers"][3]["balance"]["currency"] = "USD"
         self.assertEqual(provider(build_snapshot(self.raw, NOW), "deepseek").bal, "$38.66")
 
-    def test_provider_without_any_ok_reading_becomes_placeholder(self):
+    def test_provider_without_any_ok_reading_keeps_last_known_windows(self):
         for dev in self.raw["devices"].values():
             for p in dev["limits"]["providers"]:
                 if p["provider"] == "codex":
                     p["status"] = "unavailable"
+        codex = provider(build_snapshot(self.raw, NOW), "codex")
+        self.assertTrue(codex.ok)
+        self.assertTrue(codex.stale)
+        self.assertTrue(codex.items)   # 应用关了也保留最后一次读数
+
+        # 连 windows 都没有的失败记录才退化成空占位
+        for dev in self.raw["devices"].values():
+            for p in dev["limits"]["providers"]:
+                if p["provider"] == "codex":
+                    p["windows"] = []
         codex = provider(build_snapshot(self.raw, NOW), "codex")
         self.assertFalse(codex.ok)
         self.assertEqual(codex.items, ())
@@ -164,7 +226,59 @@ class SnapshotTests(unittest.TestCase):
         cl["windows"] = [{"kind": "session", "usedPercent": 41.5}, {"kind": "weekly", "usedPercent": 130}]
         dev["limits"]["providers"][0]["updatedAt"] = "2026-10-28T09:10:00.000Z"  # 比 dev-b 新
         self.assertEqual(items(provider(build_snapshot(self.raw, NOW), "claude")),
-                         [("5h", 59), ("Wk", 0)])
+                         [("5h", 59), ("Week", 0)])
+
+
+class ModelNameTests(unittest.TestCase):
+    def test_canonical_model_name_strips_prefix_date_and_variant_suffixes(self):
+        cases = {
+            "claude-opus-4-6-thinking-20260101": "claude-opus-4-6",
+            "claude-opus-4-6-2026-01-01": "claude-opus-4-6",
+            "provider/gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen",
+            "gpt-6-luna-xhigh": "gpt-6-luna",
+            "deepseek-v3.2-exp-high": "deepseek-v3.2-exp",
+            "deepseek-flash": "deepseek-v4.1-flash",
+            "model-medium": "model",
+            "model-low": "model",
+            "model-minimal": "model",
+            "model-max": "model",
+            "claude-opus-5-5": "claude-opus-5-5",             # 不动正常名字
+            "highway-model": "highway-model",                 # 只去尾巴，不动中间
+            "model-high-quality": "model-high-quality",
+            "  provider/model  ": "model",
+            "": "",
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(tm_source.canonical_model_name(raw), want)
+
+    def test_build_snapshot_merges_same_model_after_canonicalisation(self):
+        raw = {"devices": {
+            "d1": {"periods": {
+                "allTime": {"totalTokens": 1000, "models": {
+                    "claude-opus-4-6-thinking-20260101": 400,
+                    "claude-opus-4-6": 600,
+                }},
+                "today": {"totalTokens": 200, "models": {
+                    "claude-opus-4-6-high": 50,
+                    "claude-opus-4-6": 150,
+                }},
+            }},
+            "d2": {"periods": {
+                "allTime": {"totalTokens": 1000, "models": {
+                    "gemini-4-hydrogen-tiered-high": 300,
+                    "gemini-4-hydrogen": 200,
+                }},
+                "today": {"totalTokens": 100, "models": {
+                    "gemini-4-hydrogen": 100,
+                }},
+            }},
+        }}
+        snap = build_snapshot(raw, NOW)
+        self.assertEqual([(m.name, m.tokens, m.pct) for m in snap.models],
+                         [("claude-opus-4-6", 1000, 50), ("gemini-4-hydrogen", 500, 25)])
+        self.assertEqual([(m.name, m.tokens, m.pct) for m in snap.today_models],
+                         [("claude-opus-4-6", 200, 67), ("gemini-4-hydrogen", 100, 33)])
 
 
 class TmSourceTests(unittest.TestCase):

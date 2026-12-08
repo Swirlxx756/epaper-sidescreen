@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_dashboard_v2 / test_host
 import discovery
 import epaper_host as host
 from test_dashboard_v2 import NOW, FakeMouse, FakeTm, snapshot

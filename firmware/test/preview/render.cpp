@@ -32,20 +32,40 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <shellapi.h>
 // MinGW's argv is in the ANSI code page; a Chinese place name must survive, so take the UTF-16 command line.
+// Parsed directly (instead of CommandLineToArgvW in shell32.dll) so epaper_render.exe stays free of SHELL32.dll.
 static std::vector<std::string> utf8Args() {
   std::vector<std::string> out;
-  int n = 0;
-  LPWSTR* w = CommandLineToArgvW(GetCommandLineW(), &n);
-  if (!w) return out;
-  for (int i = 0; i < n; i++) {
-    int len = WideCharToMultiByte(CP_UTF8, 0, w[i], -1, nullptr, 0, nullptr, nullptr);
-    std::string s(len > 0 ? len - 1 : 0, '\0');
-    if (len > 1) WideCharToMultiByte(CP_UTF8, 0, w[i], -1, &s[0], len, nullptr, nullptr);
+  const wchar_t* p = GetCommandLineW();
+  if (!p) return out;
+  while (*p) {
+    while (*p == L' ' || *p == L'\t') p++;
+    if (!*p) break;
+    std::wstring arg;
+    bool inQuote = false;
+    while (*p && (inQuote || (*p != L' ' && *p != L'\t'))) {
+      if (*p == L'\\') {
+        size_t bs = 0;
+        while (*p == L'\\') { bs++; p++; }
+        if (*p == L'"') {
+          arg.append(bs / 2, L'\\');
+          if (bs % 2 == 1) { arg.push_back(L'"'); p++; }
+          else { inQuote = !inQuote; p++; }
+        } else {
+          arg.append(bs, L'\\');
+        }
+      } else if (*p == L'"') {
+        if (inQuote && p[1] == L'"') { arg.push_back(L'"'); p += 2; }
+        else { inQuote = !inQuote; p++; }
+      } else {
+        arg.push_back(*p++);
+      }
+    }
+    int len = WideCharToMultiByte(CP_UTF8, 0, arg.c_str(), (int)arg.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(len > 0 ? len : 0, '\0');
+    if (len > 0) WideCharToMultiByte(CP_UTF8, 0, arg.c_str(), (int)arg.size(), &s[0], len, nullptr, nullptr);
     out.push_back(s);
   }
-  LocalFree(w);
   return out;
 }
 #else

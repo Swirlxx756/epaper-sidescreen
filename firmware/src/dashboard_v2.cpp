@@ -206,22 +206,163 @@ void drawTokens(Painter& p, const Top& t) {
   p.right(F_B8, COL_L1, TOK_ROW3, alt);
 }
 
-// One quota bar: 1 px outline around the whole bar, remaining part solid, used
-// part plain white (no dithering). On alert the whole bar (outline and
-// remaining part) is accent. left < 0 -> outline only.
-void drawBar(Painter& p, int x, int y, int w, int h, int left, bool alert) {
-  // The outline is accent too on alert, so the bar is still visible at 0 %.
-  p.g.drawRect(x, y, w, h, alert ? p.style.accent : BLACK);
-  if (left < 0) return;
-  int iw = w - 2, ih = h - 2;
-  int rem = (iw * left + 50) / 100;  // rounded
-  if (left > 0 && rem == 0) rem = 1;
-  if (rem > 0) p.g.fillRect(x + 1, y + 1, rem, ih, alert ? p.style.accent : BLACK);
+// 2 px crisp micro progress line over a dotted track; on alert (<=10%) the whole
+// track and remaining bar are accent (red on tri-colour, black on B/W).
+void drawMicroBar(Painter& p, int x, int y, int bw, int left, bool alert) {
+  uint16_t ink = alert ? p.style.accent : BLACK;
+  if (alert && left <= 0) {
+    p.g.drawFastHLine(x, y + 1, bw, ink);
+    return;
+  }
+  for (int i = 0; i < bw; i += 2) p.g.drawPixel(x + i, y + 1, ink);
+  if (left <= 0) return;
+  int fw = (bw * left + 50) / 100;
+  if (fw < 2) fw = 2;
+  if (fw > bw) fw = bw;
+  p.g.fillRect(x, y, fw, 2, ink);
 }
 
-// Quota rows have fixed heights that fit the fonts; whatever does not fit in
-// the block is dropped, never squeezed (a provider is shown only if its
-// header row and at least its first item / text row fit).
+// Short fallback label used only when the full label + pct + reset would collide inside a cell.
+const char* shortCellLabel(const char* s) {
+  if (!s || !*s) return "--";
+  if (strcmp(s, "Week") == 0) return "Wk";
+  if (strcmp(s, "Month") == 0) return "Mo";
+  const char* sp = strchr(s, ' ');
+  if (sp && sp[1]) {
+    const char* tail = sp + 1;
+    if (strcmp(tail, "Week") == 0) return "Wk";
+    if (strcmp(tail, "Month") == 0) return "Mo";
+    return tail;
+  }
+  return s;
+}
+
+// Single quota cell: label (left), pct% (bold), reset countdown (right, no "Reset"),
+// and optional 2 px micro progress line directly underneath.
+// Normal non-colliding cells keep pixel-identical spacing; if tight, falls back cleanly without overlap.
+void drawQuotaCell(Painter& p, int x0, int x1, int yTop, const char* lbl, int left, const char* rst, bool alert,
+                   bool withBar) {
+  int base = yTop + 9;
+  const char* showLbl = orDash(lbl);
+  char pct[8];
+  if (left >= 0) snprintf(pct, sizeof(pct), "%d%%", left);
+  else snprintf(pct, sizeof(pct), "--");
+  uint16_t pctCol = alert ? p.style.accent : BLACK;
+  int pw = p.width(F_B8, pct);
+  if (!rst || !*rst) {
+    int lw = p.width(F_R8, showLbl);
+    if (x0 + lw + 2 + pw > x1) showLbl = shortCellLabel(showLbl);
+    p.text(F_R8, x0, base, showLbl);
+    p.right(F_B8, x1, base, pct, pctCol);
+  } else {
+    int rw = p.width(F_R8, rst);
+    int rx = x1 - rw;
+    int lw = p.width(F_R8, showLbl);
+    int gap = 4;
+    if (x0 + lw + gap + pw + 2 > rx) {
+      const char* altLbl = shortCellLabel(showLbl);
+      int alw = p.width(F_R8, altLbl);
+      if (alw < lw) {
+        showLbl = altLbl;
+        lw = alw;
+      }
+      if (x0 + lw + gap + pw + 2 > rx && x0 + lw + 2 + pw + 2 <= rx) gap = 2;
+    }
+    p.text(F_R8, x0, base, showLbl);
+    if (x0 + lw + gap + pw + 2 <= rx) {
+      p.text(F_B8, x0 + lw + gap, base, pct, pctCol);
+      p.right(F_R8, x1, base, rst);
+    } else {
+      // Extreme width fallback: keep label + pct legible, never overlap with reset.
+      p.right(F_B8, x1, base, pct, pctCol);
+    }
+  }
+  if (withBar) drawMicroBar(p, x0, yTop + 11, x1 - x0 + 1, left, alert);
+}
+
+// Extract group prefix before space (e.g. "Gem 5h" -> "Gem", "5h"); returns false if no space.
+bool splitGroupLabel(const char* label, char* grp, size_t gcap, const char*& sub) {
+  const char* sp = label ? strchr(label, ' ') : nullptr;
+  if (!sp || sp == label || !sp[1]) return false;
+  size_t len = (size_t)(sp - label);
+  if (len >= gcap) len = gcap - 1;
+  memcpy(grp, label, len);
+  grp[len] = '\0';
+  sub = sp + 1;
+  return true;
+}
+
+const char* expandGroupTitle(const char* grp) {
+  if (strcmp(grp, "Gem") == 0) return "Gemini";
+  if (strcmp(grp, "C/G") == 0) return "Claude/GPT";
+  return grp;
+}
+
+// Parsed two-group layout (e.g. Gem 5h/Week + C/G 5h/Week, or 3-item Gem 5h/Week + C/G Week).
+struct DualGroupInfo {
+  char g1[16] = "";
+  char g2[16] = "";
+  int idx1[2] = {-1, -1};
+  int idx2[2] = {-1, -1};
+  const char* sub1[2] = {nullptr, nullptr};
+  const char* sub2[2] = {nullptr, nullptr};
+  int n1 = 0, n2 = 0;
+  int rows() const { return n1 > n2 ? n1 : n2; }
+};
+
+// Match 2..4 items that split cleanly into two distinct group prefixes (1..2 items per group).
+bool parseDualGroup(const QProvider& pr, DualGroupInfo& out) {
+  if (pr.nItems < 2 || pr.nItems > MAX_ITEMS) return false;
+  char p1[12] = "", p2[12] = "";
+  out = DualGroupInfo();
+  for (int i = 0; i < pr.nItems; i++) {
+    char grp[12];
+    const char* sub = nullptr;
+    if (!splitGroupLabel(pr.items[i].label, grp, sizeof(grp), sub)) return false;
+    if (!p1[0] || strcmp(grp, p1) == 0) {
+      if (!p1[0]) snprintf(p1, sizeof(p1), "%s", grp);
+      if (out.n1 >= 2) return false;
+      out.idx1[out.n1] = i;
+      out.sub1[out.n1] = sub;
+      out.n1++;
+    } else if (!p2[0] || strcmp(grp, p2) == 0) {
+      if (!p2[0]) snprintf(p2, sizeof(p2), "%s", grp);
+      if (out.n2 >= 2) return false;
+      out.idx2[out.n2] = i;
+      out.sub2[out.n2] = sub;
+      out.n2++;
+    } else {
+      return false;
+    }
+  }
+  if (out.n1 == 0 || out.n2 == 0) return false;
+  snprintf(out.g1, sizeof(out.g1), "%s", expandGroupTitle(p1));
+  snprintf(out.g2, sizeof(out.g2), "%s", expandGroupTitle(p2));
+  return true;
+}
+
+int providerHeight(const QProvider& pr, int rowH, int barRowH, bool secondBar) {
+  bool na = pr.st == ST_NA;
+  int items = na ? 0 : pr.nItems;
+  int segs = na ? 0 : pr.nSegs;
+  int h = 13;  // header row
+  DualGroupInfo dg;
+  if (!na && parseDualGroup(pr, dg)) {
+    h += 12 + barRowH + (dg.rows() >= 2 ? (secondBar ? barRowH : 11) : 0);
+  } else if (items == 1) {
+    h += barRowH;
+  } else if (items == 2) {
+    h += barRowH;  // side by side: 5h | Week
+  } else if (items >= 3) {
+    h += barRowH + (secondBar ? barRowH : 11);  // 5h | Week, then 3rd item (e.g. Month / Fable)
+  }
+  if (segs > 0) h += rowH;
+  return h;
+}
+
+// Token Monitor inspired dual-column micro-bar layout: adapts spacing automatically
+// (airy for 3 providers, compact for 4+). Any provider that does not fit completely
+// inside QUOTA_BOTTOM is skipped cleanly (never half-clipped).
 void drawQuota(Painter& p, const Quota& q) {
   p.title(COL_L0, COL_L1, QUOTA_TITLE, "QUOTA", nullptr, q.got && q.st == ST_STALE);
   int areaH = QUOTA_BOTTOM - QUOTA_TOP;
@@ -229,54 +370,142 @@ void drawQuota(Painter& p, const Quota& q) {
     p.placeholder(COL_L0, QUOTA_TOP, COL_L1 - COL_L0 + 1, areaH, q.got ? "--" : "NO DATA", false);
     return;
   }
-  const int HH = 14, IH = 12;  // header row (helvB10), item / text row (helvR08)
-  const int BAR_H = 6;
-  const int barX = COL_L0 + 28, barW = 66;
-  const int pctR = barX + barW + 30, rstR = COL_L1;
+
+  // Pick airy vs compact vertical rhythm based on how many providers are shown.
+  auto totalH = [&](int rowH, int barRowH, int gap, bool secondBar) {
+    int sum = 0;
+    for (int i = 0; i < q.n; i++) {
+      sum += providerHeight(q.p[i], rowH, barRowH, secondBar);
+      if (i + 1 < q.n) sum += gap;
+    }
+    return sum;
+  };
+  int rowH = 12, barRowH = 17, sepGap = 8;
+  bool secondBar = true;
+  if (totalH(rowH, barRowH, sepGap, secondBar) > areaH) {
+    rowH = 11; barRowH = 15; sepGap = 5;
+  }
+  if (totalH(rowH, barRowH, sepGap, secondBar) > areaH) {
+    sepGap = 4; secondBar = false;
+  }
+
+  const int C1_0 = COL_L0, C1_1 = COL_L0 + 89;      // left sub-column (90 px)
+  const int C2_0 = COL_L0 + 98, C2_1 = COL_L1;      // right sub-column (90 px)
+  const int MID  = COL_L0 + 94;
 
   int y = QUOTA_TOP;
   for (int i = 0; i < q.n; i++) {
     const QProvider& pr = q.p[i];
+    int needH = providerHeight(pr, rowH, barRowH, secondBar);
+    // Strict whole-provider fit check: if it cannot fit completely, stop (never draw a clipped provider).
+    if (y + needH > QUOTA_BOTTOM) break;
+
     bool na = pr.st == ST_NA;
     int items = na ? 0 : pr.nItems;
     int segs = na ? 0 : pr.nSegs;
-    // Header row needs room; a provider with body rows needs its first one too.
-    if (y + HH + (items + segs > 0 ? IH : 0) > QUOTA_BOTTOM) break;
     St eff = worse(q.st, pr.st);
 
-    // Header row: NAME plan [STALE]            balance
-    int hb = y + HH - 2;
-    p.text(F_B10, COL_L0, hb, orDash(pr.name));
-    int x = COL_L0 + p.width(F_B10, orDash(pr.name)) + 5;
+    // Header row: NAME plan [STALE] (plan sits right next to name, not far right)     balance / --
+    int hb = y + 11;
+    const char* rightText = (pr.bal[0] && !na) ? pr.bal : (na || (items + segs == 0)) ? "--" : nullptr;
+    const uint8_t* rightFont = (pr.bal[0] && !na && items > 0) ? F_B8 : F_B10;
+    int rightEdge = COL_L1;
+    if (rightText) {
+      p.right(rightFont, COL_L1, hb, rightText);
+      rightEdge = COL_L1 - p.width(rightFont, rightText) - 4;
+    }
+    const char* name = orDash(pr.name);
+    p.text(F_B10, COL_L0, hb, name);
+    int x = COL_L0 + p.width(F_B10, name) + 5;
+    bool wantStale = (pr.st == ST_STALE && q.st == ST_OK);
+    int staleW = wantStale ? p.width(F_B8, "STALE") + 5 : 0;
     if (pr.plan[0]) {
-      p.text(F_R8, x, hb, pr.plan);
-      x += p.width(F_R8, pr.plan) + 5;
+      int pw = p.width(F_R8, pr.plan);
+      int need = pw + (wantStale ? 4 + staleW : 0);
+      if (x + need - 1 <= rightEdge) {
+        p.text(F_R8, x, hb, pr.plan);
+        x += pw + (wantStale && x + pw + 5 + staleW - 1 > rightEdge ? 4 : 5);
+      }
     }
-    if (pr.st == ST_STALE && q.st == ST_OK) p.staleTag(x + p.width(F_B8, "STALE") + 4, hb);
-    if (pr.bal[0] && !na) p.right(F_B10, COL_L1, hb, pr.bal);
-    else if (na || (items + segs == 0)) p.right(F_B10, COL_L1, hb, "--");
-    y += HH;
+    if (wantStale) {
+      int sx = x + staleW - 1;
+      if (sx <= rightEdge) {
+        p.staleTag(sx, hb);
+      } else if (rightEdge - staleW + 1 >= x - 2) {
+        p.staleTag(rightEdge, hb);
+      }
+    }
+    y += 13;
 
-    for (int r = 0; r < items; r++) {
-      if (y + IH > QUOTA_BOTTOM) break;
-      int b = y + IH - 2;
-      const QItem& it = pr.items[r];
-      p.text(F_R8, COL_L0, b, orDash(it.label));
-      bool alert = it.left >= 0 && it.left <= 10 && eff == ST_OK;
-      drawBar(p, barX, b - BAR_H + 1, barW, BAR_H, it.left, alert);
-      char pct[8];
-      if (it.left >= 0) snprintf(pct, sizeof(pct), "%d%%", it.left);
-      else snprintf(pct, sizeof(pct), "--");
-      p.right(F_B8, pctR, b, pct, alert ? p.style.accent : BLACK);  // alert: red percentage (black on B/W)
-      if (it.reset[0]) p.right(F_R8, rstR, b, it.reset);
-      y += IH;
+    auto isAlert = [&](const QItem& it) { return it.left >= 0 && it.left <= 10 && eff == ST_OK; };
+
+    DualGroupInfo dg;
+    if (!na && parseDualGroup(pr, dg)) {
+      y += 2;  // extra breathing room below descenders (e.g. "Antigravity")
+      int yGrp = y + 8;
+      p.text(F_B8, C1_0, yGrp, dg.g1);
+      p.text(F_B8, C2_0, yGrp, dg.g2);
+      y += 10;
+      int divTop = yGrp - 6;
+      // Row 1
+      if (dg.idx1[0] >= 0) {
+        const QItem& it = pr.items[dg.idx1[0]];
+        drawQuotaCell(p, C1_0, C1_1, y, dg.sub1[0], it.left, it.reset, isAlert(it), true);
+      }
+      if (dg.idx2[0] >= 0) {
+        const QItem& it = pr.items[dg.idx2[0]];
+        drawQuotaCell(p, C2_0, C2_1, y, dg.sub2[0], it.left, it.reset, isAlert(it), true);
+      }
+      int divEnd = y + 12;
+      y += barRowH;
+      // Row 2 (when at least one group has 2 items)
+      if (dg.rows() >= 2) {
+        int wkH = secondBar ? barRowH : 11;
+        if (dg.idx1[1] >= 0) {
+          const QItem& it = pr.items[dg.idx1[1]];
+          drawQuotaCell(p, C1_0, C1_1, y, dg.sub1[1], it.left, it.reset, isAlert(it), secondBar);
+        }
+        if (dg.idx2[1] >= 0) {
+          const QItem& it = pr.items[dg.idx2[1]];
+          drawQuotaCell(p, C2_0, C2_1, y, dg.sub2[1], it.left, it.reset, isAlert(it), secondBar);
+        }
+        divEnd = y + (secondBar ? 12 : 9);
+        y += wkH;
+      }
+      for (int dy = divTop; dy <= divEnd; dy += 3) p.g.drawPixel(MID, dy, BLACK);
+    } else if (items == 1) {
+      const QItem& it = pr.items[0];
+      drawQuotaCell(p, COL_L0, COL_L1, y, it.label, it.left, it.reset, isAlert(it), true);
+      y += barRowH;
+    } else if (items == 2) {
+      const QItem& a = pr.items[0];
+      const QItem& b = pr.items[1];
+      drawQuotaCell(p, C1_0, C1_1, y, a.label, a.left, a.reset, isAlert(a), true);
+      drawQuotaCell(p, C2_0, C2_1, y, b.label, b.left, b.reset, isAlert(b), true);
+      for (int dy = y + 2; dy <= y + 12; dy += 3) p.g.drawPixel(MID, dy, BLACK);
+      y += barRowH;
+    } else if (items >= 3) {
+      // 3-item layout (e.g. OpenCode Go: 5h + Week on the left, Month on the right;
+      // or Claude Max: 5h + Week on the left, Fable on the right).
+      // Right column spans both rows cleanly: row 1 = label + bold pct + micro-bar, row 2 = reset time.
+      const QItem& a = pr.items[0];
+      const QItem& b = pr.items[1];
+      const QItem& c = pr.items[2];
+      int divTop = y + 2;
+      drawQuotaCell(p, C1_0, C1_1, y, a.label, a.left, a.reset, isAlert(a), true);
+      drawQuotaCell(p, C2_0, C2_1, y, c.label, c.left, "", isAlert(c), true);
+      y += barRowH;
+      int row2H = secondBar ? barRowH : 11;
+      drawQuotaCell(p, C1_0, C1_1, y, b.label, b.left, b.reset, isAlert(b), secondBar);
+      if (c.reset[0]) p.right(F_R8, C2_1, y + 9, c.reset);
+      int divEnd = y + (secondBar ? 12 : 9);
+      for (int dy = divTop; dy <= divEnd; dy += 3) p.g.drawPixel(MID, dy, BLACK);
+      y += row2H;
     }
 
-    // Text line: the first segment is left aligned, the last one is right aligned
-    // to the column edge (a single segment stays left); a warn segment is inverted.
-    if (segs > 0 && y + IH <= QUOTA_BOTTOM) {
-      int b = y + IH - 2, a = p.asc(F_R8);
-      // Warn segment: red text on a three-colour panel; on B/W (no red) inverted instead.
+    // Text line (Claude Max Fable, Antigravity 4 Argon, DeepSeek Today spend, folded items, etc.)
+    if (segs > 0) {
+      int b = y + rowH - 2, a = p.asc(F_R8);
       const bool invert = !p.style.tri;
       auto drawSeg = [&](const QSeg& sg, int sx) {
         int w = p.width(F_R8, sg.s), pad = (sg.warn && invert) ? 3 : 0;
@@ -293,16 +522,26 @@ void drawQuota(Painter& p, const Quota& q) {
       if (segs >= 2) {
         const QSeg& last = pr.segs[segs - 1];
         int lx = COL_L1 + 1 - segW(last);
-        for (int k = 1; k + 1 < segs; k++) {  // middle segments (rare): after the first, if they fit
+        for (int k = 1; k + 1 < segs; k++) {
           int w = segW(pr.segs[k]);
           if (leftEnd + 8 + w + 8 > lx) break;
           leftEnd = drawSeg(pr.segs[k], leftEnd + 8);
         }
         if (lx >= leftEnd + 6) drawSeg(last, lx);
       }
-      y += IH;
+      y += rowH;
     }
-    y += 4;  // gap between providers
+
+    // Only draw separator if the next provider will actually fit on screen
+    if (i + 1 < q.n) {
+      int nextNeed = providerHeight(q.p[i + 1], rowH, barRowH, secondBar);
+      if (y + sepGap + nextNeed <= QUOTA_BOTTOM) {
+        dither::hLine(p.g, COL_L0, y + sepGap / 2, COL_W, BLACK);
+        y += sepGap;
+      } else {
+        break;
+      }
+    }
   }
 }
 
@@ -561,19 +800,44 @@ void drawTrend(Painter& p, const Heat& h) {
 }
 
 void drawModels(Painter& p, const Models& m) {
-  p.title(COL_R0, COL_R1, MODELS_TITLE, "MODELS", nullptr, m.got && m.st == ST_STALE);  // no scope (TODAY / TOTAL) in the title
+  // Share view: no scope in the title. Speed view: SPEED + the window (TODAY / 7D / ...).
+  const bool speed = m.got && m.speed;
+  p.title(COL_R0, COL_R1, MODELS_TITLE, speed ? "SPEED" : "MODELS", speed && m.st != ST_NA && m.scope[0] ? m.scope : nullptr,
+          m.got && m.st == ST_STALE);
   if (!m.got || m.st == ST_NA) {
     p.placeholder(COL_R0, MODELS_TITLE + 6, COL_R1 - COL_R0 + 1, 50, m.got ? "--" : "NO DATA", false);
     return;
   }
   // Token column ends where the widest share ("100%") begins, plus a gap, so
   // a single model at 100% does not run into its token count.
-  const int tokR = COL_R1 - p.width(F_R8, "100%") - 5;
+  const int tokR = COL_R1 - p.width(F_R8, speed ? "tok/s" : "100%") - 5;
   for (int i = 0; i < m.n; i++) {
     const ModelRow& r = m.m[i];
     int b = MODELS_FIRST + i * MODELS_PITCH;
-    p.text(F_R8, COL_R0, b, orDash(r.name));
-    p.right(F_B8, tokR, b, orDash(r.tok));
+    const char* tokStr = orDash(r.tok);
+    const char* rawName = orDash(r.name);
+    int maxNameW = tokR - p.width(F_B8, tokStr) - 4 - COL_R0;
+    if (p.width(F_R8, rawName) <= maxNameW) {
+      p.text(F_R8, COL_R0, b, rawName);
+    } else {
+      char fitName[32];
+      snprintf(fitName, sizeof(fitName), "%s", rawName);
+      size_t len = strlen(fitName);
+      while (len > 1) {
+        size_t j = len - 1;
+        while (j > 0 && ((unsigned char)fitName[j] & 0xC0) == 0x80) j--;
+        fitName[j] = '~';
+        fitName[j + 1] = '\0';
+        if (p.width(F_R8, fitName) <= maxNameW) break;
+        len = j;
+      }
+      p.text(F_R8, COL_R0, b, fitName);
+    }
+    p.right(F_B8, tokR, b, tokStr);
+    if (speed) {
+      p.right(F_R8, COL_R1, b, "tok/s");
+      continue;
+    }
     char pct[8];
     if (r.pct >= 0) snprintf(pct, sizeof(pct), "%d%%", r.pct);
     else snprintf(pct, sizeof(pct), "--");

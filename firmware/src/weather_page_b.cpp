@@ -26,16 +26,20 @@ const uint8_t* const F_CJK = u8g2_font_wqy14_t_chinese3;  // place name (same fo
 constexpr int WIDTH = 400, HEIGHT = 300;
 constexpr int COL_L0 = 6, COL_L1 = 193, COL_R0 = 206, COL_R1 = 393, COL_W = 188, VSEP_X = 199;
 constexpr int TITLE_Y = 15;
-constexpr int BIG_TOP = 20, BIG_H = 38, ROW3 = 71, SEP_L1 = 77;
-constexpr int TODAY_TITLE = 90, TODAY_FIRST = 108, TODAY_PITCH = 20;
-constexpr int RANGE_SEP = 217, RANGE_TITLE = 233, RANGE_NOW = 250, RANGE_BAR_Y = 262, RANGE_BAR_H = 8;
-constexpr int SEP_L2 = 281, STATUS_BASE = 297;
+constexpr int BIG_TOP = 26, BIG_H = 38, ICON_X = 156, ICON_Y = 44, ICON_S = 44;
+constexpr int ROW3 = 82, SEP_L1 = 90;
+constexpr int TODAY_TITLE = 104, TODAY_FIRST = 126, TODAY_PITCH = 22;
+constexpr int RANGE_SEP = 208, RANGE_TITLE = 223, RANGE_NOW = 245, RANGE_BAR_Y = 257, RANGE_BAR_H = 9;
+constexpr int SEP_L2 = 281, STATUS_BASE = 296;
 // right column
-constexpr int T_TOP = 35, T_BOT = 56;  // temperature line band
-constexpr int CAP_Y = 83, BAR_BASE = 124, BAR_MAXH = 36, HOUR_Y = 135, SEP_R1 = 141;
-constexpr int DAYS_TITLE = 154, DAY_C0 = 184, DAY_PITCH = 41;
+constexpr int T_TOP = 36;
+constexpr int T_BOT_DRY = 102;   // generous temp band when dry
+constexpr int T_BOT_RAIN = 82;   // compact temp band above rain bars
+constexpr int RAIN_BAR_MAXH = 26;
+constexpr int AXIS_Y = 127, HOUR_Y = 141, SEP_R1 = 146;
+constexpr int DAYS_TITLE = 160, DAY_C0 = 187, DAY_PITCH = 44;
 constexpr int RAIN_ALERT_PCT = 60;
-constexpr int RAIN_EMPTY_PCT = 15;  // peak below this: show the intentional "no rain" state
+constexpr int RAIN_DRY_PCT = 10;  // peak below this: dry state (no rain bars)
 
 enum Kind { K_CLEAR, K_PARTLY, K_CLOUD, K_FOG, K_RAIN, K_SNOW, K_THUNDER };
 
@@ -190,19 +194,58 @@ struct Painter {
   void right(const uint8_t* f, int xr, int y, const char* s, uint16_t fg = BLACK) { text(f, xr - width(f, s), y, s, fg); }
   void center(const uint8_t* f, int xm, int y, const char* s, uint16_t fg = BLACK) { text(f, xm - width(f, s) / 2, y, s, fg); }
 
-  // Inverted little label starting at x; returns its right edge.
-  int tag(int x, int base, const char* s) {
+  // Inverted little label ending at xRight; returns its left edge.
+  int tagRight(int xRight, int base, const char* s, uint16_t bg = BLACK) {
     int a = asc(F_B8), bw = width(F_B8, s) + 5;
-    g.fillRect(x, base - a - 1, bw, a + 3, BLACK);
-    text(F_B8, x + 2, base, s, WHITE);
-    return x + bw;
+    int bx = xRight - bw + 1;
+    g.fillRect(bx, base - a - 1, bw, a + 3, bg);
+    text(F_B8, bx + 2, base, s, WHITE);
+    return bx;
   }
 };
 
-void connectionOffline(Painter& p, int cx, int cy) {
-  for (int d = 0; d < 2; d++) {
-    p.g.drawLine(cx - 5 + d, cy - 5, cx + 4 + d, cy + 4, p.accent);
-    p.g.drawLine(cx - 5 + d, cy + 4, cx + 4 + d, cy - 5, p.accent);
+// Derive today's 3-letter weekday from tomorrow's (w.days[0].weekday).
+const char* todayWeekday(const WeatherB& w) {
+  static const char* const WD[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+  for (int i = 0; i < 7; i++) {
+    if (strcmp(w.days[0].weekday, WD[i]) == 0) return WD[(i + 6) % 7];
+  }
+  return "";
+}
+
+// "MM-DD HH:MM" -> date ("MM-DD") and time ("HH:MM").
+void splitUpdatedAt(const char* s, char* date, size_t dcap, char* time, size_t tcap) {
+  date[0] = '\0';
+  time[0] = '\0';
+  if (!s || !s[0]) return;
+  const char* sp = strchr(s, ' ');
+  if (!sp) {
+    snprintf(time, tcap, "%s", s);
+    return;
+  }
+  snprintf(date, dcap, "%.*s", (int)(sp - s), s);
+  snprintf(time, tcap, "%s", sp + 1);
+}
+
+// Trim a UTF-8 string in-place with ".." so its rendered width fits maxW.
+void fitText(Painter& p, const uint8_t* f, char* s, int maxW) {
+  if (maxW <= 0) {
+    s[0] = '\0';
+    return;
+  }
+  if (p.width(f, s) <= maxW) return;
+  size_t len = strlen(s);
+  while (len > 0) {
+    do {
+      len--;
+    } while (len > 0 && ((unsigned char)s[len] & 0xC0) == 0x80);
+    s[len] = '\0';
+    char tmp[40];
+    snprintf(tmp, sizeof tmp, "%s..", s);
+    if (p.width(f, tmp) <= maxW) {
+      snprintf(s, 32, "%s", tmp);
+      return;
+    }
   }
 }
 
@@ -232,7 +275,7 @@ void drawRange(Painter& p, const WeatherB& w) {
   p.g.drawRect(bx0, by, bx1 - bx0 + 1, bh, BLACK);
   int mx = bx0 + (int)lroundf((float)(cur - lo) * (bx1 - bx0) / (hi - lo));
   p.g.fillRect(bx0, by, mx - bx0 + 1, bh, BLACK);
-  p.g.fillTriangle(mx - 4, by - 7, mx + 4, by - 7, mx, by - 2, BLACK);  // marker pointing down at "now"
+  p.g.fillTriangle(mx - 4, by - 7, mx + 4, by - 7, mx, by - 2, p.accent);  // marker pointing down at "now"
   deg(d, sizeof d, cur);
   snprintf(nb, sizeof nb, "NOW %s", d);
   int nw = p.width(F_B8, nb), nx = mx - nw / 2;
@@ -245,15 +288,29 @@ void drawRange(Painter& p, const WeatherB& w) {
 
 // ---- Left column
 void drawNow(Painter& p, const WeatherB& w) {
+  // Header row: city name on the left, today's date + weekday (e.g. "11-26 THU") on the right.
+  char date[12], tm[12];
+  splitUpdatedAt(w.updated_at, date, sizeof date, tm, sizeof tm);
+  const char* wd = todayWeekday(w);
+  int rightEdge = COL_L1;
+  if (wd[0]) {
+    int ww = p.width(F_B10, wd);
+    p.text(F_B10, rightEdge - ww, TITLE_Y, wd, p.accent);
+    rightEdge -= ww + 4;
+  }
+  if (date[0]) {
+    int dw = p.width(F_B10, date);
+    p.text(F_B10, rightEdge - dw, TITLE_Y, date, BLACK);
+    rightEdge -= dw + 6;
+  }
+
   // Place name in the CJK font (ASCII letters are upper-cased to match the other titles).
   char place[32];
   snprintf(place, sizeof place, "%s", w.place);
   for (char* c = place; *c; c++)
     if (*c >= 'a' && *c <= 'z') *c -= 32;
+  fitText(p, F_CJK, place, rightEdge - COL_L0);
   p.text(F_CJK, COL_L0, TITLE_Y + 1, place);
-  int x = COL_L0 + p.width(F_CJK, place) + 6;
-  if (w.status == WX_STALE) p.tag(x, TITLE_Y, "STALE");
-  else if (w.status == WX_NO_WIFI) p.tag(x, TITLE_Y, "NO WIFI");
 
   char t[8];
   snprintf(t, sizeof t, "%d", w.temp);
@@ -261,7 +318,7 @@ void drawNow(Painter& p, const WeatherB& w) {
   p.text(F_BIG, COL_L0, base, t);
   int tw = p.width(F_BIG, t);
   p.text(F_B12, COL_L0 + tw + 3, BIG_TOP + 13, DEG "C");
-  icon(p.g, 156, 39, 50, w.code, w.is_day);
+  icon(p.g, ICON_X, ICON_Y, ICON_S, w.code, w.is_day);
 
   int a = p.asc(F_B8);
   const char* cond = condText(w.code);
@@ -274,23 +331,16 @@ void drawNow(Painter& p, const WeatherB& w) {
   p.right(F_B8, COL_L1, ROW3, fl);
 
   p.text(F_B8, COL_L0, TODAY_TITLE, "TODAY");
-  struct Row { const char* label; char val[24]; bool red; } rows[6];
-  char hi[8], lo[8];
-  deg(hi, sizeof hi, w.today_max);
-  deg(lo, sizeof lo, w.today_min);
-  rows[0] = {"HIGH / LOW", {}, false};
-  snprintf(rows[0].val, 24, "%s / %s", hi, lo);
-  rows[1] = {"RAIN CHANCE", {}, w.today_precip >= RAIN_ALERT_PCT};
-  pct(rows[1].val, 24, w.today_precip);
-  rows[2] = {"HUMIDITY", {}, false};
-  pct(rows[2].val, 24, w.humidity);
-  rows[3] = {"WIND", {}, false};
-  snprintf(rows[3].val, 24, "%d km/h", w.wind);
-  rows[4] = {"SUNRISE", {}, false};
-  snprintf(rows[4].val, 24, "%s", w.sunrise);
-  rows[5] = {"SUNSET", {}, false};
-  snprintf(rows[5].val, 24, "%s", w.sunset);
-  for (int i = 0; i < 6; i++) {
+  struct Row { const char* label; char val[24]; bool red; } rows[4];
+  rows[0] = {"RAIN CHANCE", {}, w.today_precip >= RAIN_ALERT_PCT};
+  pct(rows[0].val, 24, w.today_precip);
+  rows[1] = {"HUMIDITY", {}, false};
+  pct(rows[1].val, 24, w.humidity);
+  rows[2] = {"WIND", {}, false};
+  snprintf(rows[2].val, 24, "%d km/h", w.wind);
+  rows[3] = {"SUNRISE / SET", {}, false};
+  snprintf(rows[3].val, 24, "%s / %s", w.sunrise, w.sunset);
+  for (int i = 0; i < 4; i++) {
     int y = TODAY_FIRST + i * TODAY_PITCH;
     p.text(F_R8, COL_L0, y, rows[i].label);
     p.right(F_B10, COL_L1, y, rows[i].val, rows[i].red ? p.accent : BLACK);
@@ -299,18 +349,30 @@ void drawNow(Painter& p, const WeatherB& w) {
   drawRange(p, w);
   if (w.alert[0]) {
     // Quiet note on the range title row: small red dot + text, no box or warning sign.
-    int tw = p.width(F_B8, w.alert);
+    int aw = p.width(F_B8, w.alert);
     p.right(F_B8, COL_L1, RANGE_TITLE, w.alert, p.accent);
-    p.g.fillCircle(COL_L1 - tw - 7, RANGE_TITLE - p.asc(F_B8) / 2, 2, p.accent);
+    p.g.fillCircle(COL_L1 - aw - 7, RANGE_TITLE - p.asc(F_B8) / 2, 2, p.accent);
   }
 }
 
 // ---- Right column
 void drawNext12(Painter& p, const WeatherB& w) {
-  p.text(F_B8, COL_R0, TITLE_Y, "NEXT 12H");
-  p.right(F_R8, COL_R1, TITLE_Y, "TEMP " DEG "C / RAIN %");
-
   const int n = 12;
+  int peak = 0;
+  for (int i = 0; i < n; i++)
+    if (w.hourly[i].precip > peak) peak = w.hourly[i].precip;
+  const bool dry = peak < RAIN_DRY_PCT;
+
+  // Header: clean title on the left, concise rain status on the right.
+  p.text(F_B8, COL_R0, TITLE_Y, "NEXT 12H");
+  if (dry) {
+    p.right(F_R8, COL_R1, TITLE_Y, peak == 0 ? "DRY" : "RAIN <10%");
+  } else {
+    char pk[20];
+    snprintf(pk, sizeof pk, "RAIN MAX %d%%", peak);
+    p.right(F_B8, COL_R1, TITLE_Y, pk, p.accent);
+  }
+
   const float x0 = COL_R0 + 8, x1 = COL_R1 - 8;
   auto X = [&](int i) { return (int)lroundf(x0 + (x1 - x0) * i / (n - 1)); };
 
@@ -319,9 +381,33 @@ void drawNext12(Painter& p, const WeatherB& w) {
     if (w.hourly[i].temp < mn) { mn = w.hourly[i].temp; imn = i; }
     if (w.hourly[i].temp > mx) { mx = w.hourly[i].temp; imx = i; }
   }
-  const int span = mx - mn < 3 ? 3 : mx - mn;  // do not stretch noise into a rollercoaster
-  auto Y = [&](int v) { return (int)lroundf(T_BOT - (float)(v - mn) * (T_BOT - T_TOP) / span); };
+  const int tBot = dry ? T_BOT_DRY : T_BOT_RAIN;
+  const int rawSpan = mx - mn;
+  const int span = rawSpan < 4 ? 4 : rawSpan;  // do not stretch noise into a rollercoaster
+  const float midVal = (mx + mn) * 0.5f;
+  const float midY = (T_TOP + tBot) * 0.5f;
+  const float scale = (float)(tBot - T_TOP) / span;
+  auto Y = [&](int v) { return (int)lroundf(midY - (v - midVal) * scale); };
 
+  // 1. Vertical alignment guide dots from the 4 major time ticks (0, 3, 6, 9h) down to the X-axis.
+  for (int i = 0; i < n; i += 3) {
+    int x = X(i);
+    int y0 = Y(w.hourly[i].temp) + 5;
+    for (int y = y0; y < AXIS_Y; y += 3) p.g.drawPixel(x, y, BLACK);
+  }
+
+  // 2. Slim red precipitation bars anchored directly on the X-axis (only when max_pop >= 10%).
+  if (!dry) {
+    for (int i = 0; i < n; i++) {
+      int v = w.hourly[i].precip;
+      if (v <= 0) continue;
+      int h = (v * RAIN_BAR_MAXH + 50) / 100;
+      if (h < 2) h = 2;
+      p.g.fillRect(X(i) - 2, AXIS_Y - h, 5, h, p.accent);
+    }
+  }
+
+  // 3. Temperature polyline (2px stroke).
   int px = X(0), py = Y(w.hourly[0].temp);
   for (int i = 1; i < n; i++) {
     int cx = X(i), cy = Y(w.hourly[i].temp);
@@ -330,79 +416,99 @@ void drawNext12(Painter& p, const WeatherB& w) {
     px = cx;
     py = cy;
   }
-  for (int i = 0; i < n; i++) p.g.fillCircle(X(i), Y(w.hourly[i].temp), i == 0 ? 3 : 2, BLACK);
+
+  // 4. Nodes: bold hollow-center markers on the 4 major ticks, subtle 1px dots on intermediate hours.
+  for (int i = 0; i < n; i++) {
+    int cx = X(i), cy = Y(w.hourly[i].temp);
+    if (i % 3 == 0) {
+      p.g.fillCircle(cx, cy, 3, BLACK);
+      p.g.fillCircle(cx, cy, 1, WHITE);
+    } else {
+      p.g.fillCircle(cx, cy, 1, BLACK);
+    }
+  }
+
+  // 5. High / low temperature labels with a crisp white halo so guide dots never muddy the digits.
   char b[16];
-  auto label = [&](int i, bool above) {
+  const int asc = p.asc(F_B8);
+  auto label = [&](int i, bool above, uint16_t fg) {
     deg(b, sizeof b, w.hourly[i].temp);
-    int xm = X(i), tw = p.width(F_B8, b);
+    int tw = p.width(F_B8, b);
+    int xm = X(i);
     if (xm - tw / 2 < COL_R0) xm = COL_R0 + tw / 2;
     if (xm + tw / 2 > COL_R1) xm = COL_R1 - tw / 2;
-    p.center(F_B8, xm, above ? Y(w.hourly[i].temp) - 6 : Y(w.hourly[i].temp) + 14, b);
+    const bool major = (i % 3 == 0);
+    int base = above ? Y(w.hourly[i].temp) - (major ? 7 : 6) : Y(w.hourly[i].temp) + (major ? 15 : 13);
+    int lx = xm - tw / 2;
+    p.g.fillRect(lx - 1, base - asc - 1, tw + 2, asc + 2, WHITE);
+    p.text(F_B8, lx, base, b, fg);
   };
-  label(imx, true);
-  if (imn != imx) label(imn, false);
+  label(imx, true, p.accent);
+  if (imn != imx) label(imn, false, BLACK);
 
-  int peak = 0;
-  for (int i = 0; i < n; i++)
-    if (w.hourly[i].precip > peak) peak = w.hourly[i].precip;
-  p.text(F_R8, COL_R0, CAP_Y, "RAIN CHANCE");
-  char pk[16];
-  snprintf(pk, sizeof pk, "MAX %d%%", peak);
-  p.right(F_B8, COL_R1, CAP_Y, pk, peak >= RAIN_ALERT_PCT ? p.accent : BLACK);
-  const bool dry = peak < RAIN_EMPTY_PCT;
-  if (dry) {  // intentional empty state: dotted guide lines + caption instead of invisible bars
-    for (int x = COL_R0; x < COL_R1; x += 4) {
-      p.g.drawPixel(x, BAR_BASE - 4, BLACK);
-      p.g.drawPixel(x, BAR_BASE - BAR_MAXH + 8, BLACK);
+  // 6. Clean solid 1px X-axis with 3px major ticks, 1px minor ticks, and aligned hour labels.
+  p.g.drawFastHLine(COL_R0, AXIS_Y, COL_W, BLACK);
+  for (int i = 0; i < n; i++) {
+    int x = X(i);
+    if (i % 3 == 0) {
+      p.g.drawFastVLine(x, AXIS_Y + 1, 3, BLACK);
+      snprintf(b, sizeof b, "%02d", (w.hour0 + i) % 24);
+      int tw = p.width(F_B8, b);
+      int xm = x;
+      if (xm - tw / 2 < COL_R0) xm = COL_R0 + tw / 2;
+      if (xm + tw / 2 > COL_R1) xm = COL_R1 - tw / 2;
+      p.center(F_B8, xm, HOUR_Y, b);
+    } else {
+      p.g.drawPixel(x, AXIS_Y + 1, BLACK);
     }
-    int cy = BAR_BASE - BAR_MAXH / 2 + 3, cw = p.width(F_B10, "NO RAIN") + 14;
-    p.g.fillRect(COL_R0 + COL_W / 2 - cw / 2, cy - 12, cw, 17, WHITE);
-    p.center(F_B10, COL_R0 + COL_W / 2, cy, "NO RAIN");
-  }
-  for (int i = 0; i < n && !dry; i++) {
-    int v = w.hourly[i].precip;
-    int h = (v * BAR_MAXH + 50) / 100;
-    if (v > 0 && h < 2) h = 2;
-    uint16_t c = v >= RAIN_ALERT_PCT ? p.accent : BLACK;
-    if (h > 0) p.g.fillRect(X(i) - 4, BAR_BASE - h + 1, 9, h, c);
-  }
-  dither::hLine(p.g, COL_R0, BAR_BASE + 2, COL_W, BLACK);
-  for (int i = 0; i < n; i += 3) {
-    snprintf(b, sizeof b, "%02d", (w.hour0 + i) % 24);
-    p.center(F_R8, X(i), HOUR_Y + 1, b);
   }
 }
 
 void drawDays(Painter& p, const WeatherB& w) {
   p.text(F_B8, COL_R0, DAYS_TITLE, "3 DAYS");
+  p.right(F_R8, COL_R1, DAYS_TITLE, "HI / LO \xC2\xB7 RAIN");
   for (int i = 0; i < 3; i++) {
     const Day& d = w.days[i];
-    int cy = DAY_C0 + i * DAY_PITCH + 5;
+    int cy = DAY_C0 + i * DAY_PITCH;
     p.text(F_B12, COL_R0, cy + 5, d.weekday);
-    icon(p.g, 266, cy, 30, d.code, true);
+    icon(p.g, 259, cy, 28, d.code, true);
     char hi[8], lo[8];
     deg(hi, sizeof hi, d.max);
     deg(lo, sizeof lo, d.min);
-    int tx = 292;
+    int tx = 282;
     p.text(F_B10, tx, cy + 4, hi);
     int hw = p.width(F_B10, hi);
-    p.text(F_R10, tx + hw + 4, cy + 4, "/");
-    p.text(F_R10, tx + hw + 14, cy + 4, lo);
+    p.text(F_R10, tx + hw + 2, cy + 4, "/");
+    p.text(F_R10, tx + hw + 9, cy + 4, lo);
     char r[8];
     pct(r, sizeof r, d.precip);
     uint16_t c = d.precip >= RAIN_ALERT_PCT ? p.accent : BLACK;
     p.right(F_B10, COL_R1, cy + 4, r, c);
     drop(p.g, COL_R1 - p.width(F_B10, r) - 9, cy - 1, c);
-    if (i < 2) dither::hLine(p.g, COL_R0, DAY_C0 + i * DAY_PITCH + 25, COL_W, BLACK);
+    if (i < 2) dither::hLine(p.g, COL_R0, cy + DAY_PITCH / 2, COL_W, BLACK);
   }
 }
 
 void drawStatus(Painter& p, const WeatherB& w) {
-  char s[48];
-  if (w.status == WX_NO_LOCATION) snprintf(s, sizeof s, "OFFLINE \xC2\xB7 NO CITY SET");
-  else snprintf(s, sizeof s, "OFFLINE \xC2\xB7 WEATHER %s", w.updated_at);
-  p.text(F_B8, COL_L0, STATUS_BASE, s);
-  connectionOffline(p, COL_L1 - 6, STATUS_BASE - 5);
+  p.text(F_B8, COL_L0, STATUS_BASE, "WEATHER");
+  if (w.status == WX_NO_LOCATION) {
+    p.right(F_B8, COL_L1, STATUS_BASE, "NO CITY SET", p.accent);
+    return;
+  }
+  char date[12], tm[12];
+  splitUpdatedAt(w.updated_at, date, sizeof date, tm, sizeof tm);
+  int rightEdge = COL_L1;
+  if (w.status == WX_STALE) {
+    rightEdge = p.tagRight(COL_L1, STATUS_BASE, "STALE", BLACK) - 5;
+  } else if (w.status == WX_NO_WIFI) {
+    rightEdge = p.tagRight(COL_L1, STATUS_BASE, "NO WIFI", p.accent) - 5;
+  }
+  if (tm[0]) {
+    char s[24];
+    if (w.status == WX_OK) snprintf(s, sizeof s, "UPD %s", tm);
+    else snprintf(s, sizeof s, "%s", tm);
+    p.right(F_R8, rightEdge, STATUS_BASE, s);
+  }
 }
 
 void drawNoLocation(Painter& p) {

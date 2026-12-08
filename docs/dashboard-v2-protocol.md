@@ -58,6 +58,8 @@
 
 每项 `[名称, token 字符串, 占比整数%]`，按 token 降序，占比的分母是该范围的总量。`scope` 跟着 `primary` 走：`TODAY` = 两台电脑今天的模型之和，`TOTAL` = allTime；固件标题只写 `MODELS`，不标范围。名称太长由固件截断加 `~`。
 
+**速率视图（固件 1.8.1+，1.8.2 起行跟随占比）**：`view`（可选）`"speed"` = 面板改显示各模型平均生成速率（tok/s，数据来自 tokscale），标题 `SPEED`，右侧写 `scope`；没有这个字段或其他值 = 占比（上面的格式，行为不变）。此时 `scope` 是统计窗口标签：`TODAY` / `7D` / `MONTH` / `ALL`（没有实时窗口）；`m` 的行和顺序与占比视图完全一致（同样的模型、同样的顺序，最多 5 项），每项 `[名称, 速率字符串, -1]`（如 `["claude-opus-5-5","153",-1]`；该模型没有速率记录时速率字符串是 `"--"`；数字用 `fmt_tps` 格式化：≥100 取整、≥10 一位小数、否则两位）；每行最后一列固件固定画 `tok/s`（1.8.1 画 `t/s`），占比列不用（`-1`）。Token Monitor 没数据时发 `st:"na"` 加 `view:"speed"`，固件显示占位 `--`。旧固件（< 1.8.1）不认 `view`，会忽略它，退化成把速率当 token 数画在占比格式里，不会报错。主机配置：`v2.models_view`（`"share"` 默认 / `"speed"`）、`v2.speed_window`（`"today"` 默认 / `"week"` / `"month"` / `"all"`；`"live"` 不再支持，视为非法回落 `"today"`），均可实时生效、配置文件热重载。
+
 ### `heat`：活动热图 + 趋势（同源同区间）
 
 ```json
@@ -198,10 +200,11 @@ WX {"type":"status","on":true,"place":"上海","lat":31.23,"lon":121.47,"after_m
 {"v":2,"type":"page","p":"auto"}
 ```
 
-- `p`：`auto` / `dash` / `weather` / `todo`。缺 → `ERR missing_field p`；其他值（含大小写不同）→ `ERR bad_field p`。成功回 `OK`。
+- `p`：`auto` / `dash` / `weather` / `todo` / `auto_img`（1.9.0 起）。缺 → `ERR missing_field p`；其他值（含大小写不同）→ `ERR bad_field p`。成功回 `OK`。
 - `auto` = 原来的行为：上位机在线显示仪表盘，离线超过 `after_min` 且天气已配置则显示天气页。
 - `dash` / `weather` / `todo` = 不管上位机在不在线，一直显示该页，直到再发 `auto`。强制页下收到的 `dash` / `quota` / … 照常更新板子里的数据，只是不显示。强制 `dash` / `todo` 时离线天气规则不起作用，也不取天气。
 - 强制 `weather`：板子没有天气数据或数据超过 30 分钟时马上取（需要 WiFi 和地点，即使 `wx_cfg` 的 `on` 是 `false`；上次取失败则等 5 分钟重试间隔）。取不到时画天气页已有的 `STALE` / `NO WIFI` / `NO CITY SET`。第一次切到天气页且还没有数据、又有取数据任务在跑时，板子最多等 30 秒（取完为止）再画，避免先画一屏空占位。等满 30 秒还没取到时先画占位页；1.7.0 起，之后这次取数据成功时板子会像 `refresh_now` 那样绕过一次 180 秒间隔，马上把真实数据画出来（只有"占位页刚画出、数据随后到达"这一种情况，后续的 30 分钟刷新不绕过）。
+- `auto_img`（1.9.0）：在线时显示最近收到的整图（和 `todo` 同一个图片槽位，画布 / 仪表盘整图都走它），离线规则和 `auto` 完全相同（`wx_cfg` 的开关 / `after_min`）：离线够久切天气页，恢复在线回到整图。该模式下 `dash` / `quota` / `models` / `heat` 等数据消息照常更新板子里的数据并算作「在线」心跳，但不会引起重画；只有图片变化（crc 不同）和天气页切换才触发刷新，节奏仍受刷新调度（最小间隔 / 180 秒规则）约束。`img_*` 不算心跳，所以主机在该模式下仍要按周期发数据消息。没收到过图片时显示和强制 `todo` 一样的空状态页。仪表盘由上位机渲染，改显示不用再刷固件。
 - 强制 `todo`：没有收到过待办图片时画空状态页：`TODO` 标题 + `NO TODOS` / `Add them in the PC app`。
 - 保存在 NVS 命名空间 `page`（键 `p`，一个字节），重启后保持；值没变不重复写。`reset_settings` / 长按 BOOT 恢复出厂会清回 `auto`（同时清掉已存的待办图片）。写 NVS 失败回 `ERR nvs_write`。
 - 切页本身只改板子内部状态；屏幕什么时候重画由刷新调度决定（见 `refresh_now`）。主机的手动操作应在 `page` 之后紧接着发 `refresh_now`；板子不会因为 `page` 自动绕过 180 秒。
@@ -218,8 +221,8 @@ WX {"type":"status","on":true,"place":"上海","lat":31.23,"lon":121.47,"after_m
 PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
 ```
 
-- `p`：当前设置（`auto` / `dash` / `weather` / `todo`）。
-- `shown`：板子内部**将要**显示的页（`dash` / `weather` / `todo`）：`auto` 下就是离线规则的结果。它是内部状态，不是屏幕上已经画出来的页：刷新还没轮到（180 秒规则）时屏幕可能还是上一页。
+- `p`：当前设置（`auto` / `dash` / `weather` / `todo` / `auto_img`）。
+- `shown`：板子内部**将要**显示的页（`dash` / `weather` / `todo`）：`auto` 下就是离线规则的结果（`auto_img` 下是 `weather` 或 `todo`）。它是内部状态，不是屏幕上已经画出来的页：刷新还没轮到（180 秒规则）时屏幕可能还是上一页。
 - `todo_crc`：板子里存着的待办图片的压缩数据 crc32（无符号整数，和 `img_begin` 的 `crc` 同一个值）；没有图片为 `null`。主机可以用它判断要不要重推。
 - `wx_status` 不变（它的 `mode` 仍只有 `dash` / `weather`，反映离线天气规则；强制页以 `page_status` 为准）。
 
@@ -251,7 +254,7 @@ PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
   - `r >= 3`：写 `257-r` 和该字节，`i += r`；
   - 否则写字面量：从 `j = i` 起向后扩展，直到到达 128 字节、数据结束，或者 `j > i` 且从 `j` 起有 **3 个以上**连续相同字节（同样不限长度地数）为止；写 `j-i-1` 和这些字节，`i = j`。
   长度恰为 2 的相同字节只算字面量（不单独成 run）；超过 128 的 run 先写 128 再对剩余部分重新判断。
-- 压缩后载荷最大 `12288` 字节（`IMG_MAX_COMPRESSED`）。文字页通常几 KB；噪点类图像压不下来（最坏每 128 字节多 1 个字节），超限的在 `img_begin` 回 `ERR too_big`。
+- 压缩后载荷最大 `32768` 字节（`IMG_MAX_COMPRESSED`，32 KB；老固件 1.6/1.7 为 `12288` 字节）。400×300 双平面在最坏情况（全屏高熵三色抖动图像，PackBits 每 128 字节最多多 1 个控制字节）下最大为 `2 × (15000 + 118) = 30236` 字节，因此任意全屏三色抖动照片与自定义 Studio 画面均可无损装下；超过 32768 字节在 `img_begin` 回 `ERR too_big`。
 
 **传输**（每行 ≤ 1024 字节，每条回 `OK` 或 `ERR <原因>`；三条都可以走 USB 或 TCP）：
 
@@ -261,8 +264,8 @@ PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
 {"v":2,"type":"img_end","id":"todo"}
 ```
 
-- `id` 目前只有 `"todo"`（缺 → `ERR missing_field id`，其他 → `ERR bad_field id`）。
-- `size`：压缩载荷总字节数，1..12288 的整数（0 / 非整数 → `ERR bad_field size`，超过 → `ERR too_big`）。`crc`：整个压缩载荷的 crc32（zlib / PNG 的那一种：多项式 `0xEDB88320`，初值和结尾异或 `0xFFFFFFFF`；测试向量 `"123456789"` → `0xCBF43926` = 3421780262），0..4294967295 的整数。
+- `id`：接受 `"todo"` 或其别名 `"canvas"`（两者写入同一个自定义位图页槽位；缺 → `ERR missing_field id`，其他 → `ERR bad_field id`）。
+- `size`：压缩载荷总字节数，1..32768 的整数（0 / 非整数 → `ERR bad_field size`，超过 → `ERR too_big`）。`crc`：整个压缩载荷的 crc32（zlib / PNG 的那一种：多项式 `0xEDB88320`，初值和结尾异或 `0xFFFFFFFF`；测试向量 `"123456789"` → `0xCBF43926` = 3421780262），0..4294967295 的整数。
 - `img_begin` 开始一次传输，**同时丢弃**还没完成的上一次传输；板子为它分配 `size` 字节暂存（堆不够回 `ERR low_mem`）。已存的好图片此时不动。
 - `img_chunk`：`off` = 这一块在载荷里的字节偏移，`d` = 该块字节的标准 base64（RFC 4648，字母表 `A-Za-z0-9+/`，**必须带 `=` 补齐**，不能有空白、换行）。解码后 1..720 字节；一整行不能超过 1024 字节，所以主机每块取 **≤ 600 字节**（编码后 ≤ 800 字符）。回复：
   - 块必须按顺序（`off` 等于已收到的字节数）→ `OK`；
@@ -274,7 +277,7 @@ PAGE {"type":"status","p":"auto","shown":"dash","todo_crc":null}
 - **超时**：一次未完成的传输，20 秒没有收到新的（被接受的）`img_chunk` 就被丢弃，板子发一行 `DIAG img timeout`（不发 `ERR`，免得和命令回复错位）；之后再来的块回 `ERR no_transfer`。
 - 推送成功后，主机一般接着发 `page`（`todo`）和 `refresh_now`。板子不会因为 `img_end` 自动绕过 180 秒；待办页显示着时，新图片（crc 不同）让页面内容变化，和其他变化一样走 180 秒规则。`img_end` 收到的图片 crc 和已存的一样时，页面内容没变，不会自己重画（要重画请 `refresh_now`）。1.7.0 起，大小和 crc 都和已存图片相同的 `img_end` 直接回 `OK`，不再擦写闪存（上位机重连后重新推同一张图是常态）。
 
-**保存**：压缩载荷连同 16 字节头（魔数、长度、crc32）存在默认分区表里本来没人用的 `spiffs` 数据分区（0x290000，1.4 MB，直接用 `esp_partition` 读写，不挂文件系统），先擦 16 KB 再写数据最后写头，所以写到一半断电只会变成"没有图片"。NVS 分区只有 20 KB，已经放了仪表盘快照，放不下 12 KB 的块。开机读头并校验 crc，通过才算有图片。显示时板子把压缩数据读进临时堆缓冲（`size` 字节）解码到屏幕缓冲，再释放；没有额外的 30 KB 图像缓冲。没有 `spiffs` 分区（自定义分区表去掉了它）时无处保存，`img_end` 回 `ERR flash_write`。
+**保存**：压缩载荷连同 16 字节头（魔数 `"TOD1"`、长度、crc32）存在默认分区表里本来没人用的 `spiffs` 数据分区（0x290000，1.4 MB，直接用 `esp_partition` 读写，不挂文件系统），占用前 **36 KB**（`36864` 字节 = 9 个 4096 字节扇区：16 字节头 + 最多 32768 字节载荷）。写入顺序保持掉电安全：先擦 36 KB（9 扇区）→ 再写载荷 → 最后写 16 字节头，所以写到一半断电只会变成"没有图片"，且完全兼容旧版已保存的头。NVS 分区只有 20 KB，已经放了仪表盘快照，放不下图像载荷。开机流式校验头与 crc（不额外占 32 KB 堆），通过才算有图片。显示时板子把压缩数据读进临时堆缓冲（`size` 字节）解码到屏幕缓冲，再释放；没有额外的 30 KB 图像缓冲。没有 `spiffs` 分区（自定义分区表去掉了它）时无处保存，`img_end` 回 `ERR flash_write`。
 
 **共享测试数据**：[`docs/todo-image-fixtures.json`](todo-image-fixtures.json)，主机编码器和固件解码器测试都读它：`crc32_vectors`（crc32 向量）、`rle_cases`（原始字节 ↔ 规范编码，两个方向都要对）、`rle_decode_only`（合法但非规范的流，只测解码）、`rle_invalid`（必须拒绝）、`frames`（整页：`black` / `red` 用 `"十六进制字节*次数"` 的序列描述 15000 字节平面，附 `payload_hex`、`payload_size`、`payload_crc32` 和按 `chunk_size` 切好的完整传输行 `lines`）。主机编码器要对 `rle_cases` 和每个 `frames` 项产生**逐字节相同**的载荷；固件测试（`firmware/test/native/test_img.cpp`）解码并重组这些行。
 

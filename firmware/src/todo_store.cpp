@@ -13,6 +13,8 @@ namespace todostore {
 static const uint32_t MAGIC = 0x31444F54;  // "TOD1"
 static const uint32_t HDR = 16, SECTOR = 4096;
 static const uint32_t REGION = ((HDR + IMG_MAX_COMPRESSED + SECTOR - 1) / SECTOR) * SECTOR;
+static_assert(REGION == 36864UL, "todo_store region must be 9 x 4096-byte sectors (36864 bytes)");
+static_assert(REGION % SECTOR == 0 && REGION >= HDR + IMG_MAX_COMPRESSED, "invalid todo_store region");
 static uint32_t curSize = 0, curCrc = 0;
 static bool valid = false;
 
@@ -35,11 +37,25 @@ static bool readVerified(uint8_t* out, uint32_t cap, uint32_t& n, uint32_t& c) {
 
 void begin() {
   valid = false;
-  uint8_t* tmp = (uint8_t*)malloc(IMG_MAX_COMPRESSED);
-  if (!tmp) return;
-  valid = readVerified(tmp, IMG_MAX_COMPRESSED, curSize, curCrc);
-  free(tmp);
-  if (!valid) curSize = curCrc = 0;
+  curSize = curCrc = 0;
+  const esp_partition_t* p = part();
+  uint32_t h[4];
+  if (!p || esp_partition_read(p, 0, h, sizeof(h)) != ESP_OK) return;
+  if (h[0] != MAGIC || h[1] == 0 || h[1] > IMG_MAX_COMPRESSED) return;
+  // Verify stored payload incrementally so boot never needs a 32 KB scratch heap allocation.
+  uint8_t chunk[512];
+  uint32_t crc = 0, off = 0;
+  while (off < h[1]) {
+    uint32_t take = h[1] - off;
+    if (take > sizeof(chunk)) take = sizeof(chunk);
+    if (esp_partition_read(p, HDR + off, chunk, take) != ESP_OK) return;
+    crc = imgrx::crc32(chunk, take, crc);
+    off += take;
+  }
+  if (crc != h[2]) return;
+  valid = true;
+  curSize = h[1];
+  curCrc = h[2];
 }
 
 bool has() { return valid; }

@@ -25,7 +25,662 @@
     "heat_rows": 7,
     "heat_weeks": 10,
     "calendar": false,
+    "models_view": "share",
+    "speed_window": "today",
     "refresh_min": 3,
-    "weather": {"on": false, "place": "上海", "lat": 31.23, "lon": 121.47, "after_min": 10}
+    "quota_providers": null,
+    "dash_layout": null,
+    "weather": {
+      "on": false,
+      "place": "上海",
+      "lat": 31.23,
+      "lon": 121.47,
+      "after_min": 10
+    },
+    "studio": {
+      "enabled": false,
+      "active_preset": "classic_dash",
+      "grid_snap": 10,
+      "refresh_min": null,
+      "layouts": {
+        "classic_dash": {
+          "name": "经典仪表盘（原生可拆改）",
+          "widgets": [
+            {
+              "id": "cd_tokens",
+              "type": "token_stats",
+              "variant": "classic_dash",
+              "x": 31,
+              "y": 21,
+              "w": 200,
+              "h": 74,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cd_quota",
+              "type": "quota_ring",
+              "variant": "classic_bars",
+              "x": 0,
+              "y": 74,
+              "w": 179,
+              "h": 177,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cd_status",
+              "type": "clock_status",
+              "variant": "classic_status",
+              "x": 0,
+              "y": 272,
+              "w": 200,
+              "h": 28,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true
+              }
+            },
+            {
+              "id": "cd_heat",
+              "type": "activity_cal",
+              "variant": "heatmap",
+              "x": 200,
+              "y": 0,
+              "w": 200,
+              "h": 154,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cd_trend",
+              "type": "chart_panel",
+              "variant": "classic_trend",
+              "x": 200,
+              "y": 154,
+              "w": 200,
+              "h": 74,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cd_models",
+              "type": "token_stats",
+              "variant": "models_bar",
+              "x": 200,
+              "y": 228,
+              "w": 200,
+              "h": 72,
+              "visible": true,
+              "props": {
+                "border_style": "none"
+              }
+            },
+            {
+              "id": "quota_ring_1",
+              "type": "quota_ring",
+              "variant": "single_ring",
+              "x": 90,
+              "y": 90,
+              "w": 140,
+              "h": 130,
+              "visible": true,
+              "props": {
+                "border_style": "rounded",
+                "header_style": "minimal",
+                "bg_style": "white",
+                "padding": 5,
+                "accent": "auto",
+                "title_override": "",
+                "provider": "auto",
+                "thickness": 10,
+                "warn_pct": 15,
+                "show_frame": true,
+                "field": "quota.Claude.5h_left"
+              }
+            }
+          ]
+        },
+        "ring_dash": {
+          "name": "环形额度仪表盘",
+          "widgets": [
+            {
+              "id": "rd_ring",
+              "type": "quota_ring",
+              "variant": "dual_ring",
+              "x": 0,
+              "y": 0,
+              "w": 200,
+              "h": 164,
+              "visible": true,
+              "props": {
+                "provider": "auto",
+                "thickness": 11,
+                "warn_pct": 15,
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "rd_tokens",
+              "type": "token_stats",
+              "variant": "classic_dash",
+              "x": 0,
+              "y": 164,
+              "w": 200,
+              "h": 108,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "rd_wx",
+              "type": "weather_card",
+              "variant": "compact",
+              "x": 200,
+              "y": 0,
+              "w": 200,
+              "h": 96,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "rd_todo",
+              "type": "todo_list",
+              "variant": "checklist",
+              "x": 200,
+              "y": 96,
+              "w": 200,
+              "h": 176,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true,
+                "max_items": 5
+              }
+            },
+            {
+              "id": "rd_status",
+              "type": "clock_status",
+              "variant": "classic_status",
+              "x": 0,
+              "y": 272,
+              "w": 400,
+              "h": 28,
+              "visible": true,
+              "props": {
+                "border_style": "none"
+              }
+            }
+          ]
+        },
+        "classic_weather_todo": {
+          "name": "气象降雨与待办副屏",
+          "widgets": [
+            {
+              "id": "wt_now",
+              "type": "weather_card",
+              "variant": "classic_now",
+              "x": 0,
+              "y": 0,
+              "w": 200,
+              "h": 272,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "wt_status",
+              "type": "clock_status",
+              "variant": "classic_status",
+              "x": 0,
+              "y": 272,
+              "w": 200,
+              "h": 28,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true
+              }
+            },
+            {
+              "id": "wt_next12",
+              "type": "chart_panel",
+              "variant": "next_12h",
+              "x": 200,
+              "y": 0,
+              "w": 200,
+              "h": 136,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "wt_todo",
+              "type": "todo_list",
+              "variant": "checklist",
+              "x": 200,
+              "y": 136,
+              "w": 200,
+              "h": 164,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "max_items": 5
+              }
+            }
+          ]
+        },
+        "photo_desk": {
+          "name": "微雪三色相框 + 侧边看板",
+          "widgets": [
+            {
+              "id": "pd_img",
+              "type": "image_box",
+              "variant": "framed",
+              "x": 0,
+              "y": 0,
+              "w": 184,
+              "h": 272,
+              "visible": true,
+              "props": {
+                "image_path": "",
+                "algorithm": "waveshare",
+                "fit": "cover",
+                "allow_red": true,
+                "border_style": "solid_1px"
+              }
+            },
+            {
+              "id": "pd_quota",
+              "type": "quota_ring",
+              "variant": "single_ring",
+              "x": 184,
+              "y": 0,
+              "w": 216,
+              "h": 124,
+              "visible": true,
+              "props": {
+                "provider": "auto",
+                "thickness": 10,
+                "warn_pct": 15,
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "pd_todo",
+              "type": "todo_list",
+              "variant": "checklist",
+              "x": 184,
+              "y": 124,
+              "w": 216,
+              "h": 148,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true,
+                "max_items": 4
+              }
+            },
+            {
+              "id": "pd_status",
+              "type": "clock_status",
+              "variant": "classic_status",
+              "x": 0,
+              "y": 272,
+              "w": 400,
+              "h": 28,
+              "visible": true,
+              "props": {
+                "border_style": "none"
+              }
+            }
+          ]
+        },
+        "harness_studio": {
+          "name": "全 Harness 额度总览",
+          "widgets": [
+            {
+              "id": "hs_claude",
+              "type": "harness_quota",
+              "variant": "ring_dial",
+              "x": 0,
+              "y": 0,
+              "w": 200,
+              "h": 152,
+              "visible": true,
+              "props": {
+                "harness": "claude",
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "hs_codex",
+              "type": "harness_quota",
+              "variant": "ring_dial",
+              "x": 200,
+              "y": 0,
+              "w": 200,
+              "h": 152,
+              "visible": true,
+              "props": {
+                "harness": "codex",
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "hs_agy",
+              "type": "harness_quota",
+              "variant": "classic_bars",
+              "x": 0,
+              "y": 152,
+              "w": 200,
+              "h": 120,
+              "visible": true,
+              "props": {
+                "harness": "antigravity",
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "hs_oc",
+              "type": "harness_quota",
+              "variant": "classic_bars",
+              "x": 200,
+              "y": 152,
+              "w": 200,
+              "h": 120,
+              "visible": true,
+              "props": {
+                "harness": "opencode",
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "hs_status",
+              "type": "clock_status",
+              "variant": "classic_status",
+              "x": 0,
+              "y": 272,
+              "w": 400,
+              "h": 28,
+              "visible": true,
+              "props": {
+                "border_style": "none"
+              }
+            }
+          ]
+        },
+        "agent_insights": {
+          "name": "编码效率与配速看板",
+          "widgets": [
+            {
+              "id": "ai_tps",
+              "type": "throughput_meter",
+              "variant": "speedo_arc",
+              "x": 0,
+              "y": 0,
+              "w": 200,
+              "h": 116,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "ai_roi",
+              "type": "cache_roi",
+              "variant": "roi_badge",
+              "x": 200,
+              "y": 0,
+              "w": 200,
+              "h": 116,
+              "visible": true,
+              "props": {
+                "sub_fee_usd": 20.0,
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "ai_pace",
+              "type": "quota_pace",
+              "variant": "pace_gauge",
+              "x": 0,
+              "y": 116,
+              "w": 200,
+              "h": 84,
+              "visible": true,
+              "props": {
+                "harness": "auto_worst",
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "ai_cache",
+              "type": "cache_roi",
+              "variant": "cache_ring",
+              "x": 200,
+              "y": 116,
+              "w": 200,
+              "h": 84,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "ai_race",
+              "type": "throughput_meter",
+              "variant": "model_race",
+              "x": 0,
+              "y": 200,
+              "w": 200,
+              "h": 100,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true
+              }
+            },
+            {
+              "id": "ai_hw",
+              "type": "life_matrix",
+              "variant": "pc_hw",
+              "x": 200,
+              "y": 200,
+              "w": 200,
+              "h": 100,
+              "visible": true,
+              "props": {
+                "border_style": "none"
+              }
+            }
+          ]
+        },
+        "calm_bento": {
+          "name": "极简慢生活（太阳弧+月历）",
+          "widgets": [
+            {
+              "id": "cb_sun",
+              "type": "weather_card",
+              "variant": "sun_arc",
+              "x": 0,
+              "y": 0,
+              "w": 200,
+              "h": 116,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cb_dots",
+              "type": "life_matrix",
+              "variant": "day_dots",
+              "x": 0,
+              "y": 116,
+              "w": 200,
+              "h": 84,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true,
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cb_streak",
+              "type": "life_matrix",
+              "variant": "coding_streak",
+              "x": 0,
+              "y": 200,
+              "w": 200,
+              "h": 100,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_right": true
+              }
+            },
+            {
+              "id": "cb_cal",
+              "type": "activity_cal",
+              "variant": "calendar",
+              "x": 200,
+              "y": 0,
+              "w": 200,
+              "h": 164,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "sep_bottom": true
+              }
+            },
+            {
+              "id": "cb_todo",
+              "type": "todo_list",
+              "variant": "checklist",
+              "x": 200,
+              "y": 164,
+              "w": 200,
+              "h": 136,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "max_items": 4
+              }
+            }
+          ]
+        },
+        "full_gallery": {
+          "name": "全屏三色抖动壁纸",
+          "widgets": [
+            {
+              "id": "gallery_bg",
+              "type": "image_box",
+              "variant": "borderless",
+              "x": 0,
+              "y": 0,
+              "w": 400,
+              "h": 300,
+              "visible": true,
+              "props": {
+                "image_path": "",
+                "algorithm": "waveshare",
+                "fit": "cover",
+                "allow_red": true
+              }
+            },
+            {
+              "id": "hud_rain",
+              "type": "free_composer",
+              "variant": "pill_strip",
+              "x": 10,
+              "y": 10,
+              "w": 210,
+              "h": 34,
+              "visible": true,
+              "props": {
+                "border_style": "none",
+                "header_style": "none",
+                "bg_style": "transparent",
+                "padding": 2,
+                "slots": [
+                  {
+                    "field": "wx.rain_eta",
+                    "style": "badge",
+                    "label": "",
+                    "accent": "auto"
+                  },
+                  {
+                    "field": "wx.temp",
+                    "style": "badge",
+                    "label": "",
+                    "accent": "auto"
+                  }
+                ]
+              }
+            },
+            {
+              "id": "clock_pill",
+              "type": "clock_status",
+              "variant": "date_status",
+              "x": 218,
+              "y": 260,
+              "w": 172,
+              "h": 30,
+              "visible": true,
+              "props": {
+                "border_style": "solid_1px",
+                "bg_style": "white"
+              }
+            }
+          ]
+        }
+      },
+      "custom_cards": []
+    }
   }
 }

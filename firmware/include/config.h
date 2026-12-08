@@ -171,4 +171,9 @@ static_assert(EPD_TRI_PROFILE >= 0 && EPD_TRI_PROFILE <= 3, "EPD_TRI_PROFILE mus
 //   1.7.0  robustness: display fault -> sleep commands + auto reboot (max 3 in a row), TCP replies in one write +
 //          keepalive, a running upgrade / image transfer keeps its connection, weather fetch watchdog + bounded
 //          body, weather config in one NVS blob, unchanged TODO image not rewritten, OTA confirm retried
-#define FW_VERSION "1.7.1"
+//   1.8.0  32 KB studio canvas protocol, dual-column micro-bar dashboard_v2 with overlap protection, updated weather_page_b
+//   1.8.1  MODELS panel can show per-model generation speed (models view:"speed", titled SPEED)
+//   1.8.2  speed view of the MODELS panel: rows follow the share view, last column reads "tok/s", no LIVE window
+//   1.9.0  page "auto_img": host-rendered full image while online (offline rules -> weather page as in auto), the
+//          dashboard is drawn by the PC; v2 data messages still count as heartbeat but never repaint in this mode
+#define FW_VERSION "1.9.0"

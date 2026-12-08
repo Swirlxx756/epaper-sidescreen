@@ -9,15 +9,18 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_dashboard_v2 / test_wifi
 import dashboard_v2 as dv
 import epaper_host as host
 import gui
+import model_speed
+import tm_source
 import weather
 from test_dashboard_v2 import NOW, FakeMouse, FakeTm, V2Serial, reading, snapshot
 from test_wifi import FAULT_LINES, FW_LINE, OTA_TOKEN, REFRESH_LINE, SECRET, FakeBoard, WifiSerial, fw_image
@@ -386,6 +389,17 @@ class PreviewHelperTests(unittest.TestCase):
         self.assertEqual(partial, host.encode(self.msgs["dash"]) + host.encode(self.msgs["heat"]))
         self.assertEqual(gui.preview_input({}), b"")
 
+    def test_paper_tint_matches_canvas_beige(self):
+        from PIL import Image
+        img = Image.new("RGB", (3, 1))
+        img.putpixel((0, 0), (255, 255, 255))     # 固件预览的纸白
+        img.putpixel((1, 0), (0, 0, 0))           # 黑墨
+        img.putpixel((2, 0), (200, 20, 20))       # 红墨
+        out = gui.tint_preview_paper(img)
+        self.assertEqual(out.getpixel((0, 0)), (246, 245, 240))
+        self.assertEqual(out.getpixel((1, 0)), (0, 0, 0))
+        self.assertEqual(out.getpixel((2, 0)), (200, 20, 20))
+
     def test_too_long_message_is_skipped_like_the_pusher(self):
         huge = {"v": 2, "type": "models", "m": [["x" * 2000, "1M", 1]]}
         self.assertEqual(gui.preview_input({"models": huge, "dash": self.msgs["dash"]}),
@@ -513,10 +527,11 @@ class RealRendererTests(unittest.TestCase):
         if not preview_exe.is_file():
             self.skipTest("preview.exe 没编译")
         import subprocess
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory(dir=self.exe.parent) as d:
             lines = Path(d) / "gui_lines.txt"
             lines.write_bytes(gui.preview_input(self.msgs))
-            subprocess.run([str(preview_exe), d, "1", str(lines)], capture_output=True, timeout=60,
+            rel_d = Path(d).relative_to(gui.FIRMWARE_DIR).as_posix()
+            subprocess.run([str(preview_exe), rel_d, "1", str(lines)], capture_output=True, timeout=60,
                            cwd=str(gui.FIRMWARE_DIR))
             want = (Path(d) / "gui_lines.ppm").read_bytes()
         ppm, _ = gui.render_preview([str(self.exe)], gui.preview_input(self.msgs), True, RENDER_WAIT_S)
@@ -575,7 +590,8 @@ class WorkerWifiTests(unittest.TestCase):
         res, _ = self.cmd_event("scan")
         self.assertTrue(res["ok"])
         self.assertEqual([x["ssid"] for x in res["scan"]], ["Home-2.4G", "Cafe"])
-        self.assertEqual(self.ser.writes[n]["type"], "wifi_scan")
+        scans = [m for m in self.ser.writes[n:] if m.get("type") == "wifi_scan"]
+        self.assertEqual(len(scans), 1)          # 后台自动整图推送可能插在中间，但扫描命令只发一次
         self.w.request_reset()
         self.assertTrue(wait_for(lambda: len([m for m in self.ser.writes[n:] if m.get("type") in dv.KINDS]) >= 5))
 
@@ -764,8 +780,8 @@ class FakeWorker:
     def request_command(self, tag, msg, timeout=5.0):
         self.commands.append((tag, msg, timeout))
 
-    def request_options(self, **_o):
-        pass
+    def request_options(self, **opts):
+        self.option_updates = getattr(self, "option_updates", []) + [opts]
 
     def request_reset(self):
         self.resets = getattr(self, "resets", 0) + 1
@@ -775,6 +791,12 @@ class FakeWorker:
 
     def request_weather(self, opts):
         self.weather = getattr(self, "weather", []) + [opts]
+
+    def request_studio(self, **kw):
+        self.studio_updates = getattr(self, "studio_updates", []) + [kw]
+
+    def request_dash_layout(self, layout_id):
+        self.dash_layout_updates = getattr(self, "dash_layout_updates", []) + [layout_id]
 
 
 BOARD = {"name": "epaper-sidescreen", "id": "a1b2c3", "ip": "192.168.1.50", "port": 7330, "fw": "1.3.0", "busy": False}
@@ -790,6 +812,22 @@ class AppTestBase(unittest.TestCase):
         except Exception as e:  # noqa: BLE001 - 没有显示环境时跳过
             self.skipTest(f"tkinter 不可用：{e}")
         self.root.withdraw()
+        # 程序里开的 Toplevel（画布独立窗口等）也不在用户屏幕上出现：移到屏幕外、透明、不进任务栏
+        orig_init = tkinter.Toplevel.__init__
+
+        def hidden_init(top, *a, **kw):
+            orig_init(top, *a, **kw)
+            try:
+                top.overrideredirect(True)
+                top.attributes("-alpha", 0.0)
+                if sys.platform == "win32":
+                    top.attributes("-toolwindow", True)
+                top.geometry("+-32000+-32000")
+            except tkinter.TclError:
+                pass
+
+        tkinter.Toplevel.__init__ = hidden_init
+        self.addCleanup(setattr, tkinter.Toplevel, "__init__", orig_init)
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = Path(self.dir.name) / "config.json"
@@ -1144,6 +1182,29 @@ class AppTests(AppTestBase):
         app.open_wifi_dialog()
         self.assertIsNone(app.wifi_dialog)
 
+    def test_dialog_opens_over_paired_wifi_and_attaches_token(self):
+        app = self.make(transport="wifi", wifi_addr="192.168.1.50", ota_token="tok-1234")
+        app.toggle_connection()
+        self.feed(("link", "tcp", "v2"))
+        self.assertEqual(str(app.wifi_btn.cget("state")), "normal")
+        self.assertEqual(str(app.settings_wifi_btn.cget("state")), "normal")
+        app.settings_wifi_btn.invoke()
+        self.root.update()
+        self.assertIsNotNone(app.wifi_dialog)
+        dlg = app.wifi_dialog
+        worker = FakeWorker.instances[0]
+        dlg.scan()
+        self.assertEqual(worker.commands[-1][:2], ("scan", {"v": 2, "type": "wifi_scan", "token": "tok-1234"}))
+        self.feed(("cmd", "scan", {"ok": True, "err": "", "status": None, "scan": []}))
+        dlg.ssid_var.set("Office-2.4G")
+        dlg.pass_var.set(SECRET)
+        dlg.write()
+        self.assertEqual(worker.commands[-1][:2],
+                         ("set", {"v": 2, "type": "wifi_set", "ssid": "Office-2.4G", "pass": SECRET, "token": "tok-1234"}))
+        self.feed(("cmd", "set", {"ok": True, "err": "", "status": None, "scan": None}))
+        self.assertIn("搜索", dlg.hint_var.get())
+        dlg.close()
+
     def test_dialog_scan_lists_networks_and_selection_fills_ssid(self):
         app, dlg, worker = self.open_dialog()
         dlg.scan()
@@ -1378,12 +1439,121 @@ class AppPreviewTests(AppTestBase):
         self.assertTrue(self.pump(lambda: app.preview_ppm is not None, RENDER_WAIT_S))
         self.assertEqual((app._preview_img.width(), app._preview_img.height()), (800, 600))
 
+    def test_fit_preview_size_keeps_4_by_3_and_minimum(self):
+        self.assertEqual(gui.fit_preview_size(900, 660), (880, 660))
+        self.assertEqual(gui.fit_preview_size(800, 700), (800, 600))
+        self.assertEqual(gui.fit_preview_size(1200, 900), (1200, 900))
+        self.assertEqual(gui.fit_preview_size(200, 150), (400, 300))
+
+    def test_preview_scales_up_when_window_is_visible_and_resized(self):
+        app = self.make(renderer=fake_render_cmd(self.record))
+        self.push_all()
+        self.assertTrue(self.pump(lambda: app.preview_ppm is not None, RENDER_WAIT_S))
+        self.root.deiconify()
+        self.root.geometry("1440x900")
+        self.assertTrue(self.pump(lambda: app._preview_img.width() > 800, 2.0))
+        w, h = app._preview_img.width(), app._preview_img.height()
+        self.assertGreater(w, 800)
+        self.assertAlmostEqual(w / h, 4 / 3, delta=0.02)
+
     def test_summary_tab_marks_headings(self):
         app = self.make()
         self.push_all()
+        lines = gui.format_summary(app.msgs, app._summary_extras())
+        want = [ln for ln in lines if ln.startswith("【")]
         heads = app.summary.tag_ranges("h")
-        self.assertEqual(len(heads), 2 * 5)
+        self.assertEqual(len(heads), 2 * len(want))                 # 每个分区标题一段 tag
         self.assertEqual(app.summary.get(heads[0], heads[1]), "【Token】")
+        text = app.summary.get("1.0", "end")
+        for name in ("【Token】", "【鼠标】", "【额度】", "【活动】"):
+            self.assertIn(name, text)
+        self.assertGreaterEqual(len(want), 5)                       # extras 补出了更多分区
+        app._last_snap = fresh_snapshot()
+        app._render_summary_text()
+        app.data_tabs.select(app.summary_tab)                      # 表格只在数据明细可见时构建
+        app._render_detail_now()
+        self.assertTrue(app.detail_canvas.find_withtag("card"))     # 表格自绘在 Canvas 上
+        self.assertFalse(app.detail_canvas.winfo_children())        # 不再嵌子控件
+        self.assertFalse(app.detail_view.update(app._detail_sections))   # 数据没变：不重绘
+
+    def _detail_app(self, snap):
+        app = self.make()
+        self.root.geometry("1200x800+-32000+-32000")
+        self.root.deiconify()                                         # 可见性逻辑要求窗口真的映射
+        app._last_snap = snap
+        app.data_tabs.select(app.summary_tab)
+        app._render_summary_text()
+        app._render_detail_now()
+        self.pump(timeout=0.3)
+        return app
+
+    def test_detail_shown_fields_trigger_refresh_only_when_visible(self):
+        snap = fresh_snapshot()
+        snap.daily_totals = [{"date": "2026-12-03", "tokens": 300, "cost": 1.5, "active_ms": 600_000}]
+        app = self._detail_app(snap)
+
+        def daily_row():
+            sec = next(s for s in app._detail_sections if s["title"] == "每日活动")
+            return sec["rows"][-1]
+
+        self.assertEqual(daily_row()[3], "10m 00s")
+        snap.daily_totals[0]["active_ms"] = 1_200_000                 # 只改活跃时长（旧 key 漏掉的字段）
+        app._render_summary_text()
+        self.assertTrue(self.pump(lambda: app._detail_sections is not None and daily_row()[3] == "20m 00s", 2.0))
+        calls = []
+        orig = gui.detail_tables.build_sections
+        gui.detail_tables.build_sections = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]
+        self.addCleanup(setattr, gui.detail_tables, "build_sections", orig)
+        app.data_tabs.select(app.preview_tab)                         # 页面不可见：只标脏，不构建
+        app._render_summary_text()
+        self.pump(timeout=0.4)
+        self.assertEqual(calls, [])
+        app.data_tabs.select(app.summary_tab)
+        self.assertTrue(self.pump(lambda: calls, 2.0))
+
+    def test_detail_view_pauses_while_hidden(self):
+        app = self._detail_app(fresh_snapshot())
+        v = app.detail_view
+        app.data_tabs.select(app.preview_tab)
+        self.pump(timeout=0.2)
+        self.assertTrue(v._paused)
+        self.assertIsNone(v._pending_job)
+        card = next(iter(v.cards.values()))
+        v.canvas.delete(card.tag)
+        card.items.clear()
+        card.pending = True                                           # 模拟一张没画完的离屏卡片
+        v._schedule_pending()
+        self.assertIsNone(v._pending_job)                             # 隐藏时不空转
+        v._on_configure(None)
+        self.assertIsNone(v._resize_job)
+        self.assertTrue(v._need_relayout)
+        app.data_tabs.select(app.summary_tab)
+        self.assertTrue(self.pump(lambda: not card.pending, 2.0))      # 回到页面继续补画
+        self.assertFalse(v._paused)
+        self.assertTrue(v.canvas.find_withtag(card.tag))
+
+    def test_detail_hover_hidden_on_tab_switch_and_jobs_cancelled_on_close(self):
+        app = self._detail_app(fresh_snapshot())
+        v = app.detail_view
+        card = next(iter(v.cards.values()))
+        lay = card.layout
+        x = int(card.x + v.m.card_pad + 5)
+        y = int(card.y + lay.rows_top + v.m.row_h / 2)
+        v._pointer = (x, y)
+        v._hover_at(x, y)
+        self.assertIsNotNone(v._hover_key)
+        self.assertEqual(v.canvas.itemcget(v.tip_bg, "state"), "normal")
+        app.data_tabs.select(app.preview_tab)
+        self.pump(timeout=0.2)
+        self.assertIsNone(v._hover_key)
+        self.assertEqual(v.canvas.itemcget(v.tip_bg, "state"), "hidden")
+        app.data_tabs.select(app.summary_tab)
+        self.pump(timeout=0.2)
+        v._on_configure(None)                                         # 留一个待执行的重排定时器
+        self.assertIsNotNone(v._resize_job)
+        self.closed = True
+        app.on_close()
+        self.assertEqual((v._resize_job, v._settle_job, v._pending_job), (None, None, None))
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -1821,24 +1991,124 @@ class AppLayoutTests(AppTestBase):
     def test_two_columns_and_fits_default_window(self):
         app = self.make()
         self.root.update_idletasks()
-        self.assertEqual(int(app.left_canvas.master.grid_info()["column"]), 0)            # 左列（可滚动）
-        for w in (app.conn_btn, app.page_radios[0], app.todo_tree, app.refresh_box, app.wx_city_entry):
-            self.assertTrue(str(w).startswith(str(app.left_canvas)), w)                   # 连接 / 页面 / 待办 / 设置
-        rows = [int(f.grid_info()["row"]) for f in (app.conn_btn.master, app.refresh_box.master,
-                                                     app.page_radios[0].master.master, app.todo_tree.master.master)]
-        self.assertEqual(rows, sorted(rows))                                              # 连接 / 显示设置 / 页面 / 待办
-        for w in (app.refresh_box, app.wx_after_spin, app.wx_pick_box, app.addr_box):
-            self.assertTrue(w.bind("<MouseWheel>"), w)                                    # 滚轮不改值，改成滚左列
-        # 预览固定 2×：图片比 1× 宽 400、高 300 像素（图片像素不随 DPI 缩放），其余部分仍在默认大小以内
-        self.assertLessEqual(self.root.winfo_reqheight(), app.S(gui.DEFAULT_H) + 300 + 40)   # 不是单列
+        shell = app.sidebar_shell
+        self.assertEqual(int(shell.frame.grid_info()["column"]), 0)                      # 左列（外壳）
+        for w in (app.conn_btn, app.page_tiles.frame, app.quota_list_frame, app.todo_tree,
+                  app.refresh_box, app.wx_city_entry, app.log_text):
+            self.assertTrue(str(w).startswith(str(shell.body)), w)
+        # 底部 Notebook（额度 / 待办 / 设置 / 日志）删了：内容分散进各页面块
+        self.assertFalse(hasattr(app, "ctrl_tabs"))
+        self.assertEqual([t.title.cget("text") for t in app.page_tiles.tiles.values()],
+                         ["自动", "仪表盘", "天气", "待办", "画布", "通用", "日志"])
+        bodies = {k: app.page_tiles.tiles[k].body for k in app.page_tiles.tiles}
+        for w, key in ((app.quota_canvas, "dash"), (app.todo_entry, "todo"), (app.refresh_box, "general"),
+                       (app.log_text, "log"), (app.wx_city_entry, "weather")):
+            self.assertTrue(str(w).startswith(str(bodies[key])), (key, w))
+        self.assertEqual(int(app.data_tabs.master.grid_info()["column"]), 1)              # 右列：主展示区
+        self.assertEqual([app.data_tabs.tab(t, "text") for t in app.data_tabs.tabs()], ["屏幕预览", "画布工坊", "数据明细"])
+        self.assertLessEqual(self.root.winfo_reqheight(), app.S(gui.DEFAULT_H) + 300 + 40)
         self.assertLessEqual(self.root.winfo_reqwidth(), app.S(gui.DEFAULT_W) + 400 + 40)
-        self.assertEqual(int(app.data_tabs.master.grid_info()["column"]), 1)               # 右列：预览 + 日志
-        self.assertEqual([app.data_tabs.tab(t, "text") for t in app.data_tabs.tabs()], ["屏幕预览", "数据明细"])
+
+    def test_quota_panel_checkbox_toggle_reset_and_sync(self):
+        from datetime import timezone
+        app = self.make()
+        app.toggle_connection()
+        w = FakeWorker.instances[-1]
+        now_utc = datetime.now(timezone.utc)
+        stamp = now_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        snap = snapshot(now=now_utc, mutate=lambda d: [
+            (dev.update(updatedAt=stamp), [p.update(updatedAt=stamp) for p in dev["limits"]["providers"]])
+            for dev in d["devices"].values()
+        ])
+        app._merge_quota_snapshot(snap)
+        self.assertEqual(app.quota_enabled_keys(), ["claude", "codex", "antigravity", "deepseek"])
+        self.assertTrue(all(app.quota_vars[k].get() for k in ("claude", "codex", "antigravity", "deepseek")))
+        # 直接取消勾选 codex
+        app.quota_vars["codex"].set(False)
+        app.on_quota_toggle()
+        self.assertEqual(app.quota_enabled_keys(), ["claude", "antigravity", "deepseek"])
+        self.assertEqual(self.read()["v2"]["quota_providers"], ["claude", "antigravity", "deepseek"])
+        self.assertEqual(w.option_updates[-1], {"quota_providers": ["claude", "antigravity", "deepseek"]})
+        self.assertEqual([p["n"] for p in app.msgs["quota"]["p"]], ["Claude", "Antigravity", "DeepSeek"])
+        # 重新勾选 codex 并把 deepseek 上移到最前
+        app.quota_vars["codex"].set(True)
+        app.on_quota_toggle()
+        self.assertEqual(app.quota_enabled_keys(), ["claude", "codex", "antigravity", "deepseek"])
+        app.quota_move("deepseek", -1)
+        app.quota_move("deepseek", -1)
+        app.quota_move("deepseek", -1)
+        self.assertEqual(app.quota_enabled_keys(), ["deepseek", "claude", "codex", "antigravity"])
+        self.assertEqual(self.read()["v2"]["quota_providers"], ["deepseek", "claude", "codex", "antigravity"])
+        self.assertEqual([p["n"] for p in app.msgs["quota"]["p"]], ["DeepSeek", "Claude", "Codex", "Antigravity"])
+        # 恢复默认
+        app.quota_reset_default()
+        self.assertIsNone(app.quota_providers)
+        self.assertIsNone(self.read()["v2"]["quota_providers"])
+        self.assertEqual(w.option_updates[-1], {"quota_providers": None})
+        self.assertEqual([p["n"] for p in app.msgs["quota"]["p"]], ["Claude", "Codex", "Antigravity", "DeepSeek"])
+
+    def test_todo_direct_checkbox_star_and_crud(self):
+        app = self.make()
+        self.assertNotEqual(app.todo_empty.place_info(), {})
+        # 添加两条待办
+        for text in ("写周报", "买牛奶"):
+            app.todo_text_var.set(text)
+            app.todo_add()
+        self.assertEqual(app.todo_empty.place_info(), {})
+        self.assertEqual(len(app.todo_done_checks), 2)
+        self.assertEqual(len(app.todo_star_btns), 2)
+        self.assertEqual(app.view_page, "todo")
+        ppm0 = app._todo_view_ppm
+        self.assertIsNotNone(ppm0)
+
+        # 直接点击第一条的复选框打勾：立刻生效并写 config + 刷新待办预览
+        app.todo_done_checks[0].invoke()
+        self.assertTrue(app.todo_items[0]["done"])
+        self.assertTrue(app.todo_done_vars[0].get())
+        self.assertTrue(self.read()["v2"]["todo"]["items"][0]["done"])
+        ppm1 = app._todo_view_ppm
+        self.assertIsNotNone(ppm1)
+        self.assertNotEqual(ppm1, ppm0)
+
+        # 再次点击复选框取消完成
+        app.todo_done_checks[0].invoke()
+        self.assertFalse(app.todo_items[0]["done"])
+        self.assertFalse(self.read()["v2"]["todo"]["items"][0]["done"])
+
+        # 直接点击第二条的星标切换重要
+        self.assertEqual(str(app.todo_star_btns[1].cget("text")), "☆")
+        app.todo_toggle_important(1)
+        self.assertTrue(app.todo_items[1]["important"])
+        self.assertEqual(str(app.todo_star_btns[1].cget("text")), "★")
+        self.assertTrue(self.read()["v2"]["todo"]["items"][1]["important"])
+        ppm2 = app._todo_view_ppm
+        self.assertIsNotNone(ppm2)
+        self.assertNotEqual(ppm2, ppm0)
+
+        # 选中第二条并上移、编辑、再一键删除
+        app._select_todo(1)
+        self.assertEqual(app.todo_text_var.get(), "买牛奶")
+        self.assertEqual(str(app.todo_row_frames[1].cget("bg")), app.colors["sel"])
+        app.todo_move(-1)
+        self.assertEqual([i["text"] for i in app.todo_items], ["买牛奶", "写周报"])
+        self.assertEqual(app._selected_todo(), 0)
+        app.todo_text_var.set("买鲜牛奶")
+        app.todo_update()
+        self.assertEqual([i["text"] for i in app.todo_items], ["买鲜牛奶", "写周报"])
+        self.assertEqual(self.read()["v2"]["todo"]["items"][0]["text"], "买鲜牛奶")
+
+        # 点击行内 × 直接删除第一条，再删第二条回到空状态
+        app.todo_delete(0)
+        self.assertEqual([i["text"] for i in app.todo_items], ["写周报"])
+        app.todo_delete(0)
+        self.assertEqual(app.todo_items, [])
+        self.assertEqual(self.read()["v2"]["todo"]["items"], [])
+        self.assertNotEqual(app.todo_empty.place_info(), {})
 
     def test_empty_port_list_shows_hint_and_auto_entry(self):
         app = self.make()
         self.assertEqual(app.conn_hint_var.get(), gui.NO_PORT_HINT)
-        self.assertEqual(str(app.refresh_btn.cget("text")), "重新扫描")
+        self.assertEqual(str(app.refresh_btn.cget("text")), "扫描")
         self.assertEqual(list(app.port_box["values"])[0], gui.AUTO_PORT)
         self.assertEqual(app.port_var.get(), gui.AUTO_PORT)
         self.assertIsNone(app.selected_port())
@@ -1865,7 +2135,7 @@ class AppLayoutTests(AppTestBase):
         self.assertEqual(str(app.port_box.cget("state")), "disabled")
         self.feed(("status", "error", "无法打开串口 COM_TEST，稍后重试（详见日志）"))
         self.assertEqual(str(app.port_box.cget("state")), "normal")
-        self.assertIn("断开", app.conn_hint_var.get())
+        self.assertEqual(app.conn_hint_var.get(), "连不上，自动重试中")
         self.feed(("status", "connecting", "连接中…"))
         self.assertEqual(str(app.port_box.cget("state")), "disabled")
 
@@ -2016,6 +2286,667 @@ class AppLayoutTests(AppTestBase):
         self.pump(lambda: self.root.grab_current() is not None, 1.0)
         self.assertEqual(self.root.grab_current(), dlg.top)
         dlg.close()
+
+    def test_quota_drag_reorder_persists_and_pushes(self):
+        self.root.deiconify()
+        app = self.make(port="COM_TEST", v2={"quota_providers": ["claude", "codex", "antigravity"]})
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"))
+        app._last_snap = snapshot()
+        app.page_tiles.expand("dash")                              # 额度厂商现在在仪表盘块的展开内容里
+        app.page_tiles.select("dash")
+        self.root.update()
+        # 把第 3 项 (antigravity) 拖到第 1 项 (claude) 位置
+        first_row = app.quota_row_frames["claude"]
+        y_top = first_row.winfo_rooty() + max(1, first_row.winfo_height() // 2)
+        app._on_quota_drag_start("antigravity")
+        self.assertEqual(str(app.quota_row_frames["antigravity"].cget("bg")), app.colors["sel"])
+        app._on_quota_drag_motion(SimpleNamespace(y_root=y_top))
+        self.assertEqual(app._quota_known[0], "antigravity")
+        with patch.object(gui, "datetime", SimpleNamespace(now=lambda tz=None: NOW)):
+            app._on_quota_drag_end()
+        self.assertEqual(str(app.quota_row_frames["antigravity"].cget("bg")), app.colors["bg"])
+        self.assertEqual(app.quota_providers, ["antigravity", "claude", "codex"])
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["v2"]["quota_providers"], ["antigravity", "claude", "codex"])
+        self.assertEqual(FakeWorker.instances[-1].option_updates[-1]["quota_providers"],
+                         ["antigravity", "claude", "codex"])
+        self.assertEqual([p["n"] for p in app.msgs["quota"]["p"]][:2], ["Antigravity", "Claude"])
+
+    def test_studio_tab_integration_preview_push_and_legacy_too_big_hint(self):
+        app = self.make()
+        self.assertIsNotNone(app.studio_tab)
+        self.assertEqual(str(app.studio_tab.push_btn.cget("state")), "disabled")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"))
+        w = FakeWorker.instances[-1]
+        self.assertEqual(str(app.studio_tab.push_btn.cget("state")), "normal")
+
+        # 切换到「画布」预览并在屏幕预览里渲染出 400x300 PPM
+        app.page_var.set("studio")
+        app.on_page()
+        self.assertEqual(app.view_page, "studio")
+        self.assertIsNotNone(app._studio_view_ppm)
+        self.assertTrue(app._studio_view_ppm.startswith(b"P6\n400 300\n"))
+
+        # 在画布工坊中编辑会防抖保存到 config.json 的 v2.studio 并同步给 worker
+        app.studio_tab.on_add_element("text")
+        app.studio_tab.flush_change()
+        self.assertTrue(app._studio_pending_save)
+        app.flush_studio_save()
+        saved = self.read()
+        self.assertIn("studio", saved["v2"])
+        self.assertTrue(any("studio_cfg" in u for u in getattr(w, "studio_updates", [])))
+
+        # 验证预览缩放：整数倍保锐利，非整数倍不扭曲 1px 笔画
+        from PIL import Image
+        src = Image.new("RGB", (400, 300), (255, 255, 255))
+        for x in range(10, 50, 2):
+            src.putpixel((x, 10), (0, 0, 0))
+        scaled_int = gui.scale_preview_image(src, 800, 600)
+        self.assertEqual(scaled_int.size, (800, 600))
+        self.assertEqual(scaled_int.getpixel((20, 20)), (0, 0, 0))
+        scaled_frac = gui.scale_preview_image(src, 600, 450)
+        self.assertEqual(scaled_frac.size, (600, 450))
+        # 非整数倍下 1px 黑线经 2x NEAREST + BOX 降采样不会完全消失或错位
+        row_dark = [x for x in range(15, 75) if scaled_frac.getpixel((x, 15))[0] < 200]
+        self.assertGreater(len(row_dark), 10)
+
+        # 点击「推送画布」：发送 img_begin..img_end + page(p="todo")（无 refresh_now）
+        app.studio_tab.on_push_clicked(refresh=False)
+        tag, msgs, _ = w.commands[-1]
+        self.assertEqual(tag, "studio")
+        self.assertEqual(msgs[0]["type"], "img_begin")
+        self.assertEqual(msgs[-2]["type"], "img_end")
+        self.assertEqual(msgs[-1], {"v": 2, "type": "page", "p": "todo"})
+
+        # 模拟旧 12KB 固件返回 too_big 时提示升级 32KB 固件
+        app._studio_last_size = 18000
+        self.feed(("cmd", "studio", {"ok": False, "err": "too_big", "sent": 0}))
+        self.assertIn("32 KB", app.page_status_var.get())
+        self.assertIn("32 KB", app.studio_tab.action_status_var.get())
+
+        # 成功推送带强刷：保存 v2.page = "studio" 且标记 _todo_dirty = True
+        app.studio_tab.on_push_clicked(refresh=True)
+        tag2, msgs2, _ = w.commands[-1]
+        self.assertEqual(tag2, "studio")
+        self.assertEqual(msgs2[-2], {"v": 2, "type": "page", "p": "todo"})
+        self.assertEqual(msgs2[-1], {"v": 2, "type": "refresh_now"})
+        self.feed(("cmd", "studio", {"ok": True, "err": "", "sent": len(msgs2)}))
+        self.assertEqual(self.read()["v2"]["page"], "studio")
+        self.assertTrue(app._todo_dirty)
+        self.assertTrue(app.refreshing)
+
+    def test_worker_studio_background_repush_dedupes_by_crc_without_refresh_now(self):
+        import worker as wk
+        events = queue.Queue()
+        cfg = dict(host.DEFAULT_CONFIG, interval=1, baud=115200,
+                   v2={**host.DEFAULT_V2, "page": "studio", "mouse": False})
+        ser = V2Serial(ready=READY_V2)
+        with patch.object(host, "serial", SimpleNamespace(Serial=lambda: ser, SerialException=OSError)), \
+             patch.object(wk, "STUDIO_MIN_INTERVAL_S", 0.05):
+            opts = host.v2_options(cfg)
+            opts["mouse"] = False
+            opts["refresh_min"] = 0.001
+            w = gui.HostWorker(cfg, "COM_TEST", events, tm_factory=lambda _p: FakeTm(snapshot()),
+                               now_fn=lambda: NOW, options=opts)
+            self.addCleanup(lambda: (w.stop(), w.join(10)))
+            w.start()
+            seen = drain_until(events, lambda ev: any(e[0] == "studio_auto" for e in ev), timeout=8.0)
+            autos = [e[1] for e in seen if e[0] == "studio_auto"]
+            self.assertEqual(len(autos), 1)
+            self.assertTrue(autos[0]["ok"])
+            # 确认后台自动推送只发 img_begin/chunk/end，不发 refresh_now
+            img_begins = [m for m in ser.writes if m.get("type") == "img_begin"]
+            self.assertEqual(len(img_begins), 1)
+            self.assertFalse(any(m.get("type") == "refresh_now" for m in ser.writes))
+            # 相同数据再等一轮：CRC 未变，不重复推送
+            time.sleep(0.35)
+            self.assertEqual(sum(m.get("type") == "img_begin" for m in ser.writes), 1)
+
+    def test_worker_midnight_todo_suppressed_while_in_studio_mode(self):
+        from datetime import timedelta
+        import todo_page as tp
+        events = queue.Queue()
+        cfg = dict(host.DEFAULT_CONFIG, interval=1, baud=115200,
+                   v2={**host.DEFAULT_V2, "page": "todo", "mouse": False,
+                       "todo": {"items": [{"text": "写周报", "done": False, "important": False}]}})
+        ser = V2Serial(ready=READY_V2)
+        cur_now = [NOW]
+        with patch.object(host, "serial", SimpleNamespace(Serial=lambda: ser, SerialException=OSError)):
+            opts = host.v2_options(cfg)
+            opts["mouse"] = False
+            w = gui.HostWorker(cfg, "COM_TEST", events, tm_factory=lambda _p: FakeTm(snapshot()),
+                               now_fn=lambda: cur_now[0], options=opts)
+            self.addCleanup(lambda: (w.stop(), w.join(10)))
+            w.start()
+            drain_until(events, lambda ev: sum(e[0] == "msg" for e in ev) >= 5)
+            # 先推一次待办（记录 _todo_date = 当天），再切换到画布并推一次 studio
+            todo_frames, _ = tp.push_frames(cfg["v2"]["todo"]["items"], NOW, refresh=False)
+            w.request_command("todo", todo_frames, 5.0)
+            drain_until(events, lambda ev: any(e[:2] == ("cmd", "todo") for e in ev))
+            self.assertEqual(w._todo_date, NOW.date())
+
+            w.request_studio(page="studio", last_crc=12345)
+            w.request_command("studio", [tp.page_msg("studio")], 5.0)
+            drain_until(events, lambda ev: any(e[:2] == ("cmd", "studio") for e in ev))
+            self.assertIsNone(w._todo_date)
+
+            # 即使手动设回 _todo_date 且跨过午夜，处于 studio 模式也绝不触发 todo_auto 覆盖画布
+            w._todo_date = NOW.date()
+            cur_now[0] = NOW + timedelta(days=1)
+            n_before = len(ser.writes)
+            w._repush_todo_if_new_day(w._link)
+            self.assertEqual(len(ser.writes), n_before)
+            rest = drain_until(events, lambda ev: any(e[0] == "todo_auto" for e in ev), timeout=0.2)
+            self.assertFalse(any(e[0] == "todo_auto" for e in rest))
+
+    def test_studio_sidebar_collapse_and_popout_window_sync(self):
+        app = self.make()
+        shell = app.sidebar_shell
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+        self.assertEqual(shell.main.winfo_manager(), "pack")
+        self.assertEqual(shell.rail.winfo_manager(), "")
+        self.assertTrue(app.toggle_left_sidebar())
+        self.assertEqual(shell.main.winfo_manager(), "")          # 收起：整块内容（含连接栏）让位给竖条
+        self.assertEqual(shell.rail.winfo_manager(), "pack")
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")  # 连接栏还在 body 里，只是 body 被隐藏
+        self.assertFalse(app.toggle_left_sidebar())
+        self.assertEqual(shell.main.winfo_manager(), "pack")
+        self.assertEqual(shell.rail.winfo_manager(), "")
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+
+        # 打开独立大窗工作台并验证双向实时同步
+        top = app.open_studio_popout()
+        self.assertIsNotNone(app.studio_popout_tab)
+        self.assertIs(app.open_studio_popout(), top)  # 重复点击复用同一窗口
+        app.studio_popout_tab.on_add_element("text")
+        app.studio_popout_tab.flush_change()
+        self.root.update()
+        app.flush_studio_save()
+        self.assertEqual(
+            len(app.studio_tab.controller.elements()),
+            len(app.studio_popout_tab.controller.elements()),
+        )
+        self.assertIn("studio", self.read()["v2"])
+
+    def test_studio_tab_swaps_whole_left_sidebar_and_restores(self):
+        """切到「画布工坊」：外壳 body 整条换成画布工坊侧栏（连接栏摘掉）；切回别的标签恢复连接栏。屏幕预览不变。"""
+        app = self.make()
+        self.root.deiconify()
+        self.root.update()
+        st = app.studio_tab
+        shell = app.sidebar_shell
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+        self.assertEqual(st.sidebar.winfo_manager(), "")
+        self.assertIs(st.sidebar.master, shell.body)                    # 侧栏放在左侧外壳的 body 里
+        self.assertFalse(str(st.sidebar).startswith(str(st.frame)))
+        self.assertFalse(app._sidebar_collapsed)
+        w0, h0 = self.root.winfo_width(), self.root.winfo_height()
+        first_tab = app.data_tabs.tabs()[0]
+        lcol_w = app.left_panel.winfo_width()
+
+        app.data_tabs.select(st.frame)
+        app._on_data_tab_changed()
+        self.root.update()
+        self.assertEqual(app.left_panel.winfo_manager(), "")            # 连接栏摘掉
+        self.assertEqual(st.sidebar.winfo_manager(), "pack")            # 换成画布工坊侧栏
+        self.assertEqual(st.sidebar.winfo_width(), shell.body.winfo_width())
+        self.assertEqual(shell.title_label.cget("text"), "画布工坊")
+        self.assertLess(st.sidebar.winfo_rootx(), st.main.winfo_rootx())
+        self.assertEqual(int(st.frame.master.master.grid_info()["column"]), 1)   # 画布工坊在右列，里面没有左右栏
+        self.assertFalse(app._sidebar_collapsed)
+        self.assertEqual(st.sidebar_page, "library")                          # 没选中：组件库
+        self.assertEqual((self.root.winfo_width(), self.root.winfo_height()), (w0, h0))
+
+        # 选中元素：侧栏上半部仍是组件库，属性在图层选中行下面展开
+        st.on_add_element("rect")
+        self.root.update()
+        self.assertEqual(st.sidebar_page, "library")
+        self.assertEqual(st.layers.panel_row, st.controller.selection[0])
+        self.assertEqual(st.layers.panel.winfo_manager(), "grid")
+
+        # 切回「屏幕预览」：连接栏恢复，画布工坊侧栏摘掉
+        app.data_tabs.select(first_tab)
+        app._on_data_tab_changed()
+        self.root.update()
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+        self.assertEqual(st.sidebar.winfo_manager(), "")
+        self.assertEqual(shell.title_label.cget("text"), gui.SIDEBAR_TITLE)
+        self.assertEqual(app.left_panel.winfo_width(), lcol_w)
+        self.assertEqual((self.root.winfo_width(), self.root.winfo_height()), (w0, h0))
+        self.assertFalse(app._sidebar_collapsed)
+
+        # 切到「数据明细」也是连接栏
+        app.data_tabs.select(app.data_tabs.tabs()[2])
+        app._on_data_tab_changed()
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+        self.assertEqual(st.sidebar.winfo_manager(), "")
+
+    def test_collapse_button_acts_on_the_current_sidebar(self):
+        app = self.make()
+        self.root.deiconify()
+        self.root.update()
+        st = app.studio_tab
+        shell = app.sidebar_shell
+        first_tab = app.data_tabs.tabs()[0]
+
+        # 屏幕预览标签下点收起按钮：外壳只剩竖条，切到画布工坊也保持收起
+        shell.collapse_btn.invoke()
+        self.assertTrue(app._sidebar_collapsed)
+        self.assertEqual(shell.main.winfo_manager(), "")
+        self.assertEqual(shell.rail.winfo_manager(), "pack")
+        app.data_tabs.select(st.frame)
+        app._on_data_tab_changed()
+        self.assertTrue(app._sidebar_collapsed)
+        self.assertEqual(shell.main.winfo_manager(), "")
+        self.assertEqual(app.left_panel.winfo_manager(), "")             # 当前内容是画布工坊侧栏
+        self.assertEqual(st.sidebar.winfo_manager(), "pack")
+
+        # 在画布工坊里点竖条上的展开按钮：出来的是画布工坊侧栏
+        shell.expand_btn.invoke()
+        self.assertFalse(app._sidebar_collapsed)
+        self.assertEqual(shell.main.winfo_manager(), "pack")
+        self.assertEqual(st.sidebar.winfo_manager(), "pack")
+        self.assertEqual(app.left_panel.winfo_manager(), "")
+
+        # 在画布工坊里再收起外壳 → 切回屏幕预览还是收起；展开后恢复连接栏
+        shell.collapse_btn.invoke()
+        self.assertTrue(app._sidebar_collapsed)
+        app.data_tabs.select(first_tab)
+        app._on_data_tab_changed()
+        self.assertTrue(app._sidebar_collapsed)
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")          # 内容已换回连接栏
+        self.assertEqual(st.sidebar.winfo_manager(), "")
+        shell.expand_btn.invoke()
+        self.assertFalse(app._sidebar_collapsed)
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+        self.assertEqual(st.sidebar.winfo_manager(), "")
+
+    def test_embedded_sidebar_width_drag_resizes_shell(self):
+        """主窗口里拖画布侧栏右缘：预览线画在顶层窗口上（不被外壳裁掉），松手后外壳跟着变宽；切回预览恢复固定宽度。"""
+        app = self.make()
+        self.root.deiconify()
+        self.root.update()
+        st = app.studio_tab
+        shell = app.sidebar_shell
+        app.data_tabs.select(st.frame)
+        app._on_data_tab_changed()
+        self.root.update()
+        w0 = st.sidebar.winfo_width()
+        d = st._side_drag
+        self.assertIs(d.host, self.root)
+        sx = st.side_sash.winfo_rootx()
+        d.press(SimpleNamespace(x_root=sx, y_root=20))
+        self.assertTrue(d.dragging)
+        d.motion(SimpleNamespace(x_root=sx + 50, y_root=20))
+        self.root.update()
+        self.assertEqual(st.sidebar.winfo_width(), w0)            # 拖动中只画预览线
+        d.release()
+        self.root.update()
+        self.assertGreater(st.sidebar.winfo_width(), w0 + 30)     # 松手后外壳和侧栏一起变宽
+        self.assertEqual(shell.width, st._ui["left_w"])
+        app.data_tabs.select(app.preview_tab)
+        app._on_data_tab_changed()
+        self.root.update()
+        self.assertEqual(shell.width, gui.LEFT_COL_W)
+
+    def test_studio_popout_has_own_sidebar_in_left_column(self):
+        app = self.make()
+        top = app.open_studio_popout()
+        self.root.update()
+        tab = app.studio_popout_tab
+        self.assertTrue(str(tab.sidebar).startswith(str(tab.frame)))
+        self.assertEqual(tab.sidebar.winfo_manager(), "grid")
+        self.assertEqual(int(tab.sidebar.grid_info()["column"]), 0)
+        self.assertLess(tab.sidebar.winfo_rootx(), tab.main.winfo_rootx())
+        # 弹窗开着时，主窗口的连接栏不受影响
+        self.assertEqual(app.left_panel.winfo_manager(), "pack")
+        top.destroy()
+
+    def test_preview_sync_status_firmware_version_warning_and_live_refresh(self):
+        app = self.make(port="COM_TEST")
+        app.toggle_connection()
+        self.feed(("link", "serial", "v2"))
+        app._last_snap = snapshot()
+
+        # 1. 固件版本低于当前源码基线时显示醒目升级警告；升级到基线后清除警告
+        self.feed(("fw", "1.7.1"))
+        self.assertIn(gui.SOURCE_FW_VERSION, app.fw_warn_var.get())
+        self.assertTrue(bool(app.fw_warn_lbl.winfo_manager()))
+        self.feed(("fw", gui.SOURCE_FW_VERSION))
+        self.assertEqual(app.fw_warn_var.get(), "")
+        self.assertEqual(app.fw_warn_lbl.winfo_manager(), "")
+
+        # 2. 切换主统计口径/日历/刷新间隔立即重建预览 msgs 并同步状态栏文案
+        with patch.object(gui, "datetime", SimpleNamespace(now=lambda tz=None: NOW)):
+            app.primary_var.set("total")
+            app.on_primary()
+            self.assertIn("dash", app.msgs)
+            self.assertEqual(app.msgs["dash"]["main"]["l"], "TOTAL")
+            self.assertIn("已推送到板子", app.preview_note_var.get())
+
+            app.calendar_var.set(False)
+            app.on_calendar()
+            self.assertNotEqual(app.msgs["heat"].get("view"), "cal")
+            app.calendar_var.set(True)
+            app.on_calendar()
+            self.assertEqual(app.msgs["heat"].get("view"), "cal")
+
+        # 3. 切到画布预览 -> 本地修改 -> 推送 -> 状态变为已推送到板子
+        app.page_var.set("studio")
+        app.on_page()
+        app.studio_tab.on_add_element("text")
+        app.studio_tab.flush_change()
+        app.flush_studio_save()
+        self.assertIn("仅本地预览", app.preview_note_var.get())
+        app.studio_tab.on_push_clicked(refresh=False)
+        self.feed(("cmd", "studio", {"ok": True, "err": "", "sent": 4}))
+        self.assertIn("已推送到板子", app.preview_note_var.get())
+
+        # 4. 后台 studio_auto 携带 ppm 字节：直接更新预览帧并标记已推送
+        fake_ppm = b"P6\n400 300\n255\n" + (b"\xff\xff\xff" * (400 * 300))
+        app._studio_dirty = True
+        self.feed(("studio_auto", {"ok": True, "crc": 0x1234, "size": 3000, "ppm": fake_ppm}))
+        self.assertEqual(app._studio_view_ppm, fake_ppm)
+        self.assertIn("已推送到板子", app.preview_note_var.get())
+
+    def test_worker_studio_refresh_min_manual_and_custom_throttle(self):
+        events = queue.Queue()
+        cfg = dict(host.DEFAULT_CONFIG, interval=1, baud=115200,
+                   v2={**host.DEFAULT_V2, "page": "studio", "mouse": False,
+                       "studio": {"active_preset": "agent_cockpit", "refresh_min": 0}})
+        opts = host.v2_options(cfg)
+        opts["mouse"] = False
+        w = gui.HostWorker(cfg, "COM_TEST", events, tm_factory=lambda _p: FakeTm(snapshot()),
+                           now_fn=lambda: NOW, options=opts)
+        sent_msgs = []
+        fake_link = SimpleNamespace(
+            connected=True,
+            proto="v2",
+            opened_at=1.0,
+            command=lambda m, _t, **_kw: (sent_msgs.append(m), SimpleNamespace(ok=True, err=""))[1],
+        )
+
+        # 1) refresh_min=0（仅手动推送）：跳过自动重推
+        w._repush_studio_if_due(fake_link, 10000.0)
+        self.assertEqual(sum(m.get("type") == "img_begin" for m in sent_msgs), 0)
+
+        # 2) refresh_min=30（1800s 节流）：首次推送后，+600s 内跳过，+1801s 后放行
+        w.request_studio(studio_cfg={"active_preset": "agent_cockpit", "refresh_min": 30}, page="studio")
+        w._repush_studio_if_due(fake_link, 1000.0)
+        self.assertEqual(sum(m.get("type") == "img_begin" for m in sent_msgs), 1)
+
+        w._studio_last_crc = 0  # 模拟数据变化，但仅过 600s (< 1800s)
+        w._repush_studio_if_due(fake_link, 1600.0)
+        self.assertEqual(sum(m.get("type") == "img_begin" for m in sent_msgs), 1)
+
+        w._repush_studio_if_due(fake_link, 2801.0)
+        self.assertEqual(sum(m.get("type") == "img_begin" for m in sent_msgs), 2)
+
+
+class AppSidebarNavTests(AppTestBase):
+    """左侧栏新结构：页面大块（TileAccordion）、收起竖条、副标题。"""
+
+    def test_page_tile_click_selects_page_and_previews(self):
+        app = self.make()
+        app.page_tiles.click("weather")
+        self.assertEqual(app.page_var.get(), "weather")
+        self.assertEqual(app.view_page, "weather")
+        self.assertEqual(str(app.data_tabs.select()), str(app.preview_tab))
+        tile = app.page_tiles.tiles["weather"]
+        self.assertTrue(tile.selected)
+        self.assertTrue(tile.expanded)                               # 顺手展开它的设置块
+        self.assertEqual(app.page_status_var.get(), "")              # 只预览，不推送
+        self.assertEqual(FakeWorker.instances, [])
+
+    def test_page_var_programmatic_change_syncs_tile_and_rail_highlight(self):
+        app = self.make()
+        app.page_var.set("todo")
+        self.assertTrue(app.page_tiles.tiles["todo"].selected)
+        self.assertFalse(app.page_tiles.tiles["dash"].selected)
+        self.assertTrue(app.sidebar_shell._rail_btns["todo"].selected)
+        self.assertFalse(app.sidebar_shell._rail_btns["dash"].selected)
+        app.page_var.set("dash")
+        self.assertTrue(app.page_tiles.tiles["dash"].selected)
+        self.assertFalse(app.page_tiles.tiles["todo"].selected)
+        self.assertTrue(app.sidebar_shell._rail_btns["dash"].selected)
+
+    def test_rail_icon_click_expands_sidebar_and_opens_page_block(self):
+        app = self.make()
+        self.root.deiconify()
+        self.root.update()
+        app.toggle_left_sidebar(True)
+        self.root.update()
+        self.assertTrue(app._sidebar_collapsed)
+        btn = app.sidebar_shell._rail_btns["weather"].widget
+        btn.event_generate("<ButtonRelease-1>", x=5, y=5)
+        self.root.update()
+        self.assertFalse(app._sidebar_collapsed)
+        self.assertEqual(app.sidebar_shell.main.winfo_manager(), "pack")
+        self.assertEqual(app.sidebar_shell.rail.winfo_manager(), "")
+        self.assertEqual(app.page_var.get(), "weather")
+        self.assertEqual(app.view_page, "weather")
+        tile = app.page_tiles.tiles["weather"]
+        self.assertTrue(tile.selected)
+        self.assertTrue(tile.expanded)
+
+    def test_collapse_and_expand_buttons_switch_rail(self):
+        app = self.make()
+        shell = app.sidebar_shell
+        shell.collapse_btn.invoke()
+        self.assertTrue(app._sidebar_collapsed)
+        self.assertTrue(shell.collapsed)
+        self.assertEqual(shell.main.winfo_manager(), "")
+        self.assertEqual(shell.rail.winfo_manager(), "pack")
+        self.assertEqual(int(shell.frame.cget("width")), app.S(gui.sidebar_nav.RAIL_W))
+        shell.expand_btn.invoke()
+        self.assertFalse(app._sidebar_collapsed)
+        self.assertFalse(shell.collapsed)
+        self.assertEqual(shell.main.winfo_manager(), "pack")
+        self.assertEqual(shell.rail.winfo_manager(), "")
+        self.assertEqual(int(shell.frame.cget("width")), app.S(gui.LEFT_COL_W))
+
+    def test_todo_subtitle_counts_remaining_items(self):
+        app = self.make()
+        tile = app.page_tiles.tiles["todo"]
+        self.assertEqual(tile.sub.cget("text"), "暂无待办")
+        for text in ("写周报", "买牛奶"):
+            app.todo_text_var.set(text)
+            app.todo_add()
+        self.assertEqual(tile.sub.cget("text"), "2 项未完成")
+        app.todo_done_checks[0].invoke()
+        self.assertEqual(tile.sub.cget("text"), "1 项未完成")
+        app.todo_done_checks[1].invoke()
+        self.assertEqual(tile.sub.cget("text"), "全部完成")
+
+    def test_weather_and_auto_subtitles_follow_saved_settings(self):
+        app = self.make()
+        app.wx = {"on": False, "place": "上海", "lat": 31.23, "lon": 121.47,
+                  "after_min": weather.AFTER_MIN_DEFAULT}
+        app._update_wx_ui()
+        self.assertEqual(app.page_tiles.tiles["weather"].sub.cget("text"), "上海")
+        self.assertEqual(app.page_tiles.tiles["auto"].sub.cget("text"), "不切天气")
+        app.wx = {**app.wx, "on": True, "after_min": 15}
+        app._update_wx_ui()
+        self.assertEqual(app.page_tiles.tiles["auto"].sub.cget("text"), "离线 15 分钟切天气")
+        app.wx = {**app.wx, "lat": None, "place": ""}
+        app._update_wx_ui()
+        self.assertEqual(app.page_tiles.tiles["weather"].sub.cget("text"), "未设置城市")
+
+    def test_dash_subtitle_shows_primary_and_models_view(self):
+        app = self.make()
+        app._last_snap = snapshot()
+        tile = app.page_tiles.tiles["dash"]
+        self.assertEqual(tile.sub.cget("text"), f"{gui.PRIMARY_CN['today']} · {gui.MODELS_VIEW_CN['share']}")
+        with patch.object(gui, "datetime", SimpleNamespace(now=lambda tz=None: NOW)):
+            app.primary_var.set("total")
+            app.on_primary()
+            self.assertEqual(tile.sub.cget("text"), f"{gui.PRIMARY_CN['total']} · {gui.MODELS_VIEW_CN['share']}")
+            with patch.object(model_speed, "shared_source", return_value=FakeSpeedSource()):
+                app.on_models_view("speed")
+        self.assertEqual(tile.sub.cget("text"), f"{gui.PRIMARY_CN['total']} · {gui.MODELS_VIEW_CN['speed']}")
+
+    def test_studio_subtitle_shows_active_layout_name(self):
+        app = self.make()
+        app.studio_cfg = {"active": "x", "layouts": {"x": {"name": "我的仪表盘", "elements": []}}}
+        app._update_tile_subtitles()
+        self.assertEqual(app.page_tiles.tiles["studio"].sub.cget("text"), "我的仪表盘")
+        app.studio_cfg = {"active": "x", "layouts": {"x": {"name": "  ", "elements": []}}}
+        app._update_tile_subtitles()
+        self.assertEqual(app.page_tiles.tiles["studio"].sub.cget("text"), "画布")
+
+    def test_dash_layout_choices_are_gone_and_always_builtin(self):
+        """「仪表盘布局」选项整组删除：没有控件 / 回调，dash_layout() 恒为 None（内置经典）。"""
+        app = self.make(v2={"dash_layout": "gone"})
+        self.assertIsNone(app.dash_layout())
+        for name in ("dash_layout_box", "dash_layout_var", "on_dash_layout", "_refresh_dash_layout_choices",
+                     "_dash_layout_labels", "_push_dash_options", "dash_options", "on_dash_option"):
+            self.assertFalse(hasattr(app, name), name)
+
+
+class AppImageModeTests(AppTestBase):
+    """版本未知时 worker 的 img_mode 试探结果决定预览 / 仪表盘是否按整图模式。"""
+
+    def test_probe_switches_image_mode_when_version_unknown(self):
+        app = self.make()
+        self.assertIsNone(app.fw_version)
+        self.assertFalse(app._image_mode())
+        self.feed(("img_mode", True))
+        self.assertTrue(app._image_mode())
+        self.assertTrue(app._preview_image_mode())
+        self.feed(("img_mode", False))
+        self.assertFalse(app._image_mode())
+        self.assertFalse(app._preview_image_mode())
+
+    def test_known_firmware_version_wins_over_probe(self):
+        app = self.make()
+        app.fw_version = "1.9.0"
+        app._img_mode_probe = False
+        self.assertTrue(app._image_mode())          # 已知 1.9.0：不再看试探
+        app.fw_version = "1.8.0"
+        app._img_mode_probe = True
+        self.assertFalse(app._image_mode())         # 已知旧固件：试探结果无效
+        self.assertFalse(app._preview_image_mode())
+
+    def test_source_fw_version_is_1_9_0(self):
+        self.assertEqual(gui.SOURCE_FW_VERSION, "1.9.0")
+        self.assertTrue(gui.fw_outdated("1.8.0"))
+        self.assertFalse(gui.fw_outdated("1.9.0"))
+
+
+def fresh_snapshot(names=("claude-opus-5-5", "claude-sonnet-5-5", "deepseek-flash")):
+    """刚更新过的 Token Monitor 快照（gui 用真实当前时间 rebuild，旧 fixture 会被判 na）。"""
+    rows = tuple(tm_source.ModelShare(tm_source.canonical_model_name(n), 1_000_000 - i * 1000, max(1, 100 - i * 30))
+                 for i, n in enumerate(names))
+    return tm_source.TmSnapshot(observed_at=datetime.now(timezone.utc),
+                                   today_tokens=1_000_000, total_tokens=10_000_000,
+                                   today_models=rows, models=rows)
+
+
+class FakeSpeedSource:
+    """model_speed.ModelSpeedSource 的替身：只返回固定速率，绝不启动 tokscale。"""
+
+    def __init__(self, rows=None):
+        self._rows = rows if rows is not None else [
+            {"model": "opus", "tps": 100.0},
+            {"model": "sonnet", "tps": 12.5},
+        ]
+        self.windows: list[str] = []
+
+    def rows(self, window="today"):
+        self.windows.append(window)
+        return [dict(r) for r in self._rows]
+
+
+class AppModelsPanelTests(AppTestBase):
+    """设置页「模型面板」：占比 / 生成速率 + 速率统计窗口。"""
+
+    def make_connected(self, **v2):
+        opts = {"models_view": "share", "speed_window": "today"}
+        opts.update(v2)
+        app = self.make(v2=opts)
+        app.toggle_connection()
+        return app, FakeWorker.instances[-1]
+
+    def test_initial_values_come_from_opts(self):
+        app = self.make(v2={"models_view": "speed", "speed_window": "week"})
+        self.assertEqual(app.models_view_var.get(), gui.MODELS_VIEW_CN["speed"])
+        self.assertEqual(app.speed_window_var.get(), gui.SPEED_WINDOW_CN["week"])
+        self.assertEqual(str(app.models_view_box.cget("state")), "readonly")
+        self.assertEqual(str(app.speed_window_box.cget("state")), "readonly")   # 速率视图：窗口可选
+
+    def test_no_live_speed_window(self):
+        self.assertNotIn("live", gui.SPEED_WINDOW_CN)
+        self.assertNotIn("实时", gui.SPEED_WINDOW_CN.values())
+        self.assertEqual(host.v2_options({"v2": {"speed_window": "live"}})["speed_window"], "today")
+
+    def test_share_view_disables_speed_window(self):
+        app = self.make()
+        self.assertEqual(app.models_view_var.get(), gui.MODELS_VIEW_CN["share"])
+        self.assertEqual(str(app.models_view_box.cget("state")), "readonly")
+        self.assertEqual(str(app.speed_window_box.cget("state")), "disabled")
+
+    def test_switching_to_speed_requests_saves_and_rebuilds_models(self):
+        app, worker = self.make_connected()
+        app._last_snap = fresh_snapshot()                          # 速率视图的行来自占比快照
+        src = FakeSpeedSource([{"model": "claude-opus-5-5", "tps": 100.0},
+                               {"model": "claude-sonnet-5-5", "tps": 12.5}])
+        app.models_view_var.set(gui.MODELS_VIEW_CN["speed"])
+        app.speed_window_var.set(gui.SPEED_WINDOW_CN["week"])
+        with patch.object(model_speed, "shared_source", return_value=src):
+            app.on_models_view()
+        self.assertEqual(worker.option_updates[-1], {"models_view": "speed", "speed_window": "week"})
+        self.assertEqual((app.opts["models_view"], app.opts["speed_window"]), ("speed", "week"))
+        data = self.read()
+        self.assertEqual((data["v2"]["models_view"], data["v2"]["speed_window"]), ("speed", "week"))
+        self.assertEqual(str(app.speed_window_box.cget("state")), "readonly")
+        msg = app.msgs["models"]
+        self.assertEqual((msg["type"], msg["view"]), ("models", "speed"))
+        # 行 = 占比视图的行（同模型同顺序）；没有速率记录 = "--"
+        self.assertEqual(msg["m"], [["claude-opus-5-5", "100", -1],
+                                    ["claude-sonnet-5-5", "12.5", -1],
+                                    ["deepseek-v4.1-flash", "--", -1]])
+        self.assertEqual(src.windows[0], "week")                   # 先用选中的窗口取速率
+        self.assertIn("week", src.windows)
+
+    def test_switching_back_to_share_disables_speed_window(self):
+        app, worker = self.make_connected(models_view="speed", speed_window="month")
+        app._last_snap = snapshot()                                # 有快照才走占比消息分支
+        with patch.object(model_speed, "shared_source", return_value=FakeSpeedSource()):
+            app.models_view_var.set(gui.MODELS_VIEW_CN["share"])
+            app.on_models_view()
+        self.assertEqual(worker.option_updates[-1], {"models_view": "share", "speed_window": "month"})
+        self.assertEqual((app.opts["models_view"], app.opts["speed_window"]), ("share", "month"))
+        data = self.read()
+        self.assertEqual((data["v2"]["models_view"], data["v2"]["speed_window"]), ("share", "month"))
+        self.assertEqual(str(app.speed_window_box.cget("state")), "disabled")
+        self.assertEqual(app.msgs["models"]["type"], "models")
+        self.assertNotIn("view", app.msgs["models"])
+
+    def test_unchanged_values_do_not_resend_or_save(self):
+        app, worker = self.make_connected()
+        app.on_models_view()                                       # 初始就是 share/today
+        self.assertEqual(getattr(worker, "option_updates", []), [])
+        self.assertFalse(self.path.exists())
+
+    def test_refresh_data_passes_models_options_to_build_all(self):
+        app, _worker = self.make_connected(models_view="speed", speed_window="month")
+        calls: list[tuple] = []
+
+        class FakeTmSource:
+            def __init__(self, _file, **_kwargs):
+                pass
+
+            def snapshot(self):
+                return None
+
+        with patch.object(gui.tm_source, "TmSource", FakeTmSource), \
+                patch.object(gui.dashboard_v2, "build_all", side_effect=lambda *a, **kw: calls.append(a) or {}):
+            app.refresh_data()
+            self.assertTrue(self.pump(lambda: bool(calls)))
+        self.assertEqual(calls[0][9:11], ("speed", "month"))
+        self.assertIs(calls[0][11], app.cfg)
 
 
 if __name__ == "__main__":

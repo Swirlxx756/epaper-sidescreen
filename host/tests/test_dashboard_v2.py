@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_host
 import dashboard_v2 as dv
 import epaper_host as host
 import tm_source
@@ -106,29 +107,32 @@ class DashTests(unittest.TestCase):
 
 class QuotaTests(unittest.TestCase):
     def test_exact_message(self):
+        # 新的双列微进度线布局空间充裕：默认 4 家（含 Claude Fable 与 Antigravity C/G）可直接全展开
         self.assertEqual(dv.build_quota(snapshot(), NOW), {"v": 2, "type": "quota", "st": "ok", "p": [
             {"n": "Claude", "plan": "Max 5x", "i": [
-                {"l": "5h", "left": 60, "rst": "1h57m"}, {"l": "Wk", "left": 63, "rst": "5d8h"}],
-             "txt": [{"s": "Fable 94%"}]},
+                {"l": "5h", "left": 60, "rst": "1h57m"}, {"l": "Week", "left": 63, "rst": "5d8h"},
+                {"l": "Fable", "left": 94, "rst": "5d8h"}]},
             {"n": "Codex", "plan": "Plus", "i": [
-                {"l": "5h", "left": 53, "rst": "2h46m"}, {"l": "Wk", "left": 93, "rst": "6d21h"}]},
-            {"n": "Antigrav", "plan": "Pro",
-             "i": [{"l": "5h", "left": 100, "rst": "4h59m"}, {"l": "Wk", "left": 97, "rst": "1d21h"}],
-             "txt": [{"s": "4 Argon 0%", "w": 1}, {"s": "C/G 72%/64%"}]},
+                {"l": "5h", "left": 53, "rst": "2h46m"}, {"l": "Week", "left": 93, "rst": "6d21h"}]},
+            {"n": "Antigravity", "plan": "Pro",
+             "i": [{"l": "Gem 5h", "left": 100, "rst": "4h59m"}, {"l": "Gem Week", "left": 97, "rst": "1d21h"},
+                   {"l": "C/G 5h", "left": 72, "rst": "4h44m"}, {"l": "C/G Week", "left": 64, "rst": "1d21h"}],
+             "txt": [{"s": "4 Argon 0%", "w": 1}]},
             {"n": "DeepSeek", "plan": "PAYG", "bal": "¥38.66", "txt": [{"s": "Today ¥7.42"}]}]})
 
-    def antigravity(self, windows, now=NOW):
+    def antigravity(self, windows, now=NOW, mode="fold_sec"):
         def mutate(data):
             ag = next(x for x in data["devices"]["dev-a"]["limits"]["providers"] if x["provider"] == "antigravity")
             ag["windows"] = windows
-        return dv.build_quota(snapshot(mutate=mutate), now)["p"][2]
+        snap = snapshot(mutate=mutate)
+        return dv._build_quota_entries(snap.quota, dv._aware(now), mode)[2]
 
     def test_text_segments_missing_values_and_warning_flag(self):
         entry = self.antigravity([
             {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 91.4},   # 剩 8.6 -> 9 -> 告警
             {"kind": "session", "label": "Gemini 5-hour", "usedPercent": 10}])
         self.assertEqual(entry["txt"], [{"s": "C/G --/9%", "w": 1}])
-        self.assertEqual(entry["i"], [{"l": "5h", "left": 90}])      # 没有 resetsAt：不写 rst
+        self.assertEqual(entry["i"], [{"l": "Gem 5h", "left": 90}])      # 没有 resetsAt：不写 rst
         edge = self.antigravity([{"kind": "session", "label": "Claude/GPT 5-hour", "usedPercent": 90},
                                  {"kind": "weekly", "label": "Claude/GPT weekly", "usedPercent": 50}])
         self.assertEqual(edge["txt"], [{"s": "C/G 10%/50%", "w": 1}])   # 剩 10 也算告警
@@ -149,14 +153,33 @@ class QuotaTests(unittest.TestCase):
         claude = msg["p"][0]
         self.assertEqual(claude["i"][0], {"l": "5h", "left": None})
         self.assertEqual(claude["i"][1]["left"], 63)
-        self.assertEqual(len(claude["i"]), 2)
+        self.assertGreaterEqual(len(claude["i"]), 2)
         self.assertEqual(msg["st"], "stale")           # 设备数据已 2 小时不到：过期
         self.assertEqual(claude["st"], "stale")        # 该家读数 09:09:50，距今 1h58m
         self.assertEqual(msg["p"][3]["st"], "stale")   # DeepSeek 读数 09:09:00，距今 1h59m
 
-    def test_quota_na_when_hub_data_is_old(self):
+    def test_old_antigravity_reading_keeps_last_known_values(self):
+        def mutate(data):
+            for dev in data["devices"].values():
+                for p in dev["limits"]["providers"]:
+                    if p["provider"] == "antigravity":
+                        p["updatedAt"] = "2026-10-28T06:00:00.000Z"
+        msg = dv.build_quota(snapshot(mutate=mutate), NOW)
+        ag = next(p for p in msg["p"] if p["n"] == "Antigravity")
+        self.assertEqual(ag["st"], "stale")           # 应用关了也保留上次读数
+        self.assertTrue(ag.get("i") or ag.get("txt")) # 不是空占位
+
+    def test_quota_keeps_last_values_when_hub_data_is_old(self):
         snap = snapshot()
         msg = dv.build_quota(snap, snap.observed_at + timedelta(hours=3))
+        self.assertEqual(msg["st"], "stale")          # 过期但保留上次额度
+        self.assertTrue(msg["p"])
+        self.assertTrue(any(p.get("i") or p.get("bal") for p in msg["p"]))
+
+    def test_quota_na_when_old_snapshot_has_no_readings(self):
+        snap = tm_source.TmSnapshot()
+        snap.observed_at = NOW - timedelta(hours=3)
+        msg = dv.build_quota(snap, NOW)
         self.assertEqual(msg, {"v": 2, "type": "quota", "st": "na"})
 
     def test_provider_flagged_stale_or_unavailable(self):
@@ -172,26 +195,216 @@ class QuotaTests(unittest.TestCase):
         by_name = {p["n"]: p for p in msg["p"]}
         self.assertEqual(by_name["Codex"]["st"], "stale")
         self.assertEqual(by_name["Codex"]["i"][0]["left"], 53)   # 过期但仍显示旧值
-        self.assertEqual(by_name["Antigrav"], {"n": "Antigrav", "st": "na"})  # 取不到：不画数
+        # Antigravity 状态 unavailable，但 Token Monitor 还带着上次的 windows：
+        # 继续显示旧值并标 STALE，而不是整家清空。
+        self.assertEqual(by_name["Antigravity"]["st"], "stale")
+        self.assertTrue(by_name["Antigravity"].get("i"))
 
     def test_placeholder_provider_has_no_plan_key_when_empty(self):
         msg = dv.build_quota(snapshot(mutate=lambda d: d["devices"]["dev-a"]["limits"]["providers"][1].update(accountLabel="")), NOW)
         self.assertNotIn("plan", msg["p"][1])
 
+    def test_custom_quota_providers_filter_and_order(self):
+        def add_extra(data):
+            data["devices"]["dev-a"]["limits"]["providers"].append({
+                "provider": "opencode", "status": "ok", "accountLabel": "Go",
+                "updatedAt": "2026-10-28T09:09:00.000Z",
+                "windows": [{"kind": "session", "usedPercent": 10}],
+            })
+        snap = snapshot(mutate=add_extra)
+        msg = dv.build_quota(snap, NOW, ["deepseek", "opencode", "claude", "missing", "deepseek"])
+        self.assertEqual([p["n"] for p in msg["p"]], ["DeepSeek", "OpenCode", "Claude"])
+        self.assertEqual(dv.build_quota(snap, NOW, [])["p"], [])
+
+    def test_quota_adaptive_expansion_fold_drop_secondary_and_drop_weekly(self):
+        def add_more(data):
+            data["devices"]["dev-a"]["limits"]["providers"].extend([
+                {"provider": "opencode", "status": "ok", "accountLabel": "Go",
+                 "updatedAt": "2026-10-28T09:09:00.000Z",
+                 "windows": [
+                     {"kind": "session", "usedPercent": 10, "resetsAt": "2026-10-28T14:00:00.000Z"},
+                     {"kind": "weekly", "usedPercent": 20, "resetsAt": "2026-11-01T00:00:00.000Z"},
+                     {"kind": "billing", "usedPercent": 25, "resetsAt": "2026-11-20T00:00:00.000Z"},
+                 ]},
+                {"provider": "zai", "status": "ok", "updatedAt": "2026-10-28T09:09:00.000Z",
+                 "windows": [
+                     {"kind": "session", "usedPercent": 30},
+                     {"kind": "weekly", "usedPercent": 40},
+                 ]},
+            ])
+        snap = snapshot(mutate=add_more)
+        # 1) 空间充裕（只选 Antigravity + OpenCode）：二级额度自动展开为完整进度条
+        expanded = dv.build_quota(snap, NOW, ["antigravity", "opencode"])
+        ag, oc = expanded["p"][0], expanded["p"][1]
+        self.assertEqual([it["l"] for it in ag["i"]], ["Gem 5h", "Gem Week", "C/G 5h", "C/G Week"])
+        self.assertEqual([it["l"] for it in oc["i"]], ["5h", "Week", "Month"])
+        self.assertNotIn("txt", oc)
+        # 2) 选 5 家（双列布局下折叠二级后刚好 <= 188px，无需再折叠 Week）
+        five = dv.build_quota(snap, NOW, ["claude", "codex", "antigravity", "opencode", "deepseek"])
+        self.assertLessEqual(dv._quota_entries_height(five["p"], gap=4, second_bar=False), dv.QUOTA_BUDGET_PX)
+        # 3) 选 6 家全含 5h+Week（超过 fold_sec）：自动折叠周额度 Week，仍 <= 188px 且绝不截半截
+        six = dv.build_quota(snap, NOW, ["claude", "codex", "antigravity", "opencode", "zai", "deepseek"])
+        self.assertLessEqual(dv._quota_entries_height(six["p"], gap=4, second_bar=False), dv.QUOTA_BUDGET_PX)
+        self.assertTrue(len(six["p"]) >= 5)
+        # 4) 3 项双组（如缺 C/G 5h 时为 Gem 5h + Gem Week + C/G Week）高度与固件 parseDualGroup 同步
+        three_dual = {"n": "Antigravity", "i": [
+            {"l": "Gem 5h", "left": 100}, {"l": "Gem Week", "left": 27}, {"l": "C/G Week", "left": 0}]}
+        self.assertEqual(dv._dual_group_rows(three_dual["i"]), 2)
+        self.assertEqual(dv._quota_entry_height(three_dual, 11, 15, True), 13 + 12 + 15 + 15)
+
+    def test_opencode_and_codex_free_monthly_quota_formatting_and_warning(self):
+        def add_monthly(data):
+            provs = data["devices"]["dev-a"]["limits"]["providers"]
+            codex = next(x for x in provs if x["provider"] == "codex")
+            codex["accountLabel"] = "Free"
+            codex["windows"] = [{
+                "kind": "billing", "label": "Monthly", "usedPercent": 2,
+                "resetsAt": "2026-11-17T09:10:00.000Z",
+            }]
+            provs.append({
+                "provider": "opencode", "status": "ok", "accountLabel": "Go",
+                "updatedAt": "2026-10-28T09:09:00.000Z",
+                "windows": [
+                    {"kind": "session", "label": "", "usedPercent": 0, "resetsAt": "2026-10-28T14:09:00.000Z"},
+                    {"kind": "weekly", "label": "", "usedPercent": 4, "resetsAt": "2026-11-02T09:10:00.000Z"},
+                    {"kind": "billing", "label": "", "usedPercent": 25, "resetsAt": "2026-11-20T09:10:00.000Z"},
+                ],
+            })
+        # 空间充裕（只选 2 家）：OpenCode 月额度自动展开为完整进度条
+        msg = dv.build_quota(snapshot(mutate=add_monthly), NOW, ["opencode", "codex"])
+        self.assertEqual(msg["p"], [
+            {"n": "OpenCode", "plan": "Go",
+             "i": [{"l": "5h", "left": 100, "rst": "4h59m"}, {"l": "Week", "left": 96, "rst": "5d0h"},
+                   {"l": "Month", "left": 75, "rst": "23d0h"}]},
+            {"n": "Codex", "plan": "Free",
+             "i": [{"l": "Month", "left": 98, "rst": "20d0h"}]},
+        ])
+        # 折叠模式下：月额度剩余 <= 10% 自动告警 w:1；重置时刻已过显示 Month --
+        def low_and_expired(data):
+            add_monthly(data)
+            oc = next(x for x in data["devices"]["dev-a"]["limits"]["providers"] if x["provider"] == "opencode")
+            oc["windows"][2]["usedPercent"] = 92
+        low_snap = snapshot(mutate=low_and_expired)
+        low_fold = dv._build_quota_entries([p for p in low_snap.all_quota if p.key == "opencode"], dv._aware(NOW), "fold_sec")
+        self.assertEqual(low_fold[0]["txt"], [{"s": "Month 8%", "w": 1}])
+        def expired_monthly(data):
+            add_monthly(data)
+            oc = next(x for x in data["devices"]["dev-a"]["limits"]["providers"] if x["provider"] == "opencode")
+            oc["windows"][2]["resetsAt"] = "2026-10-28T09:05:00.000Z"
+        exp_snap = snapshot(mutate=expired_monthly)
+        exp_fold = dv._build_quota_entries([p for p in exp_snap.all_quota if p.key == "opencode"], dv._aware(NOW), "fold_sec")
+        self.assertEqual(exp_fold[0]["txt"], [{"s": "Month --"}])
+        # 展开模式下：重置时刻已过，Month 进度条的 left 为 None（显示 --）
+        exp_bar = dv.build_quota(exp_snap, NOW, ["opencode"])["p"][0]["i"][2]
+        self.assertEqual(exp_bar, {"l": "Month", "left": None})
+
 
 class ModelsTests(unittest.TestCase):
     def test_today_scope_uses_today_models_and_today_total(self):
         self.assertEqual(dv.build_models(snapshot(), NOW), {"v": 2, "type": "models", "st": "ok", "scope": "TODAY", "m": [
-            ["claude-opus-5-5", "730M", 65], ["claude-sonnet-5-5", "300M", 27], ["deepseek-flash", "100M", 9]]})
+            ["claude-opus-5-5", "730M", 65], ["claude-sonnet-5-5", "300M", 27], ["deepseek-v4.1-flash", "100M", 9]]})
 
     def test_total_scope_uses_all_time(self):
         self.assertEqual(dv.build_models(snapshot(), NOW, "total"), {"v": 2, "type": "models", "st": "ok", "scope": "TOTAL", "m": [
             ["claude-opus-5-5", "4.20B", 65], ["gpt-6.1-sol", "1.00B", 15], ["claude-sonnet-5-5", "500M", 8],
-            ["deepseek-flash", "300M", 5], ["gpt-5.6-sol", "300M", 5]]})
+            ["deepseek-v4.1-flash", "300M", 5], ["gpt-5.6-sol", "300M", 5]]})
 
     def test_na_has_no_rows(self):
         self.assertEqual(dv.build_models(None, NOW), {"v": 2, "type": "models", "st": "na", "scope": "TODAY"})
         self.assertEqual(dv.build_models(None, NOW, "total")["scope"], "TOTAL")
+
+
+class FakeSpeedSource:
+    def __init__(self, data):
+        self.data = data
+        self.calls = []
+
+    def rows(self, window="today"):
+        self.calls.append(window)
+        return [dict(r) for r in self.data.get(window, [])]
+
+
+SPEED_DATA = {
+    "today": [{"model": "claude-opus-5-5", "tps": 153.4, "live": 88.0}, {"model": "gpt-6.1-sol", "tps": 42.31, "live": None},
+              {"model": "slow", "tps": 3.456, "live": 120.5}],
+    "week": [{"model": "claude-opus-5-5", "tps": 140.0}, {"model": "deepseek-flash", "tps": 9.87}],
+    "month": [], "all": [{"model": "a", "tps": 1.0}],
+}
+
+
+def fake_speed(data=None):
+    src = FakeSpeedSource(SPEED_DATA if data is None else data)
+    return src, patch("model_speed.shared_source", return_value=src)
+
+
+class SpeedModelsTests(unittest.TestCase):
+    def test_default_view_is_unchanged(self):
+        with fake_speed()[1] as ss:
+            msg = dv.build_models(snapshot(), NOW)
+            self.assertNotIn("view", msg)
+            self.assertNotIn("view", dv.build_models(snapshot(), NOW, models_view="share", speed_window="week"))
+            ss.assert_not_called()
+
+    def test_speed_rows_follow_share_rows_and_order(self):
+        """速率视图的行 = 占比视图的行（同模型、同顺序），右侧数字换成平均速率；没记录 = "--"。"""
+        src, p = fake_speed()
+        with p:
+            self.assertEqual(dv.build_models(snapshot(), NOW, models_view="speed"), {
+                "v": 2, "type": "models", "st": "ok", "view": "speed", "scope": "TODAY",
+                "m": [["claude-opus-5-5", "153", -1], ["claude-sonnet-5-5", "--", -1],
+                      ["deepseek-v4.1-flash", "--", -1]]})
+            week = dv.build_models(snapshot(), NOW, models_view="speed", speed_window="week")
+            self.assertEqual((week["scope"], week["m"]), ("7D", [
+                ["claude-opus-5-5", "140", -1], ["claude-sonnet-5-5", "--", -1],
+                ["deepseek-v4.1-flash", "9.87", -1]]))
+            self.assertEqual(dv.build_models(snapshot(), NOW, "total", models_view="speed", speed_window="all")["scope"], "ALL")
+        self.assertEqual(src.calls, ["today", "week", "all"])
+
+    def test_speed_view_uses_primary_rows(self):
+        """primary=total 时行来自全部时间的占比行，而不是今天的行。"""
+        src, p = fake_speed()
+        with p:
+            msg = dv.build_models(snapshot(), NOW, "total", models_view="speed")
+        self.assertEqual([r[0] for r in msg["m"]],
+                         ["claude-opus-5-5", "gpt-6.1-sol", "claude-sonnet-5-5", "deepseek-v4.1-flash", "gpt-5.6-sol"])
+        self.assertEqual((msg["scope"], msg["m"][0]), ("TODAY", ["claude-opus-5-5", "153", -1]))
+        self.assertEqual(msg["m"][1], ["gpt-6.1-sol", "42.3", -1])
+        self.assertEqual(msg["m"][2], ["claude-sonnet-5-5", "--", -1])
+
+    def test_live_window_falls_back_to_today(self):
+        src, p = fake_speed()
+        with p:
+            msg = dv.build_models(snapshot(), NOW, models_view="speed", speed_window="live")
+        self.assertEqual(msg["scope"], "TODAY")
+        self.assertEqual(msg["m"][0], ["claude-opus-5-5", "153", -1])
+        self.assertEqual(src.calls, ["today"])
+
+    def test_no_data_is_na_with_view(self):
+        with fake_speed()[1]:
+            self.assertEqual(dv.build_models(None, NOW, models_view="speed", speed_window="month"),
+                             {"v": 2, "type": "models", "st": "na", "view": "speed"})
+        with fake_speed({})[1]:
+            self.assertEqual(dv.build_models(None, NOW, models_view="speed")["st"], "na")
+        with patch("model_speed.shared_source", side_effect=RuntimeError("no tokscale")):
+            self.assertEqual(dv.build_models(None, NOW, models_view="speed")["st"], "na")
+
+    def test_bad_window_falls_back_to_today_and_rows_are_capped(self):
+        names = [f"m{i}" for i in range(dv.MODELS_WIRE_MAX + 3)]
+        many = {"today": [{"model": n, "tps": 100 - i} for i, n in enumerate(names)]}
+        with fake_speed(many)[1]:
+            msg = dv.speed_msg(names, "ok", "bogus")
+        self.assertEqual((msg["scope"], len(msg["m"])), ("TODAY", dv.MODELS_WIRE_MAX))
+        self.assertEqual([r[0] for r in msg["m"]], names[:dv.MODELS_WIRE_MAX])
+        self.assertLessEqual(dv.wire_size(msg), dv.MAX_LINE)
+
+    def test_cfg_reaches_shared_source_and_build_all(self):
+        cfg = {"tokscale_cmd": "x.exe"}
+        src, p = fake_speed()
+        with p as ss:
+            out = dv.build_all(snapshot(), None, NOW, models_view="speed", speed_window="week", cfg=cfg)
+            ss.assert_called_with(cfg)
+        self.assertEqual((out["models"]["view"], out["models"]["scope"]), ("speed", "7D"))
+        self.assertNotIn("view", dv.build_all(snapshot(), None, NOW)["models"])
 
 
 class HeatTests(unittest.TestCase):
@@ -338,7 +551,7 @@ class FitTests(unittest.TestCase):
         msg = dv.build_models(snapshot(mutate=mutate), NOW, "total")
         self.assertLessEqual(len(wire(msg)), 1024)
         self.assertEqual(len(msg["m"]), 5)
-        self.assertTrue(all(len(m[0]) <= 18 for m in msg["m"]))
+        self.assertTrue(all(len(m[0]) <= 24 for m in msg["m"]))
         self.assertTrue(any(m[0].endswith("~") for m in msg["m"]))
 
     def test_quota_with_huge_text_is_trimmed_but_keeps_providers(self):
@@ -348,7 +561,7 @@ class FitTests(unittest.TestCase):
         snap = snapshot(mutate=mutate)
         big = dv.build_quota(snap, NOW)
         self.assertLessEqual(len(wire(big)), 1024)
-        self.assertEqual([p["n"] for p in big["p"]], ["Claude", "Codex", "Antigrav", "DeepSeek"])
+        self.assertEqual([p["n"] for p in big["p"]], ["Claude", "Codex", "Antigravity", "DeepSeek"])
         self.assertTrue(all(len(p.get("plan", "")) <= 8 for p in big["p"]))
 
     def test_fit_drops_items_then_providers_when_still_too_big(self):
@@ -546,6 +759,44 @@ class PusherTests(unittest.TestCase):
         self.assertNotIn("every", dict(self.p.due(11, NOW))["dash"])
         self.p.set_options(refresh_min=7)                       # 不在可选值里：忽略
         self.assertEqual(self.p.refresh_min, 3)
+        self.p.set_options(quota_providers=["deepseek", "claude"])
+        due_q = dict(self.p.due(12, NOW))
+        self.assertEqual([p["n"] for p in due_q["quota"]["p"]], ["DeepSeek", "Claude"])
+        self.p.mark_sent("quota", due_q["quota"], 12)
+        self.p.set_options(quota_providers=None)                # 恢复默认 4 家
+        due_q2 = dict(self.p.due(13, NOW))
+        self.assertEqual([p["n"] for p in due_q2["quota"]["p"]], ["Claude", "Codex", "Antigravity", "DeepSeek"])
+
+    def test_set_options_models_view_and_window_resend_models_only(self):
+        with fake_speed()[1]:
+            self.kinds(0)
+            self.p.set_options(models_view="speed")
+            due = dict(self.p.due(5, NOW))
+            self.assertEqual(sorted(due), ["models"])
+            self.assertEqual((due["models"]["view"], due["models"]["scope"]), ("speed", "TODAY"))
+            self.p.mark_sent("models", due["models"], 5)
+            self.p.set_options(speed_window="week")
+            self.assertEqual(dict(self.p.due(6, NOW))["models"]["scope"], "7D")
+            self.p.set_options(models_view="bogus", speed_window="year")      # 无效值：忽略
+            self.assertEqual((self.p.models_view, self.p.speed_window), ("speed", "week"))
+            self.p.set_options(models_view="share")
+            self.assertNotIn("view", dict(self.p.due(7, NOW))["models"])
+
+    def test_pusher_passes_cfg_to_speed_source(self):
+        cfg = {"tokscale_clients": "claude"}
+        p = host.V2Pusher(FakeTm(snapshot()), FakeMouse(reading()), models_view="speed", speed_window="all", cfg=cfg)
+        with fake_speed()[1] as ss:
+            due = dict(p.due(0, NOW))
+        ss.assert_called_with(cfg)
+        self.assertEqual(due["models"]["scope"], "ALL")
+        self.assertEqual(host.V2Pusher(FakeTm(snapshot()), models_view="x", speed_window="y").models_view, "share")
+
+    def test_loader_tuple_carries_models_view_and_window(self):
+        loader = Mock(return_value=(None, 7, 10, False, 3, None, "speed", "month"))
+        p = host.V2Pusher(FakeTm(snapshot()), FakeMouse(reading()), options_loader=loader)
+        with fake_speed()[1]:
+            p.due(0, NOW)
+        self.assertEqual((p.models_view, p.speed_window), ("speed", "month"))
 
     def test_set_options_ignores_invalid_values(self):
         self.p.set_options(primary="weekly", heat_rows=6, heat_weeks=3)
@@ -774,9 +1025,15 @@ class MainV2Tests(unittest.TestCase):
     def test_v2_config_merges_over_defaults(self):
         self.assertEqual(host.v2_options({"v2": {"mouse": False}}),
                          {"enabled": True, "tm_file": None, "mouse": False, "primary": "today",
-                          "heat_rows": 7, "heat_weeks": 10, "calendar": False, "refresh_min": 3, "weather": None})
+                          "heat_rows": 7, "heat_weeks": 10, "calendar": False,
+                          "models_view": "share", "speed_window": "today", "refresh_min": 3,
+                          "quota_providers": None, "dash_layout": None, "weather": None, "studio": None})
         self.assertEqual(host.v2_options({}), host.DEFAULT_V2)
         self.assertEqual(host.v2_options({"v2": None}), host.DEFAULT_V2)
+        self.assertEqual(host.v2_options({"v2": {"quota_providers": ["DeepSeek", "claude", "claude"]}})["quota_providers"],
+                         ["deepseek", "claude"])
+        self.assertEqual(host.v2_options({"v2": {"quota_providers": []}})["quota_providers"], [])
+        self.assertIsNone(host.v2_options({"v2": {"quota_providers": "claude"}})["quota_providers"])
         self.assertEqual(host.v2_options({"v2": {"primary": "TOTAL", "heat_rows": 7}})["primary"], "total")
         bad = host.v2_options({"v2": {"primary": "week", "heat_rows": 6, "heat_weeks": 3}})
         self.assertEqual((bad["primary"], bad["heat_rows"], bad["heat_weeks"]), ("today", 7, 10))
@@ -786,6 +1043,12 @@ class MainV2Tests(unittest.TestCase):
         self.assertTrue(host.v2_options({"v2": {"calendar": True}})["calendar"])
         self.assertFalse(host.v2_options({"v2": {"calendar": "true"}})["calendar"])   # 只认 JSON true
         self.assertEqual(host.v2_options({"v2": {"refresh_min": 10}})["refresh_min"], 10)
+        o = host.v2_options({"v2": {"models_view": "SPEED", "speed_window": "Week"}})
+        self.assertEqual((o["models_view"], o["speed_window"]), ("speed", "week"))
+        host._coerced_logged.clear()
+        with self.assertLogs("epaper_host", "WARNING"):
+            o = host.v2_options({"v2": {"models_view": "pie", "speed_window": "year"}})
+        self.assertEqual((o["models_view"], o["speed_window"]), ("share", "today"))
         for bad in (7, "10", True, 0):
             self.assertEqual(host.v2_options({"v2": {"refresh_min": bad}})["refresh_min"], 3)
 

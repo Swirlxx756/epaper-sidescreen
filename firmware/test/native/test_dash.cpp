@@ -184,19 +184,20 @@ static void test_strings() {
   setStr(f, sizeof(f), "a\xC2\xA5");
   CHECK_STR(f, "a\xC2\xA5");
 
-  // Model names: <= 18 chars kept, longer -> 17 chars + '~'.
-  char n[24];
+  // Model names: <= 24 chars kept, longer -> 23 chars + '~'.
+  char n[32];
   setModelName(n, sizeof(n), "claude-opus-5-5");
   CHECK_STR(n, "claude-opus-5-5");
-  setModelName(n, sizeof(n), "123456789012345678");  // exactly 18
-  CHECK_STR(n, "123456789012345678");
-  setModelName(n, sizeof(n), "1234567890123456789");  // 19
-  CHECK_STR(n, "12345678901234567~");
+  setModelName(n, sizeof(n), "123456789012345678901234");  // exactly 24
+  CHECK_STR(n, "123456789012345678901234");
+  setModelName(n, sizeof(n), "1234567890123456789012345");  // 25
+  CHECK_STR(n, "12345678901234567890123~");
   setModelName(n, sizeof(n), "anthropic/claude-3-7-sonnet-20250219-extra-long-name-here");
-  CHECK_STR(n, "anthropic/claude-~");
-  CHECK(utf8Len(n) == 18);
-  setModelName(n, sizeof(n), "\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5");  // 19 x ¥
-  CHECK(utf8Len(n) <= 18 && strlen(n) < sizeof(n));  // multi-byte: shortened to fit the field
+  CHECK_STR(n, "anthropic/claude-3-7-so~");
+  CHECK(utf8Len(n) == 24);
+  // 25 characters, many 3-byte: cut to 23 chars + '~', then shortened further to fit name[32].
+  setModelName(n, sizeof(n), "1234567890\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5\xC2\xA5");
+  CHECK(utf8Len(n) <= 24 && strlen(n) < sizeof(n));  // multi-byte: shortened to fit the field
   CHECK(n[strlen(n) - 1] == '~');
 
   // Heat digits and trend alphabet.
@@ -358,11 +359,11 @@ static void test_v2() {
   r = feed(v,
            "{\"v\":2,\"type\":\"quota\",\"p\":[{\"n\":\"A\",\"i\":[{\"l\":\"abcdefgh\",\"left\":null},{\"l\":\"b\",\"left\":5},"
            "{\"l\":\"c\",\"left\":150},{\"l\":\"d\",\"left\":1}]},{\"n\":\"B\"},{\"n\":\"C\"},{\"n\":\"D\"},{\"n\":\"E\"}]}");
-  CHECK(r.ok && v.d.quota.n == 4);
-  CHECK(v.d.quota.p[0].nItems == 3);
+  CHECK(r.ok && v.d.quota.n == 5);             // MAX_PROVIDERS = 6
+  CHECK(v.d.quota.p[0].nItems == 4);           // MAX_ITEMS = 4
   CHECK(v.d.quota.p[0].items[0].left == -1);
   CHECK(v.d.quota.p[0].items[2].left == 100);  // clamped
-  CHECK(strlen(v.d.quota.p[0].items[0].label) <= 5);
+  CHECK(strlen(v.d.quota.p[0].items[0].label) <= 9);
   CHECK(v.d.quota.p[3].name[0] == 'D');
 
   // models
@@ -375,9 +376,19 @@ static void test_v2() {
   CHECK_STR(v.d.models.m[1].name, "gpt-6.1-sol");
   r = feed(v, "{\"v\":2,\"type\":\"models\",\"m\":[[\"a-very-long-model-name-indeed\",\"1M\",1],[\"b\",\"1M\",null],[\"c\",\"1\",1],[\"d\",\"1\",1],[\"e\",\"1\",1],[\"f\",\"1\",1]]}");
   CHECK(r.ok && v.d.models.n == 5);  // 6th dropped
-  CHECK(utf8Len(v.d.models.m[0].name) == 18);
+  CHECK(utf8Len(v.d.models.m[0].name) == 24);
   CHECK(v.d.models.m[0].name[strlen(v.d.models.m[0].name) - 1] == '~');
   CHECK(v.d.models.m[1].pct == -1);
+  CHECK(!v.d.models.speed);
+  // view:"speed": rows are [name, tok/s, -1]; kept on st:"na" too
+  r = feed(v, "{\"v\":2,\"type\":\"models\",\"view\":\"speed\",\"scope\":\"7D\",\"m\":[[\"claude-opus-5-5\",\"153\",-1],[\"gpt-6.1-sol\",\"42.5\",-1]]}");
+  CHECK(r.ok && v.d.models.speed && v.d.models.n == 2);
+  CHECK_STR(v.d.models.scope, "7D");
+  CHECK_STR(v.d.models.m[0].tok, "153");
+  r = feed(v, "{\"v\":2,\"type\":\"models\",\"st\":\"na\",\"view\":\"speed\"}");
+  CHECK(r.ok && v.d.models.speed && v.d.models.n == 0);
+  r = feed(v, "{\"v\":2,\"type\":\"models\",\"view\":\"share\",\"m\":[]}");
+  CHECK(r.ok && !v.d.models.speed);
 
   // heat: the sample is 15 weeks = 101 days starting on a Monday; the calendar shows the last 5 weeks.
   r = feed(v, heatMsg(sampleHeatD(), sampleHeatT()));
@@ -648,6 +659,15 @@ static void test_signature() {
   CHECK(changed("{\"v\":2,\"type\":\"quota\",\"st\":\"stale\",\"p\":[]}"));
   CHECK(changed("{\"v\":2,\"type\":\"models\",\"scope\":\"TODAY\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",61]]}"));
   CHECK(changed("{\"v\":2,\"type\":\"models\",\"scope\":\"TOTAL\",\"m\":[[\"claude-opus-5-5\",\"4.30B\",60],[\"gpt-6.1-sol\",\"753M\",11]]}"));
+  {  // switching the MODELS panel to the speed view is a visible change
+    std::string share = "{\"v\":2,\"type\":\"models\",\"scope\":\"TODAY\",\"m\":[[\"claude-opus-5-5\",\"153\",-1]]}";
+    std::string spd = share;
+    spd.insert(spd.find("\"type\":\"models\",") + 17, "\"view\":\"speed\",");
+    ViewState s1 = b, s2 = b;
+    feed(s1, share);
+    feed(s2, spd);
+    CHECK(std::string(s1.signature().c_str()) != std::string(s2.signature().c_str()));
+  }
   // quota text segments: text and the warn flag
   CHECK(changed(std::string(QUOTA).replace(std::string(QUOTA).find("4 Argon 0%"), 10, "4 Argon 1%")));
   CHECK(changed(std::string(QUOTA).replace(std::string(QUOTA).find(",\"w\":1"), 6, "")));
@@ -694,7 +714,7 @@ static void test_signature() {
   CHECK(x.signature() != y.signature());
   // The model stays small (it is copied on the stack by the scheduler).
   printf("  sizeof(Dash)=%zu sizeof(Heat)=%zu\n", sizeof(Dash), sizeof(Heat));
-  CHECK(sizeof(Dash) < 1500);
+  CHECK(sizeof(Dash) < 1700);
 }
 
 // ---------------------------------------------------------------------
@@ -957,6 +977,16 @@ static void test_commands() {
   CHECK(r.ok && r.cmd == CMD_WIFI_SET);
   CHECK_STR(r.ssid, "Home-2.4G");
   CHECK_STR(r.pass, "secret pass");
+  CHECK_STR(r.token, "");
+  // optional pairing token for WiFi-side provisioning
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"Home-2.4G\",\"pass\":\"pw\",\"token\":\"a1b2c3d4e5f60718\"}");
+  CHECK(r.ok && r.cmd == CMD_WIFI_SET);
+  CHECK_STR(r.token, "a1b2c3d4e5f60718");
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_scan\",\"token\":\"a1b2c3d4e5f60718\"}");
+  CHECK(r.ok && r.cmd == CMD_WIFI_SCAN);
+  CHECK_STR(r.token, "a1b2c3d4e5f60718");
+  r = feed(v, "{\"v\":2,\"type\":\"wifi_scan\",\"token\":\"\"}");
+  CHECK(!r.ok && strcmp(r.err, "bad_field token") == 0);
   // open network: empty or missing pass
   r = feed(v, "{\"v\":2,\"type\":\"wifi_set\",\"ssid\":\"Cafe\",\"pass\":\"\"}");
   CHECK(r.ok && r.cmd == CMD_WIFI_SET);

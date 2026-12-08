@@ -72,6 +72,12 @@ static std::string modelsMsg(const char* st = "ok", const char* scope = "TODAY")
          "\",\"m\":[[\"claude-opus-5-5\",\"750M\",52],[\"claude-sonnet-5-5\",\"403M\",28],[\"gpt-6.1-sol\",\"153M\",10],"
          "[\"deepseek-flash\",\"62M\",4],[\"anthropic/claude-haiku-5-5-20260301\",\"31M\",2]]}";
 }
+static std::string speedMsg(const char* st = "ok", const char* scope = "7D") {
+  if (std::string(st) == "na") return "{\"v\":2,\"type\":\"models\",\"st\":\"na\",\"view\":\"speed\"}";
+  return std::string("{\"v\":2,\"type\":\"models\",\"st\":\"") + st + "\",\"view\":\"speed\",\"scope\":\"" + scope +
+         "\",\"m\":[[\"claude-opus-5-5\",\"153\",-1],[\"claude-sonnet-5-5\",\"98.5\",-1],[\"gpt-6.1-sol\",\"42.3\",-1],"
+         "[\"deepseek-flash\",\"8.2\",-1],[\"anthropic/claude-haiku-5-5-20260301\",\"1000\",-1]]}";
+}
 static std::string mouseMsg(const char* body) { return std::string("{\"v\":2,\"type\":\"mouse\",") + body + "}"; }
 
 struct Scenario {
@@ -176,6 +182,9 @@ int main(int argc, char** argv) {
   const char* okMouse = "\"st\":\"ok\",\"pct\":68,\"chg\":false,\"at\":\"19:39\"";
   sc.push_back({"normal", {dashMsg(), quotaMsg(), modelsMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
   sc.push_back({"normal_bw", sc.back().lines, true, false});
+  sc.push_back({"speed", {dashMsg(), quotaMsg(), speedMsg(), heatMsg(), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"speed_stale", {dashMsg(), quotaMsg(), speedMsg("stale", "ALL"), heatMsg(), mouseMsg(okMouse)}, true, true});
+  sc.push_back({"speed_na", {dashMsg(), quotaMsg(), speedMsg("na"), heatMsg(), mouseMsg(okMouse)}, true, true});
   {
     std::vector<std::string> l = {dashMsg(), quotaMsg(), modelsMsg(), heatFullMsg(67, "2026-08-23"), mouseMsg(okMouse)};
     sc.push_back({"heat67", l, true, true});

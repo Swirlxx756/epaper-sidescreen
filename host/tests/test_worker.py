@@ -17,6 +17,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_dashboard_v2 / test_gui
+import dash_image
 import epaper_host as host
 import todo_page as tp
 import weather
@@ -257,6 +259,14 @@ class OptionTests(unittest.TestCase):
         self.assertEqual((opts["primary"], opts["heat_weeks"], opts["calendar"]), ("today", 10, False))
         self.assertEqual(len(cm.records), 3)
 
+    def test_speed_options_default_and_coerced(self):
+        opts = host.v2_options({})
+        self.assertEqual((opts["models_view"], opts["speed_window"]), ("share", "today"))
+        host._coerced_logged.clear()
+        with self.assertLogs("epaper_host", "WARNING"):
+            opts = host.v2_options({"v2": {"models_view": "x", "speed_window": 3}})
+        self.assertEqual((opts["models_view"], opts["speed_window"]), ("share", "today"))
+
     def test_broken_config_reload_is_logged_once_per_distinct_error(self):
         errors = [ValueError("a"), ValueError("a"), OSError("b"), OSError("b")]
 
@@ -428,6 +438,174 @@ class FlakyTm(FakeTm):
         return super().snapshot(now)
 
 
+class WorkerSpeedOptionTests(WorkerTestBase):
+    def test_request_options_models_view_and_window_reach_pusher_and_opts(self):
+        # 速率视图的行 = 占比行：源里只给与占比模型同名的记录，没记录的显示 "--"
+        src = SimpleNamespace(rows=lambda w="today": [{"model": "claude-sonnet-5-5", "tps": 50.0}]
+                              if w == "week" else [])
+        ser = V2Serial(ready=READY_V2)
+        want = lambda e: (e[0] == "msg" and e[1] == "models" and e[2].get("view") == "speed" and e[2].get("scope") == "7D")
+        with patch("model_speed.shared_source", return_value=src):
+            self.start(ser)
+            self.pushed()
+            self.w.request_options(models_view="speed", speed_window="week")
+            seen = drain_until(self.events, lambda ev: any(want(e) for e in ev), 15)
+        msg = next(e[2] for e in seen if want(e))
+        self.assertEqual(msg["m"], [["claude-opus-5-5", "--", -1],
+                                    ["claude-sonnet-5-5", "50", -1],
+                                    ["deepseek-v4.1-flash", "--", -1]])
+        self.assertEqual((self.w.opts["models_view"], self.w.opts["speed_window"]), ("speed", "week"))
+
+
+def image_worker(page="auto", fw=None):
+    e = queue.Queue()
+    cfg = dict(host.DEFAULT_CONFIG, interval=1, baud=115200, v2={"page": page})
+    opts = host.v2_options(cfg)
+    opts["mouse"] = False
+    w = worker.HostWorker(cfg, "COM_TEST", e, tm_factory=lambda _p: FakeTm(snapshot()),
+                          now_fn=lambda: NOW, options=opts)
+    w._fw = fw
+    return w, e
+
+
+def image_link(replies=None):
+    """假 link：直接回 ok（或给定结果），记录收到的消息。"""
+    sent = []
+    results = list(replies or [])
+
+    def command(msg, _timeout, **_kw):
+        sent.append(msg)
+        return results.pop(0) if results else SimpleNamespace(ok=True, err="")
+
+    return SimpleNamespace(connected=True, proto="v2", opened_at=7.0, command=command), sent
+
+
+class WorkerImageModeTests(unittest.TestCase):
+    """版本未知时 worker 直接发 page=auto_img 试探（每个连接一次）。"""
+
+    def test_probe_ok_means_1_9_0(self):
+        w, events = image_worker(page="auto")
+        link, sent = image_link()
+        self.assertEqual(w._effective_fw(link, None, "auto"), "1.9.0")
+        self.assertEqual(sent, [{"v": 2, "type": "page", "p": "auto_img"}])
+        self.assertEqual(w._wire_sent, (7.0, "auto_img"))
+        self.assertEqual(w._img_probe, (7.0, True))
+        self.assertEqual(events.get_nowait(), ("img_mode", True))
+        self.assertEqual(w._effective_fw(link, None, "dash"), "1.9.0")
+        self.assertEqual(len(sent), 1)                        # 同一连接不再试探
+
+    def test_probe_err_means_old_firmware(self):
+        w, events = image_worker(page="dash")
+        link, sent = image_link([SimpleNamespace(ok=False, err="bad_field")])
+        self.assertIsNone(w._effective_fw(link, None, "dash"))
+        self.assertEqual(events.get_nowait(), ("img_mode", False))
+        self.assertEqual(w._img_probe, (7.0, False))
+        self.assertIsNone(w._effective_fw(link, None, "studio"))
+        self.assertEqual(len(sent), 1)
+
+    def test_probe_timeout_retries_next_round(self):
+        w, events = image_worker(page="studio")
+        link, sent = image_link([SimpleNamespace(ok=False, err="timeout"),
+                                 SimpleNamespace(ok=False, err="timeout"),
+                                 SimpleNamespace(ok=True, err="")])
+        self.assertIsNone(w._effective_fw(link, None, "studio"))
+        self.assertIsNone(w._img_probe)                       # 超时不当成结论
+        self.assertTrue(events.empty())
+        self.assertIsNone(w._effective_fw(link, None, "studio"))
+        self.assertEqual(w._effective_fw(link, None, "studio"), "1.9.0")
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(events.get_nowait(), ("img_mode", True))
+
+    def test_known_version_or_non_image_page_never_probes(self):
+        w, events = image_worker(page="todo", fw="1.8.0")
+        link, sent = image_link()
+        self.assertEqual(w._effective_fw(link, "1.8.0", "auto"), "1.8.0")
+        self.assertIsNone(w._effective_fw(link, None, "todo"))
+        self.assertEqual(sent, [])
+        self.assertTrue(events.empty())
+
+    def test_new_connection_probes_again(self):
+        w, events = image_worker(page="auto")
+        link, sent = image_link([SimpleNamespace(ok=True, err=""), SimpleNamespace(ok=True, err="")])
+        self.assertEqual(w._effective_fw(link, None, "auto"), "1.9.0")
+        link.opened_at = 99.0
+        self.assertEqual(w._effective_fw(link, None, "auto"), "1.9.0")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(w._img_probe, (99.0, True))
+
+
+class WorkerDashImageTests(unittest.TestCase):
+    """1.9.0 仪表盘 / 自动页由电脑渲染整图：节流、CRC 去重、设置变化稳定后立即推。"""
+
+    def setUp(self):
+        self.w, self.events = image_worker(page="auto", fw="1.9.0")
+        self.link, self.sent = image_link()
+        self.state = {"crc": 111}
+        self.render = patch.object(dash_image, "render_image", side_effect=self._render)
+        self.render.start()
+        self.addCleanup(self.render.stop)
+        p = patch.object(tp, "to_ppm", return_value=b"PPM")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _render(self, *_a, **_k):
+        return SimpleNamespace(payload=b"compressed", crc=self.state["crc"],
+                               canvas=SimpleNamespace(to_preview_image=lambda: None))
+
+    def begins(self):
+        return [m for m in self.sent if m.get("type") == "img_begin"]
+
+    def dash_events(self):
+        out = []
+        while not self.events.empty():
+            ev = self.events.get_nowait()
+            if ev[0] == "dash_auto":
+                out.append(ev[1])
+        return out
+
+    def test_first_push_uses_share_target_and_reports_ppm(self):
+        self.w._repush_image_if_due(self.link, 100.0)
+        self.assertEqual(len(self.begins()), 1)
+        self.assertEqual(self.w._studio_last_crc, 111)
+        self.assertEqual(self.w._studio_last_push, 100.0)
+        ev = self.dash_events()[-1]
+        self.assertEqual((ev["ok"], ev["crc"], ev["size"]), (True, 111, 10))
+        self.assertEqual(ev["ppm"], b"PPM")
+
+    def test_throttle_then_crc_dedup(self):
+        self.w._repush_image_if_due(self.link, 100.0)
+        n = len(self.begins())
+        self.state["crc"] = 222
+        self.w._repush_image_if_due(self.link, 200.0)         # 只过 100s < 180s：不推
+        self.assertEqual(len(self.begins()), n)
+        self.w._repush_image_if_due(self.link, 280.0)         # 到点：内容变了才推
+        self.assertEqual(len(self.begins()), n + 1)
+        self.w._repush_image_if_due(self.link, 470.0)         # 到点但 CRC 没变：不推
+        self.assertEqual(len(self.begins()), n + 1)
+        self.assertEqual(self.w._studio_last_push, 470.0)     # 但节流起点推进
+        self.state["crc"] = 444
+        self.w._repush_image_if_due(self.link, 650.0)
+        self.assertEqual(len(self.begins()), n + 2)
+
+    def test_settings_change_pushes_after_settle_and_min_gap(self):
+        self.w._repush_image_if_due(self.link, 100.0)
+        n = len(self.begins())
+        self.w._dash_layout = "lay1"                          # 设置变了：指纹变化
+        self.state["crc"] = 222
+        self.w._repush_image_if_due(self.link, 110.0)         # 离上次不到 30s：只记下等待时间
+        self.assertEqual(len(self.begins()), n)
+        self.assertIsNotNone(self.w._img_wait)
+        self.w._repush_image_if_due(self.link, 131.0)         # 稳定 3s 且离上次 >= 30s
+        self.assertEqual(len(self.begins()), n + 1)
+
+    def test_manual_pages_do_not_render_images(self):
+        self.w._active_page = "weather"
+        self.w._repush_image_if_due(self.link, 100.0)
+        self.w._active_page = "todo"
+        self.w._repush_image_if_due(self.link, 400.0)
+        self.assertEqual(self.begins(), [])
+
+
 class WorkerLoopTests(WorkerTestBase):
     def test_an_exception_in_an_iteration_does_not_kill_the_worker(self):
         ser = V2Serial(ready=READY_V2)
@@ -449,6 +627,8 @@ class WorkerLoopTests(WorkerTestBase):
 
 class WorkerSilenceTests(WorkerTestBase):
     def test_silent_event_when_the_board_stops_answering(self):
+        # 非整图页：不会先发 8 秒的 auto_img 试探，静默计时直接反映板子不回话
+        self.cfg["v2"] = {"page": "todo"}
         ser = V2Serial(ready=READY_V2, ok_limit=1)                     # only the connect ping is answered
         with patch.object(host, "SILENT_AFTER", 0.3), patch.object(host, "V2_ACK_WAIT", 0.1), \
                 patch.object(worker, "WIFI_PROBE_S", 0.1), patch.object(worker, "WIFI_PROBE_RETRY_S", 0.1):
@@ -497,7 +677,7 @@ class WorkerTodoTests(WorkerTestBase):
 
     def test_date_change_repushes_the_image_without_refresh_now(self):
         ser = V2Serial(ready=READY_V2)
-        self.cfg["v2"] = {"todo": tp.todo_config([item("写周报")])}
+        self.cfg["v2"] = {"page": "todo", "todo": tp.todo_config([item("写周报")])}
         self.start(ser)
         self.pushed()
         frames, _ = tp.push_frames([item("写周报")], NOW)
@@ -520,7 +700,7 @@ class WorkerTodoTests(WorkerTestBase):
 
     def test_nothing_is_pushed_automatically_before_the_first_push(self):
         ser = V2Serial(ready=READY_V2)
-        self.cfg["v2"] = {"todo": tp.todo_config([item("写周报")])}
+        self.cfg["v2"] = {"page": "todo", "todo": tp.todo_config([item("写周报")])}
         self.start(ser)
         self.pushed()
         self.clock[0] = NOW + timedelta(days=2)
@@ -535,6 +715,7 @@ class WorkerTodoTests(WorkerTestBase):
                 self.rx.put(b"ERR too_big\n" if msg.get("type") == "img_end" else b"OK\n")
                 return len(data)
         ser = Rejecting(ready=READY_V2)
+        self.cfg["v2"] = {"page": "todo"}
         self.start(ser)
         self.pushed()
         frames, _ = tp.push_frames([item("写周报")], NOW)

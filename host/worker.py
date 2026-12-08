@@ -15,6 +15,7 @@ import threading
 import time
 from datetime import datetime
 
+import dash_image
 import epaper_host as host
 import tm_source
 import weather
@@ -27,6 +28,9 @@ WIFI_PROBE_RETRY_S = 5.0   # 第一次探测超时（板子正忙着刷屏）时
 PORT_FALLBACK_AFTER = 3    # 串口连续打不开、且已不在设备列表里 N 次后，改用自动检测到的板子
 BACKOFF_BASE_S, BACKOFF_MAX_S = 2.0, 30.0
 RETRY_MIN_S = 5.0          # 重连间隔下限
+STUDIO_MIN_INTERVAL_S = 180.0   # 整图后台自动重渲染推送的最小节流间隔（>= 3 分钟）
+IMG_CHANGE_SETTLE_S = 3.0       # 设置 / 画布配置变了：稳定这么久才重渲染推送（编辑画布时别每一笔都推）
+IMG_CHANGE_MIN_GAP_S = 30.0     # 设置变化触发的推送，离上一次推送至少隔这么久（每次推送都要擦写板子 36KB 闪存）
 
 
 class Backoff:
@@ -138,6 +142,8 @@ class HostWorker(threading.Thread):
       ("reboot",)             检测到板子重启（同一连接上又收到 READY）；已重发所有数据块和天气设置
       ("port", device)        串口自动改用了新的设备（原来的串口不在了，自动检测到唯一的板子）
       ("todo_auto", result)   日期变了，自动重新渲染并推送了待办图片（不刷新屏幕）：{"ok","err",...}
+      ("studio_auto", result) 画布后台自动重渲染并推送完成：{"ok","err","crc","size"[,"ppm"]}，ok 时附带本次推送帧的 PPM 字节
+      ("dash_auto", result)   固件 >= 1.9.0、当前页是自动 / 仪表盘时，仪表盘整图后台重渲染并推送完成（内容同 studio_auto，含 "ppm"）
       ("done",)               线程结束（串口和鼠标读取都已关闭）
     另有两个只读的辅助：reply_age()（距板子上次回复的秒数，None = 没连上）和 `port`（当前实际用的串口）。
     request_options / request_reset / request_command / request_ota 只记下请求并唤醒循环，真正的修改在
@@ -174,6 +180,19 @@ class HostWorker(threading.Thread):
         self._wx_opts = weather.weather_options(cfg)
         self._wx = weather.WxSync(lambda: self._wx_opts, lambda kind, data: self.events.put(("wx", kind, data)))
         self._todo_date = None              # 上次成功推送待办图片时的日期；None = 还没推送过
+        v2cfg = cfg.get("v2") if isinstance(cfg.get("v2"), dict) else {}
+        self._active_page: str = str(v2cfg.get("page") or "auto")
+        self._studio_cfg: dict | None = v2cfg.get("studio") if isinstance(v2cfg.get("studio"), dict) else None
+        self._studio_last_push: float = 0.0
+        self._studio_last_crc: int | None = None     # 板子图片槽里最近一张整图的 CRC（画布 / 仪表盘 / 待办共用同一个槽）
+        self._dash_layout = None                     # 仪表盘固定用内置经典仪表盘
+        self._img_key: str | None = None             # 当前整图设置的指纹（dash_image.settings_key）
+        self._img_key_at = 0.0
+        self._img_force = False                      # 设置变了：稳定后不等 refresh_min 立即推一次
+        self._img_wait: float | None = None          # 离「设置变化推送」可以做还要多久（缩短循环等待用）
+        self._wire_sent: tuple | None = None         # (link.opened_at, 线上 page 值)：这次连接上已经告诉板子的页
+        self._img_probe: tuple | None = None         # (link.opened_at, 是否支持 auto_img)：版本未知时直接试出来的结果
+        self._last_msgs: dict[str, dict] = {}
         self._link = self._pusher = self._session = None
         self._backoff = Backoff()
         self._next_retry = 0.0
@@ -185,7 +204,7 @@ class HostWorker(threading.Thread):
     # -- 界面线程调用 ------------------------------------------------------
     def request_options(self, **opts) -> None:
         with self._lock:
-            self._pending.update({k: v for k, v in opts.items() if v is not None})
+            self._pending.update({k: v for k, v in opts.items() if v is not None or k == "quota_providers"})
         self._wake.set()
 
     def request_reset(self) -> None:
@@ -206,6 +225,22 @@ class HostWorker(threading.Thread):
         with self._lock:
             self._wx_opts = opts
         self._wake.set()
+
+    def request_studio(self, *, page: str | None = None, studio_cfg: dict | None = None,
+                       last_crc: int | None = None) -> None:
+        """更新画布模式状态（当前活动页 / 画布布局配置 / 最近一次手动推送的 CRC）。"""
+        with self._lock:
+            if page is not None:
+                self._active_page = str(page)
+            if studio_cfg is not None:
+                self._studio_cfg = studio_cfg
+            if last_crc is not None:
+                self._studio_last_crc = int(last_crc)
+                self._studio_last_push = time.monotonic()
+        self._wake.set()
+
+    def request_dash_layout(self, layout_id) -> None:
+        """已弃用：仪表盘整图固定用内置经典仪表盘，忽略。"""
 
     def request_ota(self, image, token: str) -> None:
         """让工作线程在两次推送之间升级固件（image 是固件 bytes 或 .bin 路径）；进度和结果以 ("ota", ...) 回来。"""
@@ -234,6 +269,7 @@ class HostWorker(threading.Thread):
             self.events.put(("link", transport, proto))
 
     def _on_sent(self, kind: str, msg: dict) -> None:
+        self._last_msgs[kind] = msg
         self.events.put(("msg", kind, msg, datetime.now()))
 
     def _on_wifi(self, kind: str, data: dict) -> None:   # 读线程调用；队列线程安全
@@ -272,9 +308,23 @@ class HostWorker(threading.Thread):
                     result = link.command(msg, timeout)
                 except Exception as e:  # noqa: BLE001 - 异常文字不带命令内容，只报类型
                     result = host.CommandResult(False, type(e).__name__)
+                else:
+                    if msg.get("type") == "page" and getattr(result, "ok", False):
+                        self._wire_sent = (link.opened_at, msg.get("p"))
             result = result.as_dict() if hasattr(result, "as_dict") else result
             if tag == "todo" and result.get("ok"):
                 self._todo_date = started.date()
+                with self._lock:
+                    self._studio_last_crc = None      # 图片槽现在是待办图：切回画布 / 仪表盘页要重新推整图
+            elif tag in ("studio", "dashimg") and result.get("ok"):
+                self._todo_date = None
+                with self._lock:
+                    self._studio_last_push = time.monotonic()
+                    if isinstance(msg, list):
+                        for m in msg:
+                            if isinstance(m, dict) and m.get("type") == "img_begin" and "crc" in m:
+                                self._studio_last_crc = int(m["crc"])
+                                break
             self.events.put(("cmd", tag, result))
 
     def _run_sequence(self, link, msgs: list, timeout: float) -> dict:
@@ -297,6 +347,8 @@ class HostWorker(threading.Thread):
                 return {"ok": False, "err": type(e).__name__, "sent": sent, "total": total}
             if not res.ok:
                 return {"ok": False, "err": res.err, "sent": sent, "total": total, "failed": m.get("type")}
+            if m.get("type") == "page":
+                self._wire_sent = (link.opened_at, m.get("p"))
             sent += 1
         return {"ok": True, "err": "", "sent": sent, "total": total}
 
@@ -304,6 +356,9 @@ class HostWorker(threading.Thread):
         """待办图片左上角之外的日期（MM-DD）是画进图里的：日期变了就重画并重推（不发 refresh_now，下次刷屏时显示）。"""
         if self._todo_date is None or not link.connected or link.proto != "v2":
             return
+        with self._lock:
+            if dash_image.image_source(self._active_page, self._fw) is not None:
+                return      # 图片槽里是整图（画布 / 仪表盘），别拿待办图盖掉
         now = self._now()
         if now.date() == self._todo_date:
             return
@@ -325,6 +380,149 @@ class HostWorker(threading.Thread):
             log.warning("日期变了，重新推送待办图片失败：%s", result["err"])
             self._todo_date = now.date()      # 失败也记下，免得每轮重发；用户手动推送即可
         self.events.put(("todo_auto", result))
+
+    def _image_period(self, source: str, studio_cfg, live_opts: dict) -> float | None:
+        """整图后台重渲染推送的最小间隔（秒，>= 180）；None = 画布设了 refresh_min <= 0（关闭后台自动推送）。"""
+        rmin = studio_cfg.get("refresh_min") if source == "studio" and isinstance(studio_cfg, dict) else None
+        if rmin is not None:
+            try:
+                val = float(rmin)
+            except (TypeError, ValueError):
+                val = None
+            if val is not None:
+                return None if val <= 0 else max(STUDIO_MIN_INTERVAL_S, val * 60.0)
+        return max(STUDIO_MIN_INTERVAL_S, float(live_opts.get("refresh_min") or 3) * 60.0)
+
+    def _sync_wire_page(self, link, page: str, fw) -> None:
+        """整图模式下这次连接上还没告诉过板子线上页时补发一次 page（例如固件刚升到 1.9.0、板子还停在旧的 auto / dash）。
+        不发 refresh_now：屏幕按固件正常节奏更新。失败下一轮再试。"""
+        wire = dash_image.wire_page(page, fw)
+        if self._wire_sent == (link.opened_at, wire):
+            return
+        try:
+            res = link.command({"v": 2, "type": "page", "p": wire}, 8.0)
+        except Exception as e:  # noqa: BLE001
+            log.debug("同步页面失败：%s", type(e).__name__)
+            return
+        if res.ok:
+            self._wire_sent = (link.opened_at, wire)
+            log.info("已把页面同步为 %s", wire)
+
+    def _effective_fw(self, link, fw, page: str):
+        """固件版本已知就用它；未知（USB 串口常见：打开串口会清掉开机时的 DIAG fw 行）时，在需要整图的页上
+        直接发一次 page=auto_img 试探：新固件回 OK = 支持整图模式（按 1.9.0 处理），旧固件回 ERR bad_field = 旧行为。
+        每个连接只试一次；试探结果用事件 ("img_mode", bool) 告诉界面。"""
+        if fw or page not in ("auto", "dash", "studio"):
+            return fw
+        probe = self._img_probe
+        if probe is None or probe[0] != link.opened_at:
+            try:
+                res = link.command({"v": 2, "type": "page", "p": "auto_img"}, 8.0)
+            except Exception as e:  # noqa: BLE001
+                log.debug("整图模式试探失败：%s", type(e).__name__)
+                return fw
+            if res.ok:
+                ok = True
+                self._wire_sent = (link.opened_at, "auto_img")   # 板子现在就是 auto_img；页不同时 _sync_wire_page 会再改
+            elif (res.err or "") in ("timeout", "disconnected", "not_connected", "stopped"):
+                return fw                                    # 超时 / 断开：下一轮再试
+            else:
+                ok = False                                   # 板子回了 ERR（旧固件不认识 auto_img）
+            self._img_probe = probe = (link.opened_at, ok)
+            log.info("固件版本未知，试探结果：%s", "支持电脑整图模式" if ok else "旧固件（仪表盘由固件绘制）")
+            self.events.put(("img_mode", ok))
+        return dash_image.IMAGE_MODE_FW_STR if probe[1] else fw
+
+    def _repush_studio_if_due(self, link, mono: float) -> None:
+        """旧名字，保留给调用方：现在是 _repush_image_if_due（画布 / 仪表盘整图共用）。"""
+        self._repush_image_if_due(link, mono)
+
+    def _repush_image_if_due(self, link, mono: float) -> None:
+        """当前页需要电脑渲染的整图时（画布页；固件 >= 1.9.0 的自动 / 仪表盘页）在后台重渲染并推送：
+        按 refresh_min（>= 180s）节流、CRC 没变不推，不发 refresh_now（屏幕遵循固件正常刷屏节奏）；
+        切页 / 仪表盘设置 / 布局 / 画布配置变了 = 稳定 3 秒后不等节流立即推一次（离上次推送至少 30 秒）。"""
+        self._img_wait = None
+        if not link.connected or link.proto != "v2":
+            return
+        with self._lock:
+            active_page = self._active_page
+            studio_cfg = self._studio_cfg
+            last_push = self._studio_last_push
+            last_crc = self._studio_last_crc
+            wx_opts = self._wx_opts
+            live_opts = dict(self.opts)
+            fw = self._fw
+            dash_layout = self._dash_layout
+        fw = self._effective_fw(link, fw, active_page)
+        source = dash_image.image_source(active_page, fw)
+        if source is None:
+            self._img_key = None
+            self._img_force = False
+            return
+        key = dash_image.settings_key(source, studio_cfg, dash_layout, live_opts)
+        if key != self._img_key:
+            if self._img_key is not None:
+                self._img_force = True
+            self._img_key, self._img_key_at = key, mono
+        if dash_image.fw_supports_image_mode(fw):
+            self._sync_wire_page(link, active_page, fw)
+        period = self._image_period(source, studio_cfg, live_opts)
+        if period is None:
+            self._img_force = False
+            return
+        due = last_push <= 0.0 or (mono - last_push) >= period
+        if not due and self._img_force:
+            ready_at = max(self._img_key_at + IMG_CHANGE_SETTLE_S, last_push + IMG_CHANGE_MIN_GAP_S)
+            if mono >= ready_at:
+                due = True
+            else:
+                self._img_wait = max(0.2, ready_at - mono)
+        if not due:
+            return
+        self._img_force = False
+        try:
+            rendered = dash_image.render_image(
+                self.cfg, source, last_msgs=self._last_msgs or None, now=self._now(), live_opts=live_opts,
+                wx_opts=wx_opts, studio_cfg=studio_cfg, dash_layout=dash_layout)
+        except dash_image.RenderUnavailable as e:
+            log.warning("仪表盘整图没有推送：%s", e)
+            with self._lock:
+                self._studio_last_push = mono
+            return
+        except Exception as e:  # noqa: BLE001
+            log.warning("整图后台自动渲染失败：%s", type(e).__name__)
+            with self._lock:
+                self._studio_last_push = mono
+            return
+        payload, crc = rendered.payload, rendered.crc
+        if crc == last_crc:
+            with self._lock:
+                self._studio_last_push = mono
+            return
+        import todo_page    # Pillow: only the GUI path needs it
+        frames = todo_page.build_frames(payload, img_id=todo_page.IMG_ID)
+        result = self._run_sequence(link, frames, 12.0)
+        ppm = None
+        if result["ok"]:
+            with self._lock:
+                self._studio_last_crc = crc
+                self._studio_last_push = mono
+            self._todo_date = None
+            try:
+                ppm = todo_page.to_ppm(rendered.canvas.to_preview_image())
+            except Exception as e:  # noqa: BLE001
+                log.debug("整图自动预览 PPM 编码失败：%s", type(e).__name__)
+            log.info("%s数据已更新，已后台推送新整图（%d 字节）", "画布" if source == "studio" else "仪表盘", len(payload))
+        elif result["err"] in ("not_connected", "stopped"):
+            return
+        else:
+            log.warning("整图后台自动推送失败：%s", result["err"])
+            with self._lock:
+                self._studio_last_push = mono
+        ev_payload = {**result, "crc": crc, "size": len(payload)}
+        if ppm is not None:
+            ev_payload["ppm"] = ppm
+        self.events.put(("studio_auto" if source == "studio" else "dash_auto", ev_payload))
 
     def _probe_wifi(self, link) -> None:
         """USB 串口连上并确认是 v2 后问一次板子的 WiFi 状态（开机那一行状态我们多半没赶上），
@@ -389,6 +587,17 @@ class HostWorker(threading.Thread):
             self._pending, self._reset = {}, False
         if opts:
             pusher.set_options(**opts)
+            with self._lock:
+                self.opts.update({
+                    "primary": pusher.primary,
+                    "heat_rows": pusher.heat_rows,
+                    "heat_weeks": pusher.heat_weeks,
+                    "calendar": pusher.calendar,
+                    "refresh_min": pusher.refresh_min,
+                    "quota_providers": pusher.quota_providers,
+                    "models_view": pusher.models_view,
+                    "speed_window": pusher.speed_window,
+                })
         if reset:
             pusher.reset()
             log.info("已请求重发全部数据块")
@@ -463,9 +672,13 @@ class HostWorker(threading.Thread):
             self._open_failures = 0
             session.step(t0, self._now(), on_proto=lambda proto: self._on_proto(link, proto, tcp))
             self._repush_todo_if_new_day(link)
+            self._repush_image_if_due(link, t0)
             link.diagnose()
             self._emit_silent(link)
-        return host.loop_wait(link.connected, self._interval, self._retry, time.monotonic() - t0)
+        wait = host.loop_wait(link.connected, self._interval, self._retry, time.monotonic() - t0)
+        if self._img_wait is not None:
+            wait = min(wait, self._img_wait)      # 设置变化后的整图推送快到时间了：别睡过头
+        return wait
 
     def run(self) -> None:
         pusher = link = None
@@ -478,7 +691,9 @@ class HostWorker(threading.Thread):
                 mouse_factory=self._mouse_factory if opts["mouse"] else None,
                 primary=opts["primary"], heat_rows=opts["heat_rows"], heat_weeks=opts["heat_weeks"],
                 calendar=opts["calendar"], refresh_min=opts["refresh_min"],
-                on_sent=self._on_sent)
+                quota_providers=opts.get("quota_providers"),
+                models_view=opts.get("models_view", "share"), speed_window=opts.get("speed_window", "today"),
+                cfg=cfg, on_sent=self._on_sent)
             self._link = link = self._link_factory(self.port, int(cfg["baud"]), float(cfg["handshake_timeout"]),
                                                    float(cfg["response_timeout"]))
             link.on_wifi = self._on_wifi

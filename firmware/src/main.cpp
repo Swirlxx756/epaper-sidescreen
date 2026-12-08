@@ -152,7 +152,7 @@ static void runImg(const HandleResult& r, Print& out) {
       uint32_t size = imgRx.size, crc = imgRx.crc;
       err = imgRx.end();
       // The host re-sends the page it already pushed (e.g. after a reconnect): same size + crc = same image,
-      // skip the 12 KB flash erase + write.
+      // skip the 36 KB flash erase + write.
       if (!err && !imgrx::sameAsStored(todostore::has(), todostore::size(), todostore::crc(), size, crc) &&
           !todostore::save(imgBuf, size, crc))
         err = "flash_write";
@@ -232,8 +232,8 @@ static void wxServiceInner(uint32_t now) {
   const wxp::Cfg& c = settings::wxCfg();
   bool wifiUp = net::state() == net::WST_CONNECTED;
   const pagep::Mode pm = settings::pageMode();
-  // The offline rules only run in auto; a forced page is not "offline weather".
-  wxWanted = pm == pagep::PG_AUTO && wxp::wantWeather(c, wxWanted, lastMsgMs, now, wifiUp, OFFLINE_TIMEOUT_MS);
+  // The offline rules only run in auto / auto_img; a forced page is not "offline weather".
+  wxWanted = pagep::offlineRules(pm) && wxp::wantWeather(c, wxWanted, lastMsgMs, now, wifiUp, OFFLINE_TIMEOUT_MS);
 
   if (pm != pagep::PG_WEATHER) wxPlaceholderOnPanel = false;
   // A fetch task that hangs (TLS / DNS stuck beyond its own timeouts) is reported as failed after 90 s so the
@@ -306,6 +306,7 @@ static void wxServiceInner(uint32_t now) {
   }
   if (!wxp::showWeather(c, wxFetch, wxWanted, wifiUp, now)) {
     view.weather = false;
+    view.todo = pm == pagep::PG_AUTO_IMG;  // auto_img online: the host-pushed image instead of the dashboard
     return;
   }
   view.weather = true;
@@ -410,7 +411,27 @@ static void runCommand(Transport t, const HandleResult& r, Print& out) {
     runImg(r, out);
     return;
   }
-  if (t != TR_SERIAL) {  // provisioning is USB-only: nobody on the network may change WiFi settings
+  if (r.cmd == CMD_PAIR) {
+    if (t != TR_SERIAL) {  // pairing is always USB-only
+      out.println("ERR usb_only");
+      return;
+    }
+    char tok[17];
+    if (!settings::otaToken(tok, true)) {
+      out.println("ERR nvs_write");
+      return;
+    }
+    net::printPair(out, tok);
+    out.println("OK");
+    return;
+  }
+  if (t != TR_SERIAL && r.token[0] != '\0') {
+    char tok[17];
+    if (!settings::otaToken(tok, false) || !tokenEquals(tok, r.token)) {
+      out.println("ERR ota_token");
+      return;
+    }
+  } else if (t != TR_SERIAL) {  // TCP provisioning without pairing token is refused
     out.println("ERR usb_only");
     return;
   }
@@ -689,6 +710,11 @@ void setup() {
     if (saved[0]) handleLine(view, saved, strlen(saved));
   }
   todostore::begin();
+  {  // image modes: the boot screen is the stored image, not the saved dashboard
+    const pagep::Mode pm0 = settings::pageMode();
+    view.todo = pm0 == pagep::PG_TODO || pm0 == pagep::PG_AUTO_IMG;
+    view.todoCrc = todostore::crc();
+  }
   pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
 #endif
 

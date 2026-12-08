@@ -86,8 +86,13 @@ DEFAULT_V2 = {
     "heat_rows": 7,            # heat map cells per column: 7 (weekday-aligned) or 5 (live)
     "heat_weeks": 10,          # heat map length in whole weeks, 4-26 (live); the board shows the last 10
     "calendar": False,         # true = the ACTIVITY block as this month's calendar (heat `view`:"cal", live)
+    "models_view": "share",    # MODELS panel: "share" (token share) | "speed" (per-model tok/s, models `view`:"speed", live)
+    "speed_window": "today",   # speed view window: "today" | "week" | "month" | "all" (average speed; "live" no longer valid) (live)
     "refresh_min": 3,          # screen refresh at most every N minutes: 3/5/10/15/30/60 (dash `every`, live)
+    "quota_providers": None,   # null = default 4 providers in fixed order; list[str] = custom visible providers & order (live)
+    "dash_layout": None,       # fw >= 1.9.0 dashboard image: null = built-in classic dashboard, or a studio layout id (live)
     "weather": None,           # offline weather page: {"on","place","lat","lon","after_min"}, see weather.py
+    "studio": None,            # custom studio canvas layouts: see studio_model.py (v4 element layouts)
 }
 
 # USB hints for discovery only; these do not identify a board or MCU.
@@ -470,7 +475,8 @@ def v2_options(cfg: dict) -> dict:
     given = cfg.get("v2") or {}
     opts = {**DEFAULT_V2, **{k: v for k, v in given.items() if not k.startswith("_")}}
     for key, valid in (("primary", _valid_primary), ("heat_rows", _valid_rows),
-                       ("heat_weeks", _valid_weeks), ("refresh_min", _valid_refresh)):
+                       ("heat_weeks", _valid_weeks), ("refresh_min", _valid_refresh),
+                       ("models_view", _valid_models_view), ("speed_window", _valid_speed_window)):
         good = valid(opts[key])
         if good is None:
             good = DEFAULT_V2[key]
@@ -479,12 +485,51 @@ def v2_options(cfg: dict) -> dict:
     if opts["calendar"] is not True and opts["calendar"] not in (False, None):
         _warn_coerced("calendar", opts["calendar"], False)
     opts["calendar"] = opts["calendar"] is True
+    qp = _valid_quota_providers(opts.get("quota_providers"))
+    if qp is _INVALID:
+        _warn_coerced("quota_providers", opts.get("quota_providers"), None)
+        qp = None
+    opts["quota_providers"] = qp
+    dl = opts.get("dash_layout")
+    opts["dash_layout"] = dl.strip() if isinstance(dl, str) and dl.strip() else None
     return opts
+
+
+_UNSET = object()
+_INVALID = object()
+
+
+def _valid_quota_providers(x):
+    """None -> None (默认 4 家)；list/tuple[str] -> 小写去重保序的 list[str]；其他 -> _INVALID。"""
+    if x is None:
+        return None
+    if not isinstance(x, (list, tuple)):
+        return _INVALID
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in x:
+        if not isinstance(item, str):
+            return _INVALID
+        key = item.strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
 
 
 def _valid_primary(x) -> str | None:
     x = str(x).strip().lower()
     return x if x in dashboard_v2.PRIMARIES else None
+
+
+def _valid_models_view(x) -> str | None:
+    x = str(x).strip().lower()
+    return x if x in dashboard_v2.MODELS_VIEWS else None
+
+
+def _valid_speed_window(x) -> str | None:
+    x = str(x).strip().lower()
+    return x if x in dashboard_v2.SPEED_WINDOWS else None
 
 
 def _valid_weeks(x) -> int | None:
@@ -519,14 +564,20 @@ class V2Pusher:
 
     def __init__(self, tm: tm_source.TmSource, mouse=None, mouse_factory=None,
                  primary="today", heat_rows=7, heat_weeks=10, calendar=False, refresh_min=3,
-                 options_loader=None, reload_every=10.0):
+                 quota_providers=None, options_loader=None, reload_every=10.0,
+                 models_view="share", speed_window="today", cfg=None):
         self.tm = tm
         self.primary = primary
         self.heat_rows = heat_rows
         self.heat_weeks = heat_weeks
         self.calendar = calendar is True
         self.refresh_min = _valid_refresh(refresh_min) or DEFAULT_V2["refresh_min"]
-        self._loader = options_loader     # () -> (primary|None, heat_rows, heat_weeks[, calendar[, refresh_min]]); raises on read failure
+        self.models_view = _valid_models_view(models_view) or DEFAULT_V2["models_view"]
+        self.speed_window = _valid_speed_window(speed_window) or DEFAULT_V2["speed_window"]
+        self.cfg = cfg if isinstance(cfg, dict) else {}   # tokscale_cmd / tokscale_clients for the speed view
+        qp = _valid_quota_providers(quota_providers)
+        self.quota_providers = None if qp is _INVALID else qp
+        self._loader = options_loader     # () -> (primary|None, heat_rows, heat_weeks[, calendar[, refresh_min[, quota_providers[, models_view[, speed_window]]]]]); raises on read failure
         self._reload_every = reload_every
         self._next_reload = float("-inf")
         self._reload_err = ""            # last reload error text, so a broken config is logged once per distinct error
@@ -545,8 +596,9 @@ class V2Pusher:
         self._next_eval: dict[str, float] = {}
         self._last_send = float("-inf")
 
-    def set_options(self, primary=None, heat_rows=None, heat_weeks=None, calendar=None, refresh_min=None) -> None:
-        """Change primary / heat_rows / heat_weeks / calendar / refresh_min live; invalid values are ignored.
+    def set_options(self, primary=None, heat_rows=None, heat_weeks=None, calendar=None, refresh_min=None,
+                    quota_providers=_UNSET, models_view=None, speed_window=None) -> None:
+        """Change primary / heat_rows / heat_weeks / calendar / refresh_min / quota_providers / models_view / speed_window live; invalid values are ignored.
         Affected blocks are re-sent."""
         primary = _valid_primary(primary) if primary is not None else None
         heat_rows, heat_weeks = _valid_rows(heat_rows), _valid_weeks(heat_weeks)
@@ -567,6 +619,19 @@ class V2Pusher:
         if refresh_min and refresh_min != self.refresh_min:
             self.refresh_min = refresh_min
             self._next_eval.pop("dash", None)
+        models_view = _valid_models_view(models_view) if models_view is not None else None
+        speed_window = _valid_speed_window(speed_window) if speed_window is not None else None
+        if models_view and models_view != self.models_view:
+            self.models_view = models_view
+            self._next_eval.pop("models", None)
+        if speed_window and speed_window != self.speed_window:
+            self.speed_window = speed_window
+            self._next_eval.pop("models", None)
+        if quota_providers is not _UNSET:
+            qp = _valid_quota_providers(quota_providers)
+            if qp is not _INVALID and qp != self.quota_providers:
+                self.quota_providers = qp
+                self._next_eval.pop("quota", None)
 
     def _reload_options(self, mono: float) -> None:
         if self._loader is None or mono < self._next_reload:
@@ -584,7 +649,7 @@ class V2Pusher:
         if self._reload_err:
             self._reload_err = ""
             log.info("config reload works again")
-        self.set_options(primary, rows, weeks, *rest[:2])
+        self.set_options(primary, rows, weeks, *rest[:5])
 
     def mouse_reading(self):
         if self.mouse is None and self._mouse_factory is not None:
@@ -610,7 +675,8 @@ class V2Pusher:
                 reading = self.mouse_reading()
             try:
                 msg = dashboard_v2.build(kind, snap, reading, now, self.primary, self.heat_rows, self.heat_weeks,
-                                         self.calendar, self.refresh_min)
+                                         self.calendar, self.refresh_min, self.quota_providers,
+                                         self.models_view, self.speed_window, self.cfg)
             except ValueError as e:
                 log.error("v2 %s message skipped: %s", kind, e)
                 self._next_eval[kind] = mono + max(V2_EVAL_INTERVAL[kind], 10.0)
@@ -665,14 +731,15 @@ def cmd_dry_run_v2(cfg: dict, primary: str | None = None) -> int:
     """Print the five v2 messages built from the real Token Monitor file (no serial, and the
     mouse receiver is not opened: the mouse message is built from "no reading", st:"na")."""
     v2 = v2_options(cfg)
-    source = tm_source.TmSource(v2["tm_file"])
+    source = tm_source.TmSource(v2["tm_file"], keep_last=True)
     now = datetime.now().astimezone()
     snap = source.snapshot(now)
     if snap is None:
         log.error("cannot read Token Monitor file %s: %s", source.path, source.last_error)
     primary = _valid_primary(primary) if primary else v2["primary"]
     for kind, msg in dashboard_v2.build_all(snap, None, now, primary, v2["heat_rows"], v2["heat_weeks"],
-                                            v2["calendar"], v2["refresh_min"]).items():
+                                            v2["calendar"], v2["refresh_min"], v2["quota_providers"],
+                                            v2["models_view"], v2["speed_window"], cfg).items():
         data = encode(msg)
         out = getattr(sys.stdout, "buffer", None)  # raw UTF-8 regardless of the console code page
         if out is not None:
@@ -1619,15 +1686,18 @@ def main(argv=None) -> int:
     lazy_v1 = use_v2 and not args.once and not args.v2
     v1: V1Stack | None = None
     def reload_v2_options():
-        """Re-read the config file; primary / heat_rows / heat_weeks / calendar / refresh_min follow it live (--primary wins)."""
+        """Re-read the config file; primary / heat_rows / heat_weeks / calendar / refresh_min / quota_providers / models_view / speed_window follow it live (--primary wins)."""
         fresh = v2_options(load_config(args.config))
         return ((None if args.primary else fresh["primary"]), fresh["heat_rows"], fresh["heat_weeks"],
-                fresh["calendar"], fresh["refresh_min"])
+                fresh["calendar"], fresh["refresh_min"], fresh["quota_providers"],
+                fresh["models_view"], fresh["speed_window"])
 
-    pusher = V2Pusher(tm_source.TmSource(v2["tm_file"]),
+    pusher = V2Pusher(tm_source.TmSource(v2["tm_file"], keep_last=True),
                       mouse_factory=load_mouse_source if v2["mouse"] else None,
                       primary=args.primary or v2["primary"], heat_rows=v2["heat_rows"], heat_weeks=v2["heat_weeks"],
-                      calendar=v2["calendar"], refresh_min=v2["refresh_min"], options_loader=reload_v2_options) if use_v2 else None
+                      calendar=v2["calendar"], refresh_min=v2["refresh_min"],
+                      quota_providers=v2["quota_providers"], options_loader=reload_v2_options,
+                      models_view=v2["models_view"], speed_window=v2["speed_window"], cfg=cfg) if use_v2 else None
     wx = WxSync(lambda: weather.weather_options(load_config(args.config))) if use_v2 else None
     link = None
     session = backoff = None

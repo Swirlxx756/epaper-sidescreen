@@ -10,7 +10,7 @@
 #define IMG_W 400
 #define IMG_H 300
 #define IMG_PLANE_BYTES (IMG_W / 8 * IMG_H)  // 15000: one 1-bit plane
-#define IMG_MAX_COMPRESSED 12288UL           // black RLE + red RLE, bytes
+#define IMG_MAX_COMPRESSED 32768UL           // black RLE + red RLE, bytes (worst-case 400x300 dual-plane PackBits RLE = 30236)
 #define IMG_CHUNK_MAX 720                    // decoded bytes per img_chunk (a 1024-byte line carries at most ~717)
 #define IMG_IDLE_MS 20000UL                  // unfinished transfer is dropped after this long without a chunk
 
@@ -107,7 +107,7 @@ inline void hostToPanel(uint8_t* black, uint8_t* red, size_t n) {
 }
 
 // img_end of an image that is already stored (same compressed size and crc32): nothing to write. The host
-// re-pushes the same TODO page after every reconnect and each save is a 12 KB flash erase + write.
+// re-pushes the same TODO/canvas page after every reconnect and each save is a 36 KB flash erase + write.
 inline bool sameAsStored(bool has, uint32_t storedSize, uint32_t storedCrc, uint32_t size, uint32_t crc) {
   return has && storedSize == size && storedCrc == crc;
 }

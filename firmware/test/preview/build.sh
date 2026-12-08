@@ -28,5 +28,5 @@ OBJS=("$B/dashboard_v2.o" "$B/protocol.o" "$B/Adafruit_GFX.o" "$B/U8g2_for_Adafr
 WXOBJS=("$B/weather_parse.o" "$B/weather_page_b.o")
 
 g++ $FLAGS "${INC[@]}" -static -o "$B/preview.exe" test/preview/preview.cpp "${OBJS[@]}"
-g++ $FLAGS "${INC[@]}" -static -o "$B/epaper_render.exe" test/preview/render.cpp "${OBJS[@]}" "${WXOBJS[@]}" -lshell32
+g++ $FLAGS "${INC[@]}" -static -o "$B/epaper_render.exe" test/preview/render.cpp "${OBJS[@]}" "${WXOBJS[@]}"
 echo "built $B/preview.exe and $B/epaper_render.exe"
