@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import coerce
 import dashboard_v2
 import discovery
 import tm_source
@@ -214,7 +215,7 @@ SESSION_HOURS = 5  # Claude session window
 
 
 def _num(x) -> float:
-    return float(x) if isinstance(x, (int, float)) else 0.0
+    return coerce.as_float(x, 0.0, strings=False, finite=False)   # bool 当 1/0，±inf 原样保留
 
 
 def _minutes_until(iso: str | None) -> int | None:

@@ -3,8 +3,7 @@
 
 Provides interactive-speed (<80ms on 400x300) tri-color & monochrome dithering across 7
 algorithms, tonal level controls (black/white level, gamma, contrast, brightness,
-red chromatic boost, invert), fit/crop/rotate preprocessing, 1-bit dual-plane packing,
-and canonical PackBits RLE frame encoding compatible with `todo_page` and ESP32 firmware.
+red chromatic boost, invert) and fit/crop/rotate preprocessing.
 
 Uses NumPy vectorized wavefront acceleration when available, with a zero-dependency
 pure Python + Pillow fallback producing identical outputs.
@@ -12,12 +11,15 @@ pure Python + Pillow fallback producing identical outputs.
 from __future__ import annotations
 
 import math
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageOps
+
+import coerce
 
 try:
     import numpy as _np
@@ -26,11 +28,6 @@ try:
 except ImportError:  # pragma: no cover - optional fast-path
     _np = None  # type: ignore[assignment]
     _HAS_NUMPY = False
-
-try:
-    import todo_page
-except ImportError:  # pragma: no cover - package import fallback
-    from . import todo_page
 
 
 # ---------------------------------------------------------------------------
@@ -115,43 +112,10 @@ _BAYER_8X8_PY: tuple[tuple[float, ...], ...] = tuple(
 # ---------------------------------------------------------------------------
 # Parameter dataclass & safe clamping
 # ---------------------------------------------------------------------------
-def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
-    if isinstance(val, bool):
-        return default
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(f):
-        return default
-    i = int(round(f))
-    return lo if i < lo else (hi if i > hi else i)
-
-
-def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
-    if isinstance(val, bool):
-        return default
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(f):
-        return default
-    return lo if f < lo else (hi if f > hi else f)
-
-
-def _parse_bool(val: Any, default: bool) -> bool:
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)) and math.isfinite(val):
-        return bool(val)
-    if isinstance(val, str):
-        s = val.strip().lower()
-        if s in ("true", "1", "yes", "on"):
-            return True
-        if s in ("false", "0", "no", "off", ""):
-            return False
-    return default
+# 取值小工具（实现见 coerce.py）；bool 一律视为坏值，回落到 default
+_clamp_int = coerce.clamp_int
+_clamp_float = coerce.clamp_float
+_parse_bool = coerce.parse_bool
 
 
 def _parse_rotate(val: Any, default: int = 0) -> int:
@@ -871,12 +835,33 @@ _SOURCE_RGB_CACHE_MAX = 8
 _SOURCE_RGB_CACHE: OrderedDict[tuple[Any, ...], Image.Image] = OrderedDict()
 _FITTED_RGB_CACHE_MAX = 32
 _FITTED_RGB_CACHE: OrderedDict[tuple[Any, ...], Image.Image] = OrderedDict()
+_CACHE_LOCK = threading.RLock()
 
 
-def clear_image_cache() -> None:
-    """Clear decoded source and resized RGB caches."""
-    _SOURCE_RGB_CACHE.clear()
-    _FITTED_RGB_CACHE.clear()
+def _cache_get(cache: OrderedDict, key: tuple[Any, ...]):
+    with _CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _cache_put(cache: OrderedDict, key: tuple[Any, ...], value, limit: int) -> None:
+    with _CACHE_LOCK:
+        cache[key] = value
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+
+def clear_cache() -> None:
+    """释放解码 / 适配后的原图缓存。
+
+    用户在画布工坊选的背景图可能很大（4K 照片解码后几十 MB）；关窗回托盘后编辑器
+    不在，缓存却还在。下次渲染重新解码即可，不影响托盘里的自动推送。
+    """
+    with _CACHE_LOCK:
+        _SOURCE_RGB_CACHE.clear()
+        _FITTED_RGB_CACHE.clear()
 
 
 def _file_stat_key(source: str | Path) -> tuple[str, int, int] | None:
@@ -908,24 +893,17 @@ def _get_fitted_rgb(
                 int(width),
                 int(height),
             )
-            cached_fit = _FITTED_RGB_CACHE.get(fit_key)
+            cached_fit = _cache_get(_FITTED_RGB_CACHE, fit_key)
             if cached_fit is not None:
-                _FITTED_RGB_CACHE.move_to_end(fit_key)
                 return cached_fit
 
-            rgb = _SOURCE_RGB_CACHE.get(fstat)
-            if rgb is not None:
-                _SOURCE_RGB_CACHE.move_to_end(fstat)
-            else:
+            rgb = _cache_get(_SOURCE_RGB_CACHE, fstat)
+            if rgb is None:
                 rgb = _load_rgb(source)
-                _SOURCE_RGB_CACHE[fstat] = rgb
-                while len(_SOURCE_RGB_CACHE) > _SOURCE_RGB_CACHE_MAX:
-                    _SOURCE_RGB_CACHE.popitem(last=False)
+                _cache_put(_SOURCE_RGB_CACHE, fstat, rgb, _SOURCE_RGB_CACHE_MAX)
 
             fitted = _apply_rotate_and_fit(rgb, width, height, params)
-            _FITTED_RGB_CACHE[fit_key] = fitted
-            while len(_FITTED_RGB_CACHE) > _FITTED_RGB_CACHE_MAX:
-                _FITTED_RGB_CACHE.popitem(last=False)
+            _cache_put(_FITTED_RGB_CACHE, fit_key, fitted, _FITTED_RGB_CACHE_MAX)
             return fitted
 
     rgb = _load_rgb(source)
@@ -958,73 +936,3 @@ def dither_image(
     if _HAS_NUMPY:
         return _dither_core_np(fitted, p, paper_rgb, black_rgb, red_rgb)
     return _dither_core_py(fitted, p, paper_rgb, black_rgb, red_rgb)
-
-
-def _ensure_1bit(mask: Image.Image) -> Image.Image:
-    if mask.mode == "1":
-        return mask
-    return mask.convert("L").point(lambda v: 255 if v >= 128 else 0, mode="1")
-
-
-def masks_to_plane_bytes(
-    black_mask: Image.Image,
-    red_mask: Image.Image,
-) -> tuple[bytes, bytes]:
-    """Pack `(black_mask, red_mask)` into MSB-first bit-plane byte buffers (`1` = ink).
-
-    Supports arbitrary byte-aligned widths (`width % 8 == 0`, including 400x300 -> 15000 bytes
-    each), matching `todo_page.pack_plane` bit layout.
-    """
-    if black_mask.size != red_mask.size:
-        raise ValueError(
-            f"mask size mismatch: black={black_mask.size}, red={red_mask.size}"
-        )
-    w, h = black_mask.size
-    if w <= 0 or h <= 0 or (w % 8) != 0:
-        raise ValueError(
-            f"width must be positive and a multiple of 8, got {w}x{h}"
-        )
-    b1 = _ensure_1bit(black_mask)
-    r1 = _ensure_1bit(red_mask)
-    expected = (w // 8) * h
-    b_bytes = b1.tobytes()
-    r_bytes = r1.tobytes()
-    if len(b_bytes) != expected or len(r_bytes) != expected:  # pragma: no cover
-        raise ValueError(
-            f"unexpected packed plane length: ({len(b_bytes)}, {len(r_bytes)}) != {expected}"
-        )
-    return b_bytes, r_bytes
-
-
-def encode_dithered_frame(
-    source: Image.Image | str | Path,
-    params: DitherParams | dict[str, Any] | None = None,
-    img_id: str = "todo",
-    max_compressed: int = 32768,
-) -> dict[str, Any]:
-    """Dither `source` to 400x300 and PackBits-encode both bit planes using `todo_page`.
-
-    Returns a dictionary containing preview image, raw 15000-byte planes, canonical PackBits
-    payload, size, crc32, capacity flags (`fits_legacy_12k`, `fits_32k`, `fits_max`), and
-    protocol frames (`img_begin` / `img_chunk`... / `img_end`).
-    """
-    preview_rgb, black_mask, red_mask = dither_image(
-        source, width=todo_page.W, height=todo_page.H, params=params
-    )
-    b_bytes, r_bytes = masks_to_plane_bytes(black_mask, red_mask)
-    payload_bytes = todo_page.packbits_encode(b_bytes) + todo_page.packbits_encode(r_bytes)
-    size = len(payload_bytes)
-    crc = todo_page.crc32(payload_bytes)
-    return {
-        "preview": preview_rgb,
-        "black": b_bytes,
-        "red": r_bytes,
-        "payload": payload_bytes,
-        "size": size,
-        "crc": crc,
-        "fits_legacy_12k": size <= 12288,
-        "fits_32k": size <= 32768,
-        "fits_max": size <= max_compressed,
-        "img_id": img_id,
-        "frames": todo_page.build_frames(payload_bytes, img_id=img_id),
-    }

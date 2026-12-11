@@ -4,12 +4,10 @@
 """
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import math
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +18,7 @@ from PIL import Image, ImageDraw, ImageFont
 import dashboard_v2
 import tm_source
 import todo_page
+import ui_tokens
 import weather as weather_mod
 
 log = logging.getLogger("epaper_host.studio")
@@ -31,7 +30,7 @@ MAX_COMPRESSED = 32768
 MAX_COMPRESSED_DEFAULT = MAX_COMPRESSED
 
 
-PAPER_RGB_DEFAULT = (246, 245, 240)
+PAPER_RGB_DEFAULT = tuple(int(ui_tokens.TOKENS["paper"][0][i:i + 2], 16) for i in (1, 3, 5))
 BLACK_RGB_DEFAULT = (24, 24, 26)
 RED_RGB_DEFAULT = (196, 40, 36)
 
@@ -166,9 +165,6 @@ def has_cjk(s: str) -> bool:
         if ord(ch) >= 0x2E80:
             return True
     return False
-
-
-_has_cjk = has_cjk
 
 
 # ---------------------------------------------------------------------------
@@ -972,19 +968,8 @@ def parse_open_meteo_weather(raw_json: bytes | str | dict, place: str = "") -> d
 
 
 def _weather_alert_label(code: int, temp: float | None, pop: int) -> str:
-    if code >= 95:
-        return "STORM"
-    if code in (65, 67, 82):
-        return "HEAVY RAIN"
-    if code in (75, 86):
-        return "SNOW"
-    if temp is not None and float(temp) >= 35:
-        return "HEAT"
-    if temp is not None and float(temp) <= 0:
-        return "FREEZE"
-    if pop >= 70:
-        return f"RAIN {pop}%"
-    return ""
+    from studio_data import short_alert_tag
+    return short_alert_tag(code, temp, int(pop))
 
 
 def _sample_weather(place: str = "Shanghai", now: datetime | None = None) -> dict[str, Any]:

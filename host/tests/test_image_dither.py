@@ -15,7 +15,6 @@ from PIL import Image, ImageChops, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import image_dither as idith
-import todo_page as tp
 
 
 def _make_tricolor_test_image(w: int = 400, h: int = 300) -> Image.Image:
@@ -59,36 +58,6 @@ def _make_tricolor_test_image(w: int = 400, h: int = 300) -> Image.Image:
 def _count_ink(mask: Image.Image) -> int:
     """Count nonzero (ink) pixels in a mode '1' image."""
     return mask.convert("L").histogram()[255]
-
-
-def _decode_dual_packbits(payload: bytes, plane_bytes: int = tp.PLANE_BYTES) -> tuple[bytes, bytes]:
-    """Decode two concatenated independent PackBits streams (matching firmware img_rx.h)."""
-    planes: list[bytes] = []
-    i, n = 0, len(payload)
-    for _ in range(2):
-        out = bytearray()
-        while len(out) < plane_bytes:
-            if i >= n:
-                raise ValueError("truncated PackBits stream")
-            c = payload[i]
-            i += 1
-            if c < 128:
-                count = c + 1
-                if i + count > n:
-                    raise ValueError("truncated literal")
-                out.extend(payload[i:i + count])
-                i += count
-            elif c > 128:
-                if i >= n:
-                    raise ValueError("truncated repeat")
-                out.extend(bytes([payload[i]]) * (257 - c))
-                i += 1
-        if len(out) != plane_bytes:
-            raise ValueError(f"plane overran: {len(out)} != {plane_bytes}")
-        planes.append(bytes(out))
-    if i != n:
-        raise ValueError(f"trailing bytes after two planes: {n - i}")
-    return planes[0], planes[1]
 
 
 class ContractAndParamsTests(unittest.TestCase):
@@ -433,59 +402,6 @@ class GeometryAndIOTests(unittest.TestCase):
             # Corner must be white paper (transparent composited over white)
             self.assertEqual(bm.getpixel((0, 0)), 0)
             self.assertEqual(bm.getpixel((68, 49)), 255)
-
-
-class PackingAndRleTests(unittest.TestCase):
-    def test_masks_to_plane_bytes_bit_order_and_arbitrary_widths(self):
-        # 16x2 mask: row 0 has pixels 0, 7, 8 set; row 1 has pixel 15 set
-        bm = Image.new("1", (16, 2), 0)
-        rm = Image.new("1", (16, 2), 0)
-        for x in (0, 7, 8):
-            bm.putpixel((x, 0), 1)
-        rm.putpixel((15, 1), 1)
-
-        b_bytes, r_bytes = idith.masks_to_plane_bytes(bm, rm)
-        self.assertEqual(b_bytes, bytes([0x81, 0x80, 0x00, 0x00]))
-        self.assertEqual(r_bytes, bytes([0x00, 0x00, 0x00, 0x01]))
-
-        # Matches todo_page.pack_plane bit-for-bit on 400x300
-        _, bm400, rm400 = idith.dither_image(_make_tricolor_test_image(400, 300), 400, 300)
-        b400, r400 = idith.masks_to_plane_bytes(bm400, rm400)
-        self.assertEqual(len(b400), 15000)
-        self.assertEqual(len(r400), 15000)
-        self.assertEqual(b400, tp.pack_plane(bm400))
-        self.assertEqual(r400, tp.pack_plane(rm400))
-
-        # Validation errors
-        with self.assertRaises(ValueError):
-            idith.masks_to_plane_bytes(Image.new("1", (10, 10), 0), Image.new("1", (10, 10), 0))
-        with self.assertRaises(ValueError):
-            idith.masks_to_plane_bytes(Image.new("1", (16, 8), 0), Image.new("1", (16, 10), 0))
-
-    def test_encode_dithered_frame_rle_roundtrip_and_limits(self):
-        # 1. Simple solid image -> tiny RLE payload, fits both 12k and 32k
-        simple = Image.new("RGB", (400, 300), (255, 255, 255))
-        ImageDraw.Draw(simple).rectangle((50, 50, 350, 250), fill=(220, 20, 20))
-        res = idith.encode_dithered_frame(simple, params={"algorithm": "threshold"}, img_id="canvas")
-        for key in ("preview", "black", "red", "payload", "size", "crc", "fits_legacy_12k", "fits_32k"):
-            self.assertIn(key, res)
-        self.assertEqual(res["size"], len(res["payload"]))
-        self.assertEqual(res["crc"], tp.crc32(res["payload"]))
-        self.assertTrue(res["fits_legacy_12k"])
-        self.assertTrue(res["fits_32k"])
-        dec_b, dec_r = _decode_dual_packbits(res["payload"])
-        self.assertEqual(dec_b, res["black"])
-        self.assertEqual(dec_r, res["red"])
-
-        # 2. High-entropy noisy photo -> still fits 32k and roundtrips identically
-        noisy = Image.effect_noise((400, 300), 90).convert("RGB")
-        res_n = idith.encode_dithered_frame(noisy, params={"algorithm": "floyd_steinberg"})
-        self.assertEqual(res_n["size"], len(res_n["payload"]))
-        self.assertEqual(res_n["crc"], tp.crc32(res_n["payload"]))
-        self.assertTrue(res_n["fits_32k"], f"worst-case RLE exceeded 32KB: {res_n['size']}")
-        dec_bn, dec_rn = _decode_dual_packbits(res_n["payload"])
-        self.assertEqual(dec_bn, res_n["black"])
-        self.assertEqual(dec_rn, res_n["red"])
 
 
 class PerformanceTests(unittest.TestCase):

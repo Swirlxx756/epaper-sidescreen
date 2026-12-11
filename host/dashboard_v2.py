@@ -29,9 +29,6 @@ MODELS_WIRE_MAX = 5  # models 消息最多 5 项（固件 MODELS 面板行数上
 
 # 墨水屏 QUOTA 区域像素高度预算（与 firmware/src/dashboard_v2.cpp 保持一致）
 QUOTA_BUDGET_PX = 188   # QUOTA_BOTTOM(278) - QUOTA_TOP(90)
-QUOTA_HH = 14           # 厂商标题行高
-QUOTA_IH = 12           # 单条进度条或文本行高
-QUOTA_GAP = 4           # 厂商之间间距
 QUOTA_MAX_BARS = 4      # 单家最多展开的进度条数（对应固件 dash_model.h MAX_ITEMS）
 
 # 新鲜度阈值（秒），见契约「状态字段 st」

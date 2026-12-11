@@ -10,10 +10,12 @@
 """
 from __future__ import annotations
 
-import math
 import re
+from datetime import date
+from functools import partial
 from typing import Any, Callable
 
+import coerce
 from studio_canvas import get_font, has_cjk, text_width
 
 FONT_SIZES = (10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64)
@@ -50,12 +52,7 @@ def _pick(avail: int, sizes: tuple[int, ...], cjk: bool = False) -> int:
     return sizes[-1]
 
 
-def _clampi(v: Any, lo: int, hi: int, default: int) -> int:
-    try:
-        i = int(round(float(v)))
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return max(lo, min(hi, i))
+_clampi = partial(coerce.clamp_int, booleans=True)   # bool 当 0/1（旧 _clampi 语义）
 
 
 def _resolve_field(ctx: dict, fid: str):
@@ -116,6 +113,98 @@ def _quota_rows(ctx: dict) -> list[dict]:
     for r in bal:
         r["balance_row"] = True
     return rows + bal
+
+
+# ---------------------------------------------------------------------------
+# 天气组件共用：直接读 ctx 的富天气字典；缺字段就少画，绝不编造
+# ---------------------------------------------------------------------------
+_WEEKDAYS_EN = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
+
+
+def _wx(ctx: dict) -> dict:
+    try:
+        import studio_data
+        wx = studio_data._ctx_weather(ctx)
+        if isinstance(wx, dict):
+            return wx
+    except Exception:  # noqa: BLE001
+        pass
+    wx = ctx.get("weather") if isinstance(ctx, dict) else None
+    return wx if isinstance(wx, dict) else {}
+
+
+def _wx_daily(ctx: dict) -> list[dict]:
+    daily = _wx(ctx).get("daily")
+    return [d for d in daily if isinstance(d, dict)] if isinstance(daily, list) else []
+
+
+def _wx_icon_name(code: Any) -> str:
+    """WMO code -> studio_render 图标名（和固件 kindOf 同一套分档）。"""
+    try:
+        c = int(code)
+    except (TypeError, ValueError):
+        return "cloud"
+    if c == 0:
+        return "sun"
+    if c in (1, 2):
+        return "partly"
+    if c in (45, 48):
+        return "fog"
+    if c in (71, 73, 75, 77, 85, 86):
+        return "snow"
+    if c >= 95:
+        return "storm"
+    if (51 <= c <= 67) or (80 <= c <= 82):
+        return "rain"
+    return "cloud"
+
+
+def _fmetrics(font: str) -> tuple[int, int]:
+    try:
+        import u8g2_font as u8
+        f = u8.get(font)
+        if f is not None:
+            return u8.metrics(f)
+    except Exception:  # noqa: BLE001
+        pass
+    return (10, 2)
+
+
+def _fww(text: str, font: str = "helvB08") -> int:
+    try:
+        import u8g2_font as u8
+        f = u8.get(font)
+        if f is not None:
+            # 取 getUTF8Width 与字形墨迹宽度的较大值：既保证按固件口径排版，又不会被渲染器截断 1px
+            return max(u8.text_width(f, str(text)), u8.fw_width(f, str(text)))
+    except Exception:  # noqa: BLE001
+        pass
+    return text_width(get_font(10, "B" in font, has_cjk(str(text))), str(text))
+
+
+def _fwt(b: _B, x: int, base: int, w: int, text: str, font: str = "helvB08",
+         color: str = "black", align: str = "left") -> int:
+    """固件点阵字体的一行字：base 为基线，宽度 w 放不下时渲染器按字体截断。"""
+    s = str(text if text is not None else "")
+    if not s or w < 4:
+        return 0
+    asc, desc = _fmetrics(font)
+    h = max(4, asc + desc + 2)
+    b._add("text", x, base - asc, max(4, w), h, {
+        "text": s, "size": 10, "bold": False, "color": color, "align": align,
+        "valign": "top", "fit": "clip", "wrap": False, "upper": False, "font": font})
+    return min(w, _fww(s, font))
+
+
+def _tag(b: _B, x: int, y: int, w: int, text: str, *, font: str = "helvB08",
+         fg: str = "white", bg: str = "black", pad: int = 3) -> int:
+    """反白小标签（固件 tagRight / 天气状态标签）：返回占用宽度。"""
+    asc, _desc = _fmetrics(font)
+    tw = min(max(4, w), _fww(text, font) + pad * 2)
+    h = asc + 4
+    b.rect(x, y, tw, h, bg, "none")
+    _fwt(b, x + pad, y + asc + 2, max(4, tw - pad * 2), text, font, fg)
+    return tw
 
 
 # ---------------------------------------------------------------------------
@@ -231,10 +320,10 @@ class _B:
                                        "center": center, "center_size": _snap(center_size), "center_bold": True})
 
     def chart(self, x: int, y: int, w: int, h: int, field: str, kind: str = "bars", color: str = "black",
-              labels: str = "ends", baseline: bool = True, max_marker: bool = True) -> None:
-        self._add("chart", x, y, w, h, {"field": field, "kind": kind, "color": color, "alert_color": "red",
-                                        "labels": labels, "label_size": 10, "baseline": baseline,
-                                        "max_marker": max_marker})
+              labels: str = "ends", baseline: bool = True, max_marker: bool = True, field2: str = "") -> None:
+        self._add("chart", x, y, w, h, {"field": field, "field2": field2, "kind": kind, "color": color,
+                                        "alert_color": "red", "labels": labels, "label_size": 10,
+                                        "baseline": baseline, "max_marker": max_marker})
 
     def icon(self, x: int, y: int, size: int, name: str, field: str = "", color: str = "black",
              accent: str = "red") -> None:
@@ -277,10 +366,13 @@ def _rule_prop() -> dict:
 
 
 def _register(kind: str, label: str, category: str, variants: list[tuple[str, str]],
-              default_size: tuple[int, int], min_size: tuple[int, int], props: list[dict]):
+              default_size: tuple[int, int], min_size: tuple[int, int], props: list[dict],
+              min_by_variant: dict[str, tuple[int, int]] | None = None):
     def deco(fn):
         COMPONENTS[kind] = {"label": label, "category": category, "variants": list(variants),
                             "default_size": default_size, "min_size": min_size, "props": props}
+        if min_by_variant:
+            COMPONENTS[kind]["min_by_variant"] = dict(min_by_variant)
         _IMPL[kind] = fn
         return fn
     return deco
@@ -505,14 +597,23 @@ def _metric(b: _B, p: dict, ctx: dict) -> None:
 
 
 # ===========================================================================
-# token_total  今日 / 累计 Token 与费用
+# token_total  今日 / 累计 Token 与费用（含原 token_panel 的经典固件面板）
 # ===========================================================================
-@_register("token_total", "Token 总量", "用量",
-           [("hero", "大数字"), ("compact", "紧凑一行"), ("ring", "目标进度环")],
+@_register("token_total", "Token 用量", "用量",
+           [("hero", "大数字"), ("compact", "紧凑一行"), ("ring", "目标进度环"),
+            ("panel", "经典固件面板")],
            (188, 88), (88, 28),
-           [_rule_prop(), _pv("show_total", "显示费用与累计", "bool", True, "内容")])
+           [_rule_prop(), _pv("show_total", "显示费用与累计", "bool", True, "内容"),
+            _pv("show_badge", "显示内置 TODAY/TOTAL 角标", "bool", True, "样式",
+                when={"key": "variant", "in": ["panel"]})],
+           min_by_variant={"panel": (188, 72)})
 def _token_total(b: _B, p: dict, ctx: dict) -> None:
     v, w, h = p["variant"], b.w, b.h
+    if v == "panel":
+        # 原 token_panel：整块复用固件 Dashboard 的 TOKENS 面板（字体、字号、基线、费用都与真屏一致）
+        b._add("classic", 0, 0, min(w, 188), min(h, 72),
+               {"panel": "tokens", "hide_badge": not p["show_badge"]})
+        return
     y0 = 5 if p["rule"] else 0
     if p["rule"]:
         b.hline(0, 0, w)
@@ -575,28 +676,24 @@ def _token_total(b: _B, p: dict, ctx: dict) -> None:
 
 
 # ===========================================================================
-# token_panel  原版 Dashboard Token 面板（整块复用固件渲染）
+# quota_list  多家 / 单家额度（原 quota_list + quota_single）
 # ===========================================================================
-@_register("token_panel", "Token 总览（经典）", "用量",
-           [("classic", "经典（内置角标）"), ("no_badge", "无内置角标（配底部角标）")],
-           (188, 72), (188, 72),
-           [])
-def _token_panel(b: _B, p: dict, ctx: dict) -> None:
-    """整块复用固件 Dashboard 的 TOKENS 面板：字体、字号、基线、费用和副行都与真屏一致。
-    no_badge 变体会擦掉面板内的 TODAY/TOTAL 角标，把口径标签留给底部状态栏。"""
-    b._add("classic", 0, 0, min(b.w, 188), min(b.h, 72),
-           {"panel": "tokens", "hide_badge": p["variant"] == "no_badge"})
+_PROVIDERS = [("claude", "Claude"), ("codex", "Codex"), ("antigravity", "Antigravity"),
+              ("opencode", "OpenCode"), ("deepseek", "DeepSeek"), ("zai", "GLM")]
+_PROVIDERS_ALL = [("all", "全部厂商")] + _PROVIDERS
 
-
-# ===========================================================================
-# quota_list  多家额度
-# ===========================================================================
-@_register("quota_list", "额度列表", "用量",
+@_register("quota_list", "额度", "用量",
            [("bars", "进度条列表"), ("rings", "迷你圆环"), ("table", "紧凑文字表")],
-           (188, 150), (88, 36),
-           [_rule_prop(), _pv("max_rows", "最多厂商数", "int", 4, "内容", min=1, max=8, step=1)])
+           (188, 150), (72, 36),
+           [_rule_prop(),
+            _pv("provider", "厂商（单家视图）", "choice", "all", "数据", options=list(_PROVIDERS_ALL)),
+            _pv("max_rows", "最多厂商数", "int", 4, "内容", min=1, max=8, step=1,
+                when={"key": "provider", "in": ["all"]})])
 def _quota_list(b: _B, p: dict, ctx: dict) -> None:
     v, w, h = p["variant"], b.w, b.h
+    if p["provider"] != "all":
+        _quota_single_layout(b, p, ctx)
+        return
     rows_all = _quota_rows(ctx)
     maxr = p["max_rows"]
     y0 = 0
@@ -675,18 +772,10 @@ def _quota_list(b: _B, p: dict, ctx: dict) -> None:
         b.bar(0, base + 6, w, 6, r["fid"], None, "auto", "line")
 
 
-# ===========================================================================
-# quota_single  单家额度（用 harness.<key>.win.N）
-# ===========================================================================
-_PROVIDERS = [("claude", "Claude"), ("codex", "Codex"), ("antigravity", "Antigravity"),
-              ("opencode", "OpenCode"), ("deepseek", "DeepSeek"), ("zai", "GLM")]
-
-
-@_register("quota_single", "单家额度", "用量",
-           [("rings", "双窗口环"), ("bars", "条形")],
-           (140, 104), (72, 44),
-           [_rule_prop(), _pv("provider", "厂商", "choice", "claude", "数据", options=list(_PROVIDERS))])
-def _quota_single(b: _B, p: dict, ctx: dict) -> None:
+# ---------------------------------------------------------------------------
+# 单家视图（原 quota_single）：provider != all 时由 quota_list 分派到这里
+# ---------------------------------------------------------------------------
+def _quota_single_layout(b: _B, p: dict, ctx: dict) -> None:
     v, w, h = p["variant"], b.w, b.h
     key = p["provider"]
     hs = _harnesses(ctx)
@@ -703,7 +792,7 @@ def _quota_single(b: _B, p: dict, ctx: dict) -> None:
         b.tx(0, min(h - 1, top + _ink(size) + 8 + 12), w, "{" + fid + "|sub}", 12, False)
         return
     n = len(wins)
-    if v == "bars":
+    if v in ("bars", "table"):
         room = h - top
         rh = max(24, min(44, room // n))
         for i, wd in enumerate(wins):
@@ -739,8 +828,8 @@ def _quota_single(b: _B, p: dict, ctx: dict) -> None:
 # ===========================================================================
 # weather_now  天气
 # ===========================================================================
-@_register("weather_now", "天气", "天气",
-           [("hero", "大温度 + 图标"), ("line", "紧凑一行"), ("rain", "带 12h 降雨柱")],
+@_register("weather_now", "当前天气", "天气",
+           [("hero", "大温度 + 图标"), ("line", "紧凑一行")],
            (188, 84), (88, 28),
            [_rule_prop(), _pv("detail", "显示体感与湿度", "bool", True, "内容")])
 def _weather_now(b: _B, p: dict, ctx: dict) -> None:
@@ -760,21 +849,6 @@ def _weather_now(b: _B, p: dict, ctx: dict) -> None:
         rest = w - x0 - tw - 8
         if rest >= 40:
             b.tx(x0 + tw + 8, 0, rest, "{wx.temp|sub}", 12, False, mid=mid)
-        return
-    if v == "rain":
-        tsz = _pick(min(room // 3, 30), (32, 28, 24, 20, 16), False)
-        isz = min(max(16, room // 3), max(24, _ink(tsz) + 4), 40)
-        b.tx(0, y0 + _ink(tsz), max(8, w - isz - 8), "{wx.temp}", tsz, True)
-        b.icon(w - isz, y0, isz, "weather")
-        sub_row = room >= 110 and w - isz - 8 > 70
-        if sub_row:
-            b.tx(0, y0 + _ink(tsz) + 8 + 12, w - isz - 8, "{wx.temp|sub}", 12, False)
-        cy = y0 + max(_ink(tsz) + 8 + (20 if sub_row else 0), isz) + 6
-        ch = h - cy
-        if ch >= 24:
-            rw_ = b.txr(w, cy + 8, max(8, w // 2), "MAX {wx.rain_prob_12h}", 10, True, upper=True)
-            b.lab(0, cy + 8, max(8, w - rw_ - 8), "RAIN 12H")
-            b.chart(0, cy + 14, w, ch - 14, "wx.hourly_rain_12h", "bars", "black", "ends", True, True)
         return
     # hero
     isz = max(16, min(room - 4, 48, w * 30 // 100))
@@ -800,14 +874,19 @@ def _weather_now(b: _B, p: dict, ctx: dict) -> None:
 
 
 # ===========================================================================
-# weather_12h
+# weather_hourly  12 小时逐时天气（原 weather_12h + weather_now 的降雨柱）
 # ===========================================================================
-@_register("weather_12h", "12 小时天气", "天气",
-           [("curve", "温度曲线"), ("rain", "降雨柱"), ("area", "温度面积")],
+@_register("weather_hourly", "逐时天气", "天气",
+           [("overlay", "温度 + 降雨叠加"), ("curve", "温度曲线"), ("rain", "降雨柱"), ("area", "温度面积")],
            (184, 76), (80, 40),
            [_rule_prop()])
-def _weather_12h(b: _B, p: dict, ctx: dict) -> None:
+def _weather_hourly(b: _B, p: dict, ctx: dict) -> None:
     v, w, h = p["variant"], b.w, b.h
+    if v == "overlay":
+        top = b.head(p, "NEXT 12H", "RAIN MAX {wx.rain_prob_12h}")
+        b.chart(0, top, w, h - top, "wx.hourly_temp_12h", "overlay", "black", "all", True, True,
+                field2="wx.hourly_rain_12h")
+        return
     if v == "rain":
         top = b.head(p, "RAIN 12H", "MAX {wx.rain_prob_12h}")
         b.chart(0, top, w, h - top, "wx.hourly_rain_12h", "bars", "black", "ends", True, True)
@@ -815,6 +894,410 @@ def _weather_12h(b: _B, p: dict, ctx: dict) -> None:
         top = b.head(p, "TEMP 12H", "{wx.hourly_temp_12h}")
         b.chart(0, top, w, h - top, "wx.hourly_temp_12h", "line" if v == "curve" else "area", "black", "ends",
                 True, True)
+
+
+# ===========================================================================
+# weather_header  城市 + 日期标题（固件左上角标题行）
+# ===========================================================================
+@_register("weather_header", "城市标题", "天气",
+           [("full", "城市 + 日期"), ("compact", "只用城市")],
+           (188, 24), (64, 14),
+           [_rule_prop(), _pv("show_date", "显示日期与星期", "bool", True, "内容")])
+def _weather_header(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    y0 = 5 if p["rule"] else 0
+    if p["rule"]:
+        b.hline(0, 0, w)
+    room = h - y0
+    base = y0 + max(8, min(15, room))
+    right = w
+    if v == "full" and p["show_date"]:
+        wd = str(_resolve_field(ctx, "wx.weekday").value or "")
+        dt = str(_resolve_field(ctx, "wx.updated_date").value or "")
+        if wd and wd != "--":
+            ww = min(_fww(wd, "helvB10"), max(0, w // 3))
+            if ww >= 8:
+                _fwt(b, w - ww, base, ww, wd, "helvB10", "red")
+                right = w - ww - 5
+        if dt and dt != "--":
+            dw = min(_fww(dt, "helvB10"), max(0, w // 3))
+            if dw >= 8 and right - dw - 4 >= w // 3:
+                _fwt(b, right - dw, base, dw, dt, "helvB10", "black")
+                right -= dw + 6
+    place = str(_resolve_field(ctx, "wx.place").value or "")
+    place = place.upper() or "--"
+    b.tx(0, base, max(8, right), _esc(place), 14, True, "left", "black", upper=True)
+
+
+# ===========================================================================
+# weather_updated  天气更新时间（固件底栏 UPD HH:MM）
+# ===========================================================================
+@_register("weather_updated", "更新时间", "天气",
+           [("line", "状态行"), ("full", "日期 + 时间"), ("badge", "反白时间")],
+           (188, 20), (60, 14),
+           [_rule_prop()])
+def _weather_updated(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    y0 = 5 if p["rule"] else 0
+    if p["rule"]:
+        b.hline(0, 0, w)
+    room = h - y0
+    tm = str(_resolve_field(ctx, "wx.updated_time").value or "")
+    tm = tm if tm and tm != "--" else "--"
+    up = f"UPD {tm}"
+    mid = y0 + room // 2
+    if v == "badge":
+        asc, _ = _fmetrics("helvB08")
+        tw = min(w, _fww(up, "helvB08") + 6)
+        _tag(b, max(0, w - tw), y0 + max(0, (room - (asc + 4)) // 2), tw, up)
+        return
+    if v == "full":
+        dt = str(_resolve_field(ctx, "wx.updated_date").value or "")
+        if dt and dt != "--":
+            _fwt(b, 0, mid + 4, max(8, w // 3), dt, "helvB08", "black")
+        _fwt(b, w // 3, mid + 4, max(8, w - w // 3), up, "helvR08", "black", "right")
+        return
+    _fwt(b, 0, mid + 4, max(8, w // 2), "WEATHER", "helvB08", "black")
+    _fwt(b, w // 2, mid + 4, max(8, w - w // 2), up, "helvR08", "black", "right")
+
+
+# ===========================================================================
+# weather_cond_tag  反白天气状态标签（固件 ROW3 的 CLEAR / PARTLY CLOUDY 标签）
+# ===========================================================================
+@_register("weather_cond_tag", "天气标签", "天气",
+           [("solid", "反白标签"), ("outline", "描边标签")],
+           (140, 24), (60, 16),
+           [_rule_prop(),
+            _pv("text", "文字", "choice", "en", "内容", options=[("en", "英文"), ("cn", "中文")]),
+            _pv("show_feels", "显示体感温度", "bool", True, "内容")])
+def _weather_cond_tag(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    y0 = 5 if p["rule"] else 0
+    if p["rule"]:
+        b.hline(0, 0, w)
+    room = h - y0
+    use_sys = p["text"] == "cn"
+    font = "helvB08"
+    wx = _wx(ctx)
+    if "code" in wx:
+        cond = str(_resolve_field(ctx, "wx.cond_en" if p["text"] == "en" else "wx.cond").value or "--")
+    else:
+        cond = "--"
+    feels = str(_resolve_field(ctx, "wx.feels_like").value or "--")
+    feels_txt = f"FEELS {feels.replace('°C', '°').replace('°F', '°')}"
+    if use_sys:
+        size = 12
+        tag_h = _ink(size, True) + 4
+        cw = text_width(get_font(size, True, True), cond)
+        asc = 0
+    else:
+        asc, _ = _fmetrics(font)
+        tag_h = asc + 4
+        cw = _fww(cond, font)
+    tag_y = y0 + max(0, (room - tag_h) // 2)
+    show_feels = bool(p["show_feels"]) and room >= tag_h and w >= 100
+    fw = _fww(feels_txt, "helvR08") if show_feels else 0
+    max_tag = w - (fw + 8 if show_feels else 0)
+    tw = min(max(8, max_tag), max(8, cw + 6))
+    if v == "outline":
+        b.rect(0, tag_y, tw, tag_h, "none", "black")
+        color = "black"
+    else:
+        b.rect(0, tag_y, tw, tag_h, "black", "none")
+        color = "white"
+    if use_sys:
+        b.tx(3, tag_y + tag_h - 4, max(4, tw - 6), _esc(cond), size, True, "left", color)
+    else:
+        _fwt(b, 3, tag_y + asc + 2, max(4, tw - 6), _esc(cond), font, color)
+    if show_feels and tw + fw + 8 <= w:
+        _fwt(b, w - fw, tag_y + (asc + 2 if not use_sys else tag_h - 4), fw, _esc(feels_txt),
+             "helvR08", "black")
+
+
+# ===========================================================================
+# weather_alert  天气预警（固件 RANGE 标题行的红点 + 红色小字）
+# ===========================================================================
+@_register("weather_alert", "天气预警", "天气",
+           [("dot", "红点 + 文本"), ("tag", "反白标签"), ("bar", "满宽色条")],
+           (140, 22), (60, 14),
+           [_rule_prop(), _pv("show_sub", "显示详情", "bool", False, "内容")])
+def _weather_alert(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    y0 = 5 if p["rule"] else 0
+    if p["rule"]:
+        b.hline(0, 0, w)
+    room = h - y0
+    rf = _resolve_field(ctx, "wx.alert")
+    wx = _wx(ctx)
+    has_wx = any(k in wx for k in ("code", "temp", "temp_c", "wind", "wind_speed", "precipitation", "daily", "hourly"))
+    txt = str(getattr(rf, "value", "") or "--") if has_wx else "--"
+    sub = str(getattr(rf, "sub", "") or "") if has_wx else ""
+    alert = bool(getattr(rf, "is_alert", False)) and has_wx
+    col = "red" if alert else "black"
+    if v == "dot":
+        dot = 5
+        mid = y0 + room // 2
+        b.rect(0, mid - dot // 2, dot, dot, col, "none")
+        b.tx(dot + 6, mid + 4, max(8, w - dot - 6), _esc(txt), 12, True, "left", col)
+        return
+    if v == "tag":
+        tag_h = _ink(10, True) + 4
+        tw = min(w, max(8, text_width(get_font(10, True, has_cjk(txt)), txt) + 7))
+        ty = y0 + max(0, (room - tag_h) // 2)
+        b.rect(0, ty, tw, tag_h, col, "none")
+        b.tx(3, ty + tag_h - 4, max(4, tw - 6), _esc(txt), 10, True, "left", "white")
+        return
+    # bar
+    two = bool(p["show_sub"] and sub and room >= 28)
+    bh = min(room, 26 if two else 18) if room >= 14 else room
+    by = y0 + max(0, (room - bh) // 2)
+    b.rect(0, by, w, bh, col, "none")
+    if two:
+        b.tx(4, by + 12, max(8, w - 8), _esc(txt), 12, True, "left", "white")
+        b.tx(4, by + 24, max(8, w - 8), _esc(sub), 10, False, "left", "white")
+    else:
+        b.tx(4, by + bh // 2 + 4, max(8, w - 8), _esc(txt), 12, True, "left", "white")
+
+
+# ===========================================================================
+# weather_range  今日温度区间条（固件 TODAY RANGE：低..高 + 红色 NOW 标记）
+# ===========================================================================
+def _range_values(ctx: dict) -> tuple[float | None, str, str, str]:
+    rf = _resolve_field(ctx, "wx.range_pct")
+    pct = float(rf.pct) if (rf is not None and rf.pct is not None) else None
+    lo = str(_resolve_field(ctx, "wx.lo").value or "--")
+    hi = str(_resolve_field(ctx, "wx.hi").value or "--")
+    cur = str(_resolve_field(ctx, "wx.temp").value or "--")
+    return pct, lo, hi, cur
+
+
+@_register("weather_range", "温度区间", "天气",
+           [("bar", "区间条"), ("line", "一行")],
+           (184, 52), (88, 28),
+           [_rule_prop(), _pv("show_now", "标出当前温度", "bool", True, "内容")])
+def _weather_range(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    y0 = 5 if p["rule"] else 0
+    if p["rule"]:
+        b.hline(0, 0, w)
+    room = h - y0
+    pct, lo, hi, cur = _range_values(ctx)
+    if pct is None:
+        b.tx(0, 0, w, "--", 12, False, "center", mid=y0 + room // 2)
+        return
+    pct = max(0.0, min(100.0, pct))
+    lo = lo if lo and lo != "--" else "-"
+    hi = hi if hi and hi != "--" else "-"
+    cur_txt = f"NOW {cur.replace('°C', '°').replace('°F', '°')}" if cur and cur != "--" else "NOW --"
+    if v == "line":
+        mid = y0 + room // 2
+        lw = _fwt(b, 0, mid + 4, max(8, w // 5), lo, "helvB10", "black")
+        hw = _fwt(b, w - max(8, w // 5), mid + 4, max(8, w // 5), hi, "helvB10", "black", "right")
+        bx0, bx1 = lw + 6, w - hw - 6
+        if bx1 - bx0 >= 12:
+            by = mid - 3
+            mx = bx0 + int(round((bx1 - bx0) * pct / 100.0))
+            b.rect(bx0, by, bx1 - bx0, 6, "none", "black")
+            if mx > bx0:
+                b.rect(bx0 + 1, by + 1, max(1, mx - bx0 - 1), 4, "black", "none")
+            b.icon(max(0, mx - 4), max(0, by - 10), 8, "tri_down", color="red")
+        return
+    # bar
+    show_title = room >= 34
+    if show_title:
+        b.lab(0, y0 + 8, w, "TODAY RANGE")
+    bar_h = 9 if room >= 30 else 6
+    bar_y = y0 + (15 if show_title else 0) + (14 if (p["show_now"] and room >= 42) else 4)
+    bar_y = min(bar_y, max(y0 + 2, h - bar_h - 10))
+    lo_w = _fww(lo, "helvB10")
+    hi_w = _fww(hi, "helvB10")
+    bx0 = min(w // 3, lo_w + 8)
+    bx1 = max(bx0 + 8, w - min(w // 3, hi_w + 8))
+    if bx1 - bx0 >= 8:
+        mx = bx0 + int(round((bx1 - bx0) * pct / 100.0))
+        b.rect(bx0, bar_y, bx1 - bx0 + 1, bar_h, "none", "black")
+        if mx > bx0:
+            b.rect(bx0, bar_y, max(1, mx - bx0), bar_h, "black", "none")
+        if p["show_now"] and room >= 42:
+            tw = _fww(cur_txt, "helvB08")
+            tx = max(0, min(w - tw, mx - tw // 2))
+            _fwt(b, tx, bar_y - 12, max(8, tw + 2), _esc(cur_txt), "helvB08", "black")
+            b.icon(max(0, mx - 4), max(0, bar_y - 10), 8, "tri_down", color="red")
+    _fwt(b, 0, bar_y + bar_h, max(8, w // 3), lo, "helvB10", "black")
+    _fwt(b, w - max(8, w // 3), bar_y + bar_h, max(8, w // 3), hi, "helvB10", "black", "right")
+
+
+# ===========================================================================
+# weather_metrics  湿度 / 风 / 紫外线 / 气压 / 日出日落指标
+# ===========================================================================
+_METRICS = [("rain", "RAIN CHANCE", "wx.rain_prob_12h"),
+            ("humidity", "HUMIDITY", "wx.humidity"),
+            ("wind", "WIND", "wx.wind"),
+            ("uv", "UV", "wx.uv"),
+            ("pressure", "PRESSURE", "wx.pressure"),
+            ("daylight", "SUNRISE / SET", "wx.daylight")]
+
+
+def _metric_items(p: dict) -> list[tuple[str, str, str]]:
+    return [(lab, fid, key) for key, lab, fid in _METRICS if p.get(key)] or [("HUMIDITY", "wx.humidity", "humidity")]
+
+
+@_register("weather_metrics", "天气指标", "天气",
+           [("rows", "指标行"), ("grid", "两列网格")],
+           (188, 128), (88, 40),
+           [_rule_prop(),
+            _pv("rain", "降雨概率", "bool", True, "内容"),
+            _pv("humidity", "湿度", "bool", True, "内容"),
+            _pv("wind", "风", "bool", True, "内容"),
+            _pv("uv", "紫外线", "bool", True, "内容"),
+            _pv("pressure", "气压", "bool", True, "内容"),
+            _pv("daylight", "日出日落", "bool", True, "内容")])
+def _weather_metrics(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    items = _metric_items(p)
+    if v == "grid":
+        top = b.head(p, "TODAY")
+        room = h - top
+        n = len(items)
+        rows = -(-n // 2)
+        if room < 8:
+            b.tx(0, 0, w, "--", 10, False, "center", mid=top + max(1, room // 2))
+            return
+        cell_h = max(8, room // rows)
+        cell_w = max(8, w // 2)
+        wx = _wx(ctx)
+        for i, (lab, fid, _key) in enumerate(items):
+            cx = (i % 2) * cell_w
+            cy = top + (i // 2) * cell_h
+            rf = _resolve_field(ctx, fid)
+            if fid == "wx.rain_prob_12h" and not (wx.get("hourly") or wx.get("daily")):
+                rf = None
+            col = "red" if (rf is not None and rf.is_alert) else "black"
+            _fwt(b, cx, cy + 8, max(8, cell_w - 4), lab, "helvB08", "black")
+            val = f"{{{fid}}}" if rf is not None else "--"
+            size = 14 if cell_h >= 28 else 12
+            b.tx(cx, cy + min(cell_h - 2, 8 + 8 + 12), max(8, cell_w - 4), val, size, True, "left", col)
+        return
+    top = b.head(p, "TODAY")
+    room = h - top
+    if room < 10:
+        b.tx(0, 0, w, "--", 10, False, "center", mid=top + max(1, room // 2))
+        return
+    n = max(1, min(len(items), room // 14))
+    pitch = room // n
+    wx = _wx(ctx)
+    for i, (lab, fid, _key) in enumerate(items[:n]):
+        base = top + i * pitch + min(pitch, 22) - 5
+        rf = _resolve_field(ctx, fid)
+        if fid == "wx.rain_prob_12h" and not (wx.get("hourly") or wx.get("daily")):
+            rf = None
+        col = "red" if (rf is not None and rf.is_alert) else "black"
+        val = f"{{{fid}}}" if rf is not None else "--"
+        vw = min(max(8, w * 3 // 5), _fww(str(getattr(rf, "value", "--") or "--"), "helvB10") + 2)
+        _fwt(b, 0, base, max(8, w - vw - 6), lab, "helvR08", "black")
+        _fwt(b, w - vw, base, vw, val, "helvB10", col, "right")
+
+
+# ===========================================================================
+# weather_daily  逐日预报（固件 3 DAYS：星期 / 图标 / 高低温 / 降雨%）
+# ===========================================================================
+def _day_rows(ctx: dict, n_max: int) -> list[dict]:
+    def iv(v):
+        try:
+            return int(round(float(v)))
+        except (TypeError, ValueError):
+            return None
+
+    out = []
+    for idx, d in enumerate(_wx_daily(ctx)[:n_max]):
+        dt = None
+        try:
+            dt = date.fromisoformat(str(d.get("date") or "")[:10])
+        except ValueError:
+            pass
+        hi = iv(d.get("tmax"))
+        lo = iv(d.get("tmin"))
+        out.append({
+            "label": _WEEKDAYS_EN[dt.weekday()] if dt else "--",
+            "code": iv(d.get("code")),
+            "hi": hi if hi is not None else iv(d.get("tmax_c")),
+            "lo": lo if lo is not None else iv(d.get("tmin_c")),
+            "pop": iv(d.get("pop")),
+        })
+    return out
+
+
+@_register("weather_daily", "逐日预报", "天气",
+           [("rows", "逐日列表"), ("compact", "紧凑文字")],
+           (184, 132), (88, 54),
+           [_rule_prop(), _pv("days", "显示天数", "int", 3, "内容", min=1, max=5, step=1),
+            _pv("show_rain", "显示降雨概率", "bool", True, "内容"),
+            _pv("show_icon", "显示天气图标", "bool", True, "内容")])
+def _weather_daily(b: _B, p: dict, ctx: dict) -> None:
+    v, w, h = p["variant"], b.w, b.h
+    rows = _day_rows(ctx, int(p["days"]))
+    if v == "compact":
+        top = b.head(p, f"{len(rows) or p['days']} DAYS")
+        room = h - top
+        if not rows:
+            b.tx(0, top + 12, w, "--", 12, False)
+            return
+        n = len(rows)
+        pitch = max(10, room // n)
+        for i, d in enumerate(rows):
+            base = top + i * pitch + min(12, pitch) - 2
+            _fwt(b, 0, base, max(8, w // 4), d["label"], "helvB08", "black")
+            hi = f"{d['hi']}°" if isinstance(d["hi"], int) else "--"
+            lo = f"{d['lo']}°" if isinstance(d["lo"], int) else "--"
+            _fwt(b, w // 4, base, max(8, w // 2), f"{hi}/{lo}", "helvB10", "black")
+            if p["show_rain"]:
+                pop = f"{d['pop']}%" if isinstance(d["pop"], int) else "--"
+                alert = isinstance(d["pop"], int) and d["pop"] >= 60
+                _fwt(b, w - max(8, w // 4), base, max(8, w // 4), pop, "helvB10",
+                     "red" if alert else "black", "right")
+        return
+    # rows
+    top = b.head(p, f"{len(rows) or p['days']} DAYS", "HI / LO · RAIN" if p["show_rain"] else "HI / LO")
+    room = h - top
+    if not rows:
+        b.tx(0, top + 12, w, "--", 12, False)
+        return
+    n = len(rows)
+    pitch = max(10, room // n)
+    icon_s = min(28, max(10, pitch - 6), max(10, w // 5))
+    name_w = min(52, max(28, w * 27 // 100))
+    for i, d in enumerate(rows):
+        ry = top + i * pitch
+        anchor = ry + min(pitch // 2 + 2, pitch - 4)
+        base = anchor + 5
+        _fwt(b, 0, base, max(8, name_w - 2), d["label"], "helvB12", "black")
+        x = name_w
+        if p["show_icon"] and d.get("code") is not None:
+            b.icon(x, max(ry, anchor - icon_s // 2), icon_s, _wx_icon_name(d["code"]), color="black", accent="black")
+            x += icon_s + 4
+        hi = f"{d['hi']}°" if isinstance(d["hi"], int) else "--"
+        lo = f"{d['lo']}°" if isinstance(d["lo"], int) else "--"
+        rain_w = 0
+        if p["show_rain"]:
+            pop = f"{d['pop']}%" if isinstance(d["pop"], int) else "--"
+            rain_w = max(18, _fww(pop, "helvB10") + 12)
+            alert = isinstance(d["pop"], int) and d["pop"] >= 60
+            _fwt(b, w - rain_w + 10, base, max(8, rain_w - 10), pop, "helvB10",
+                 "red" if alert else "black", "right")
+            b.icon(max(x, w - rain_w), max(ry, anchor - 5), 10, "drop", color="red" if alert else "black",
+                   accent="red" if alert else "black")
+        avail = w - x - rain_w - 4
+        hi_w = _fww(hi, "helvB10")
+        lo_w = _fww(lo, "helvR10")
+        total = hi_w + lo_w + 11
+        if avail >= total:
+            _fwt(b, x, base, hi_w + 1, hi, "helvB10", "black")
+            _fwt(b, x + hi_w + 2, base, 8, "/", "helvR10", "black")
+            _fwt(b, x + hi_w + 9, base, lo_w + 1, lo, "helvR10", "black")
+        elif avail >= 12:
+            _fwt(b, x, base, avail, f"{hi}/{lo}", "helvB10", "black")
+        if i < n - 1:
+            b.hline(0, ry + pitch - 1, w, "black", "dither")
 
 
 # ===========================================================================
@@ -1092,10 +1575,15 @@ def _now(ctx: dict):
     return n if hasattr(n, "year") and hasattr(n, "isocalendar") else datetime.now()
 
 
-@_register("clock_date", "日期 / 时间", "时间",
-           [("date", "大日期"), ("time", "大时间"), ("line", "一行")],
+@_register("clock_date", "日期 / 倒数", "时间",
+           [("date", "大日期"), ("time", "大时间"), ("line", "一行"),
+            ("days", "倒数日"), ("slogan", "标语"), ("both", "倒数 + 标语")],
            (120, 72), (56, 24),
-           [_rule_prop()])
+           [_rule_prop(),
+            _pv("title", "标题（空=用倒数日名称）", "text", "", "内容",
+                when={"key": "variant", "in": ["days", "both"]}),
+            _pv("text", "标语（空=用自定义标语字段）", "text", "", "内容", multiline=True, template=True,
+                when={"key": "variant", "in": ["slogan", "both"]})])
 def _clock_date(b: _B, p: dict, ctx: dict) -> None:
     v, w, h = p["variant"], b.w, b.h
     now = _now(ctx)
@@ -1103,6 +1591,9 @@ def _clock_date(b: _B, p: dict, ctx: dict) -> None:
     if p["rule"]:
         b.hline(0, 0, w)
     room = h - y0
+    if v in ("days", "slogan", "both"):
+        _countdown_body(b, p, ctx, y0, room)
+        return
     if v == "line":
         mid = y0 + room // 2
         cw = b.txr(w, 0, w // 2 if w >= 100 else w, "{time.clock}", 16 if room >= 16 else 12, True, mid=mid)
@@ -1174,20 +1665,10 @@ def _status_bar(b: _B, p: dict, ctx: dict) -> None:
 
 
 # ===========================================================================
-# countdown
+# 倒数日 / 标语（原 countdown，现为 clock_date 的 days / slogan / both 样式）
 # ===========================================================================
-@_register("countdown", "倒数日 / 标语", "时间",
-           [("days", "倒数日"), ("slogan", "标语"), ("both", "倒数 + 标语")],
-           (120, 72), (56, 24),
-           [_rule_prop(),
-            _pv("title", "标题（空=用倒数日名称）", "text", "", "内容"),
-            _pv("text", "标语（空=用自定义标语字段）", "text", "", "内容", multiline=True, template=True)])
-def _countdown(b: _B, p: dict, ctx: dict) -> None:
+def _countdown_body(b: _B, p: dict, ctx: dict, y0: int, room: int) -> None:
     v, w, h = p["variant"], b.w, b.h
-    y0 = 5 if p["rule"] else 0
-    if p["rule"]:
-        b.hline(0, 0, w)
-    room = h - y0
     slogan = p["text"].strip() or "{custom.text}"
     title = p["title"].strip() or "{custom.countdown|label}"
     if v == "slogan":
@@ -1350,16 +1831,7 @@ def _norm_item(item: dict, raw: Any) -> Any:
     if kind == "bool":
         return raw if isinstance(raw, bool) else default
     if kind == "int":
-        if isinstance(raw, bool):
-            return default
-        if isinstance(raw, str):
-            try:
-                raw = float(raw.strip())
-            except ValueError:
-                return default
-        if not isinstance(raw, (int, float)) or raw != raw or abs(raw) == float("inf"):
-            return default
-        return max(item["min"], min(item["max"], int(round(raw))))
+        return coerce.clamp_int(raw, item["min"], item["max"], default)
     if kind == "choice":
         for o in item.get("options", []):
             if raw == o[0] and type(raw) is type(o[0]):

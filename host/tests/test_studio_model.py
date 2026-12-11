@@ -38,7 +38,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(keys("bar"), {"field", "value", "color", "track", "style", "segments", "invert", "direction"})
         self.assertEqual(keys("ring"), {"field", "value", "thickness", "color", "track", "sweep",
                                         "center", "center_size", "center_bold"})
-        self.assertEqual(keys("chart"), {"field", "kind", "color", "alert_color", "labels", "label_size",
+        self.assertEqual(keys("chart"), {"field", "field2", "kind", "color", "alert_color", "labels", "label_size",
                                          "baseline", "max_marker", "last_marker", "font"})
         self.assertEqual(keys("icon"), {"name", "field", "color", "accent"})
         self.assertTrue({"path", "algorithm", "fit"} <= keys("image"))
@@ -182,8 +182,8 @@ class ClassicTests(unittest.TestCase):
         self.assertEqual(sm.normalize_props("rect", {"dash": "dither"})["dash"], "solid")
 
 
-DEFAULT_UI = {"left_w": 240, "right_w": 300, "tab": "add", "collapsed": [], "sidebar_split": 0.62,
-              "collapsed_set": False}
+DEFAULT_UI = {"left_w": 240, "right_w": 260, "tab": "add", "collapsed": [], "sidebar_split": 0.62,
+              "dock_collapsed": False, "dock_folded": [], "collapsed_set": False}
 
 
 class UiPrefTests(unittest.TestCase):
@@ -196,6 +196,16 @@ class UiPrefTests(unittest.TestCase):
         self.assertEqual(sm.normalize_ui({"sidebar_split": "x", "collapsed": "abc"}),
                          {**DEFAULT_UI})
         self.assertEqual(sm.normalize_ui({"sidebar_split": True})["sidebar_split"], 0.62)
+
+    def test_dock_defaults_and_normalization(self):
+        ui = sm.normalize_ui({})
+        self.assertEqual((ui["right_w"], ui["dock_collapsed"], ui["dock_folded"]), (260, False, []))
+        self.assertEqual(sm.normalize_ui({"right_w": 300})["right_w"], 300)   # 不再把 300 当未设置
+        ui = sm.normalize_ui({"dock_collapsed": True, "dock_folded": ["props", "x", "layers", "props", 3]})
+        self.assertIs(ui["dock_collapsed"], True)
+        self.assertEqual(ui["dock_folded"], ["layers", "props"])
+        self.assertIs(sm.normalize_ui({"dock_collapsed": 1})["dock_collapsed"], False)
+        self.assertEqual(sm.normalize_ui({"dock_folded": "layers"})["dock_folded"], [])
 
     def test_collapsed_set_flag_cases(self):
         # ① 输入里 collapsed_set is True → True（即使 collapsed 为空）

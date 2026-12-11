@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""托盘图标、开机自启、单实例互斥量与轻量 Tk 适配组件。"""
+"""托盘图标、开机自启、单实例互斥量与窗口释放配置（无界面依赖）。
+
+原 gui_tray.py 里与 Tk 无关的部分；托盘实现已随 Tk 界面删除，Qt 用 QSystemTrayIcon。
+"""
 from __future__ import annotations
 
-import queue
 import sys
 from pathlib import Path
 
@@ -10,6 +12,7 @@ TRAY_TITLE = "墨水屏副屏"
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "EpaperSidescreenHost"
 SINGLE_INSTANCE_MUTEX = "Local\\EpaperSidescreenHostGui"
+RELEASE_KEY = "tray_release_min"        # config 顶层：关窗回托盘后多久释放窗口界面（分钟；0 立即，-1 不释放）
 
 
 def autostart_command(python: str | Path | None = None, script: Path | None = None) -> str:
@@ -17,7 +20,7 @@ def autostart_command(python: str | Path | None = None, script: Path | None = No
     exe = Path(python or sys.executable)
     if exe.name.lower() == "python.exe" and exe.with_name("pythonw.exe").exists():
         exe = exe.with_name("pythonw.exe")
-    target = script or Path(__file__).resolve().with_name("gui.py")
+    target = script or Path(__file__).resolve().parents[1] / "gui.py"
     return f'"{exe}" "{target}" --tray'
 
 
@@ -76,31 +79,6 @@ def tray_image(size: int = 64):
     return img.resize((size, size), Image.Resampling.LANCZOS)
 
 
-class Tray:
-    """pystray 托盘图标，跑在自己的线程里。菜单只往窗口的事件队列放 ("tray", "show" / "quit")，
-    tkinter 只在窗口线程里动。左键单击 = 显示窗口。"""
-
-    def __init__(self, events: queue.Queue):
-        import pystray
-        menu = pystray.Menu(
-            pystray.MenuItem("显示窗口", lambda icon, item: events.put(("tray", "show")), default=True),
-            pystray.MenuItem("退出", lambda icon, item: events.put(("tray", "quit"))))
-        self.icon = pystray.Icon("epaper-sidescreen", tray_image(), TRAY_TITLE, menu)
-        self.icon.run_detached()
-
-    def set_title(self, text: str) -> None:
-        self.icon.title = text[:127]   # Windows 托盘提示最多 128 字符
-
-    def notify(self, text: str) -> None:
-        try:
-            self.icon.notify(text, TRAY_TITLE)
-        except Exception:  # noqa: BLE001 - 通知只是提示，失败不影响运行
-            pass
-
-    def stop(self) -> None:
-        self.icon.stop()
-
-
 def acquire_single_instance(name: str = SINGLE_INSTANCE_MUTEX):
     """Windows 命名互斥量：第一个实例拿到句柄（要一直留着）；已经有实例在跑时返回 None。非 Windows 不限制。"""
     try:
@@ -113,65 +91,3 @@ def acquire_single_instance(name: str = SINGLE_INSTANCE_MUTEX):
         k32.CloseHandle(handle)
         return None
     return handle
-
-
-class _MenuEntry:
-    """菜单项的按钮替身：保留 configure(state=) / cget / state / invoke，原来按钮的调用方不用改。"""
-
-    def __init__(self, menu, index: int):
-        self.menu, self.index = menu, index
-
-    def configure(self, **kw) -> None:
-        if "state" in kw:
-            self.menu.entryconfigure(self.index, state="normal" if str(kw["state"]) == "normal" else "disabled")
-
-    config = configure
-
-    def cget(self, key: str):
-        return self.menu.entrycget(self.index, key)
-
-    def state(self, spec=None):
-        if spec is None:
-            return (self.cget("state"),) if self.cget("state") == "disabled" else ()
-        if "disabled" in spec:
-            self.configure(state="disabled")
-        elif "!disabled" in spec:
-            self.configure(state="normal")
-        return ()
-
-    def invoke(self) -> None:
-        self.menu.invoke(self.index)
-
-
-class _TodoTreeCompat:
-    """兼容旧 todo_tree（Treeview）接口的轻量适配器，转发到新的待办行列表。"""
-
-    def __init__(self, app):
-        self._app = app
-
-    def __str__(self) -> str:
-        return str(self._app.todo_canvas)
-
-    def selection(self) -> tuple[str, ...]:
-        i = self._app._selected_todo()
-        return (str(i),) if i is not None else ()
-
-    def selection_set(self, item) -> None:
-        self._app._select_todo(int(item))
-
-    def selection_remove(self, *_items) -> None:
-        self._app._select_todo(None)
-
-    def get_children(self) -> tuple[str, ...]:
-        return tuple(str(i) for i in range(len(self._app.todo_items)))
-
-    def see(self, item) -> None:
-        self._app._see_todo(int(item))
-
-    def cget(self, key: str):
-        if key == "height":
-            return max(1, len(self._app.todo_items))
-        return self._app.todo_canvas.cget(key)
-
-    def bind(self, *args, **kwargs):
-        return self._app.todo_canvas.bind(*args, **kwargs)

@@ -1,0 +1,1959 @@
+{
+  "version": 1,
+  "savedAt": "2026-03-11T10:05:00.000Z",
+  "devices": {
+    "alpha": {
+      "deviceId": "alpha",
+      "hostname": "Alpha-PC",
+      "platform": "win32",
+      "osName": "Windows 11 Pro",
+      "osVersion": "24H2",
+      "deviceKind": "laptop",
+      "updatedAt": "2026-03-11T09:55:00.000Z",
+      "periodWindows": {
+        "today": {
+          "key": "2026-03-11",
+          "endsAt": "2026-03-11T16:00:00.000Z"
+        },
+        "month": {
+          "key": "2026-03",
+          "endsAt": "2026-03-31T16:00:00.000Z"
+        },
+        "timeZone": "Asia/Shanghai"
+      },
+      "periods": {
+        "today": {
+          "capabilities": {
+            "tokenComponents": true,
+            "throughput": true
+          },
+          "totalTokens": 500,
+          "costUsd": 0.5,
+          "cacheReadTokens": 300,
+          "cacheWriteTokens": 50,
+          "outputTokens": 50,
+          "unclassifiedTokens": 0,
+          "timedTokens": 500,
+          "modelThroughput": {},
+          "clients": {
+            "claude": 500
+          },
+          "clientCosts": {
+            "claude": 0.5
+          },
+          "clientCacheReads": {
+            "claude": 300
+          },
+          "clientCacheWrites": {
+            "claude": 50
+          },
+          "clientOutputs": {
+            "claude": 50
+          },
+          "clientUnclassifiedTokens": {
+            "claude": 0
+          },
+          "models": {
+            "claude-sonnet-4-5-20250929": 500
+          },
+          "modelCosts": {
+            "claude-sonnet-4-5-20250929": 0.5
+          },
+          "modelCacheReads": {
+            "claude-sonnet-4-5-20250929": 300
+          },
+          "modelCacheWrites": {
+            "claude-sonnet-4-5-20250929": 50
+          },
+          "modelOutputs": {
+            "claude-sonnet-4-5-20250929": 50
+          },
+          "modelUnclassifiedTokens": {
+            "claude-sonnet-4-5-20250929": 0
+          },
+          "clientModels": {
+            "claude": {
+              "claude-sonnet-4-5-20250929": 500
+            }
+          },
+          "clientModelCosts": {
+            "claude": {
+              "claude-sonnet-4-5-20250929": 0.5
+            }
+          },
+          "projects": {
+            "p-alpha": {
+              "label": "Alpha",
+              "tokens": 500,
+              "costUsd": 0.5,
+              "clients": {
+                "claude": 500
+              },
+              "models": {
+                "claude-sonnet-4-5-20250929": 500
+              }
+            }
+          },
+          "sessions": {
+            "claude:live-alpha": {
+              "client": "claude",
+              "sessionId": "live-alpha",
+              "totalTokens": 500,
+              "costUsd": 0.5,
+              "messageCount": 5,
+              "inputTokens": 100,
+              "outputTokens": 50,
+              "cacheReadTokens": 300,
+              "cacheWriteTokens": 50,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 50,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-11T09:00:00.000Z",
+              "lastUsedAt": "2026-03-11T09:50:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Alpha",
+              "title": "Live Alpha",
+              "sessionKind": "",
+              "models": {
+                "claude-sonnet-4-5-20250929": 500
+              },
+              "modelCosts": {
+                "claude-sonnet-4-5-20250929": 0.5
+              },
+              "providers": {},
+              "latestModel": "claude-sonnet-4-5-20250929",
+              "turnEnded": true
+            }
+          }
+        },
+        "month": {
+          "capabilities": {
+            "tokenComponents": true,
+            "throughput": true
+          },
+          "totalTokens": 4000,
+          "costUsd": 4.0,
+          "cacheReadTokens": 2400,
+          "cacheWriteTokens": 400,
+          "outputTokens": 400,
+          "unclassifiedTokens": 0,
+          "timedTokens": 4000,
+          "modelThroughput": {},
+          "clients": {
+            "claude": 3000,
+            "deepseek": 1000
+          },
+          "clientCosts": {
+            "claude": 3.0,
+            "deepseek": 1.0
+          },
+          "clientCacheReads": {
+            "claude": 1800,
+            "deepseek": 600
+          },
+          "clientCacheWrites": {
+            "claude": 300,
+            "deepseek": 100
+          },
+          "clientOutputs": {
+            "claude": 300,
+            "deepseek": 100
+          },
+          "clientUnclassifiedTokens": {
+            "claude": 0,
+            "deepseek": 0
+          },
+          "models": {
+            "claude-sonnet-4-5": 3000,
+            "deepseek-v4.1-flash": 1000
+          },
+          "modelCosts": {
+            "claude-sonnet-4-5": 3.0,
+            "deepseek-v4.1-flash": 1.0
+          },
+          "modelCacheReads": {
+            "claude-sonnet-4-5": 1800,
+            "deepseek-v4.1-flash": 600
+          },
+          "modelCacheWrites": {
+            "claude-sonnet-4-5": 300,
+            "deepseek-v4.1-flash": 100
+          },
+          "modelOutputs": {
+            "claude-sonnet-4-5": 300,
+            "deepseek-v4.1-flash": 100
+          },
+          "modelUnclassifiedTokens": {
+            "claude-sonnet-4-5": 0,
+            "deepseek-v4.1-flash": 0
+          },
+          "clientModels": {
+            "claude": {
+              "claude-sonnet-4-5": 3000
+            },
+            "deepseek": {
+              "deepseek-v4.1-flash": 1000
+            }
+          },
+          "clientModelCosts": {
+            "claude": {
+              "claude-sonnet-4-5": 3.0
+            },
+            "deepseek": {
+              "deepseek-v4.1-flash": 1.0
+            }
+          },
+          "projects": {
+            "p-alpha": {
+              "label": "Alpha",
+              "tokens": 3000,
+              "costUsd": 3.0,
+              "clients": {
+                "claude": 3000
+              },
+              "models": {
+                "claude-sonnet-4-5": 3000
+              }
+            },
+            "p-beta": {
+              "label": "Beta",
+              "tokens": 1000,
+              "costUsd": 1.0,
+              "clients": {
+                "deepseek": 1000
+              },
+              "models": {
+                "deepseek-v4.1-flash": 1000
+              }
+            }
+          },
+          "sessions": {
+            "claude:m1": {
+              "client": "claude",
+              "sessionId": "m1",
+              "totalTokens": 2500,
+              "costUsd": 2.5,
+              "messageCount": 10,
+              "inputTokens": 400,
+              "outputTokens": 300,
+              "cacheReadTokens": 1500,
+              "cacheWriteTokens": 300,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 300,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-08T09:00:00.000Z",
+              "lastUsedAt": "2026-03-08T10:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Alpha",
+              "title": "Month Alpha",
+              "sessionKind": "",
+              "models": {
+                "claude-sonnet-4-5": 2500
+              },
+              "modelCosts": {
+                "claude-sonnet-4-5": 2.5
+              },
+              "providers": {},
+              "latestModel": "claude-sonnet-4-5",
+              "turnEnded": true
+            },
+            "deepseek:m2": {
+              "client": "deepseek",
+              "sessionId": "m2",
+              "totalTokens": 1500,
+              "costUsd": 1.5,
+              "messageCount": 8,
+              "inputTokens": 400,
+              "outputTokens": 100,
+              "cacheReadTokens": 900,
+              "cacheWriteTokens": 100,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 100,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-07T09:00:00.000Z",
+              "lastUsedAt": "2026-03-07T10:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Beta",
+              "title": "Month Beta",
+              "sessionKind": "",
+              "models": {
+                "deepseek-v4.1-flash": 1500
+              },
+              "modelCosts": {
+                "deepseek-v4.1-flash": 1.5
+              },
+              "providers": {},
+              "latestModel": "deepseek-v4.1-flash",
+              "turnEnded": true
+            }
+          }
+        },
+        "allTime": {
+          "capabilities": {
+            "tokenComponents": true,
+            "throughput": true
+          },
+          "totalTokens": 9000,
+          "costUsd": 9.0,
+          "cacheReadTokens": 5400,
+          "cacheWriteTokens": 900,
+          "outputTokens": 900,
+          "unclassifiedTokens": 0,
+          "timedTokens": 9000,
+          "modelThroughput": {},
+          "clients": {
+            "claude": 7000,
+            "deepseek": 2000
+          },
+          "clientCosts": {
+            "claude": 7.0,
+            "deepseek": 2.0
+          },
+          "clientCacheReads": {
+            "claude": 4200,
+            "deepseek": 1200
+          },
+          "clientCacheWrites": {
+            "claude": 700,
+            "deepseek": 200
+          },
+          "clientOutputs": {
+            "claude": 700,
+            "deepseek": 200
+          },
+          "clientUnclassifiedTokens": {
+            "claude": 0,
+            "deepseek": 0
+          },
+          "models": {
+            "claude-sonnet-4-5": 7000,
+            "deepseek-v4.1-flash": 2000
+          },
+          "modelCosts": {
+            "claude-sonnet-4-5": 7.0,
+            "deepseek-v4.1-flash": 2.0
+          },
+          "modelCacheReads": {
+            "claude-sonnet-4-5": 4200,
+            "deepseek-v4.1-flash": 1200
+          },
+          "modelCacheWrites": {
+            "claude-sonnet-4-5": 700,
+            "deepseek-v4.1-flash": 200
+          },
+          "modelOutputs": {
+            "claude-sonnet-4-5": 700,
+            "deepseek-v4.1-flash": 200
+          },
+          "modelUnclassifiedTokens": {
+            "claude-sonnet-4-5": 0,
+            "deepseek-v4.1-flash": 0
+          },
+          "clientModels": {
+            "claude": {
+              "claude-sonnet-4-5": 7000
+            },
+            "deepseek": {
+              "deepseek-v4.1-flash": 2000
+            }
+          },
+          "clientModelCosts": {
+            "claude": {
+              "claude-sonnet-4-5": 7.0
+            },
+            "deepseek": {
+              "deepseek-v4.1-flash": 2.0
+            }
+          },
+          "projects": {
+            "p-alpha": {
+              "label": "Alpha",
+              "tokens": 7000,
+              "costUsd": 7.0,
+              "clients": {
+                "claude": 7000
+              },
+              "models": {
+                "claude-sonnet-4-5": 7000
+              }
+            },
+            "p-beta": {
+              "label": "Beta",
+              "tokens": 2000,
+              "costUsd": 2.0,
+              "clients": {
+                "deepseek": 2000
+              },
+              "models": {
+                "deepseek-v4.1-flash": 2000
+              }
+            }
+          },
+          "sessions": {}
+        }
+      },
+      "limits": {
+        "updatedAt": "2026-03-11T09:59:00.000Z",
+        "providers": [
+          {
+            "provider": "claude",
+            "accountLabel": "Pro",
+            "planLabel": "",
+            "accountName": "",
+            "status": "ok",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:59:00.000Z",
+            "windows": [
+              {
+                "kind": "session",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 10,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-11T12:00:00.000Z",
+                "windowMinutes": 300,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "weekly",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 40,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-15T10:00:00.000Z",
+                "windowMinutes": 10080,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              }
+            ],
+            "balance": null,
+            "resetCredits": null
+          },
+          {
+            "provider": "codex",
+            "accountLabel": "Free",
+            "planLabel": "",
+            "accountName": "",
+            "status": "ok",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:58:00.000Z",
+            "windows": [
+              {
+                "kind": "billing",
+                "productId": "test",
+                "label": "Monthly",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 5,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-16T01:00:00.000Z",
+                "windowMinutes": 43200,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              }
+            ],
+            "balance": null,
+            "resetCredits": {
+              "availableCount": 2,
+              "nextExpiresAt": "2026-03-12T00:00:00.000Z",
+              "expirations": [
+                "2026-03-12T00:00:00.000Z",
+                "2026-03-20T00:00:00.000Z"
+              ]
+            }
+          },
+          {
+            "provider": "antigravity",
+            "accountLabel": "Pro",
+            "planLabel": "",
+            "accountName": "",
+            "status": "ok",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:57:00.000Z",
+            "windows": [
+              {
+                "kind": "session",
+                "productId": "test",
+                "label": "Gemini 5-hour",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 41.04,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-11T12:00:00.000Z",
+                "windowMinutes": 300,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "weekly",
+                "productId": "test",
+                "label": "Gemini weekly",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 86.6373,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-16T00:00:00.000Z",
+                "windowMinutes": 10080,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "session",
+                "productId": "test",
+                "label": "Claude/GPT 5-hour",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 100,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-11T11:00:00.000Z",
+                "windowMinutes": 300,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "weekly",
+                "productId": "test",
+                "label": "Claude/GPT weekly",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 53.4854,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-15T00:00:00.000Z",
+                "windowMinutes": 10080,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              }
+            ],
+            "balance": null,
+            "resetCredits": null
+          },
+          {
+            "provider": "deepseek",
+            "accountLabel": "Pay-as-you-go",
+            "planLabel": "",
+            "accountName": "",
+            "status": "ok",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:56:00.000Z",
+            "windows": [
+              {
+                "kind": "billing",
+                "productId": "test",
+                "label": "Balance",
+                "used": null,
+                "limit": null,
+                "remaining": 58.68,
+                "usedPercent": null,
+                "remainingPercent": null,
+                "resetsAt": null,
+                "windowMinutes": null,
+                "resetDescription": "",
+                "detail": "",
+                "currency": "CNY",
+                "metric": "credits",
+                "showMeter": true
+              }
+            ],
+            "balance": {
+              "amount": 58.68,
+              "currency": "CNY",
+              "todaySpend": 1.23,
+              "weekSpend": 2.0,
+              "monthSpend": 0.0,
+              "allTimeSpend": 37.22,
+              "trackingSince": "2026-01-01T00:00:00.000Z"
+            },
+            "resetCredits": null
+          },
+          {
+            "provider": "opencode",
+            "accountLabel": "Go",
+            "planLabel": "",
+            "accountName": "",
+            "status": "ok",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:55:00.000Z",
+            "windows": [
+              {
+                "kind": "session",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 11,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-11T12:00:00.000Z",
+                "windowMinutes": 300,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "weekly",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 8,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-16T00:00:00.000Z",
+                "windowMinutes": 10080,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "billing",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 57,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-19T20:00:00.000Z",
+                "windowMinutes": 43200,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              }
+            ],
+            "balance": null,
+            "resetCredits": null
+          }
+        ]
+      },
+      "projectsEnabled": true,
+      "history": {
+        "daily": [
+          {
+            "date": "2026-02-10",
+            "tokens": 40,
+            "cost": 0.04,
+            "messages": 1,
+            "activeTimeMs": 1000,
+            "perClient": {
+              "legacy": {
+                "tokens": 40,
+                "cost": 0.04,
+                "messages": 1
+              }
+            },
+            "perModel": {
+              "legacy-model": {
+                "tokens": 40,
+                "cost": 0.04
+              }
+            }
+          },
+          {
+            "date": "2026-02-20",
+            "tokens": 60,
+            "cost": 0.06,
+            "messages": 6,
+            "activeTimeMs": 6000,
+            "perClient": {
+              "claude": {
+                "tokens": 60,
+                "cost": 0.06,
+                "cacheReadTokens": 36,
+                "cacheWriteTokens": 6,
+                "outputTokens": 6,
+                "unclassifiedTokens": 0,
+                "messages": 6
+              }
+            },
+            "perModel": {
+              "claude-sonnet-4-5-high": {
+                "tokens": 60,
+                "cost": 0.06,
+                "cacheReadTokens": 36,
+                "cacheWriteTokens": 6,
+                "outputTokens": 6,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 36,
+            "cacheWriteTokens": 6,
+            "outputTokens": 6,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-05",
+            "tokens": 10,
+            "cost": 0.01,
+            "messages": 1,
+            "activeTimeMs": 1000,
+            "perClient": {
+              "claude": {
+                "tokens": 10,
+                "cost": 0.01,
+                "cacheReadTokens": 6,
+                "cacheWriteTokens": 1,
+                "outputTokens": 1,
+                "unclassifiedTokens": 0,
+                "messages": 1
+              }
+            },
+            "perModel": {
+              "claude-sonnet-4-5-20250929": {
+                "tokens": 10,
+                "cost": 0.01,
+                "cacheReadTokens": 6,
+                "cacheWriteTokens": 1,
+                "outputTokens": 1,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 6,
+            "cacheWriteTokens": 1,
+            "outputTokens": 1,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-06",
+            "tokens": 20,
+            "cost": 0.02,
+            "messages": 2,
+            "activeTimeMs": 2000,
+            "perClient": {
+              "claude": {
+                "tokens": 20,
+                "cost": 0.02,
+                "cacheReadTokens": 12,
+                "cacheWriteTokens": 2,
+                "outputTokens": 2,
+                "unclassifiedTokens": 0,
+                "messages": 2
+              }
+            },
+            "perModel": {
+              "claude-sonnet-4-5": {
+                "tokens": 20,
+                "cost": 0.02,
+                "cacheReadTokens": 12,
+                "cacheWriteTokens": 2,
+                "outputTokens": 2,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 12,
+            "cacheWriteTokens": 2,
+            "outputTokens": 2,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-09",
+            "tokens": 100,
+            "cost": 0.1,
+            "messages": 3,
+            "activeTimeMs": 3000,
+            "perClient": {
+              "claude": {
+                "tokens": 100,
+                "cost": 0.1,
+                "cacheReadTokens": 60,
+                "cacheWriteTokens": 10,
+                "outputTokens": 10,
+                "unclassifiedTokens": 0,
+                "messages": 3
+              }
+            },
+            "perModel": {
+              "claude-sonnet-4-5-20250929": {
+                "tokens": 100,
+                "cost": 0.1,
+                "cacheReadTokens": 60,
+                "cacheWriteTokens": 10,
+                "outputTokens": 10,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 60,
+            "cacheWriteTokens": 10,
+            "outputTokens": 10,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-10",
+            "tokens": 200,
+            "cost": 0.2,
+            "messages": 4,
+            "activeTimeMs": 4000,
+            "perClient": {
+              "claude": {
+                "tokens": 200,
+                "cost": 0.2,
+                "cacheReadTokens": 120,
+                "cacheWriteTokens": 20,
+                "outputTokens": 20,
+                "unclassifiedTokens": 0,
+                "messages": 4
+              }
+            },
+            "perModel": {
+              "claude-sonnet-4-5-20250929": {
+                "tokens": 200,
+                "cost": 0.2,
+                "cacheReadTokens": 120,
+                "cacheWriteTokens": 20,
+                "outputTokens": 20,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 120,
+            "cacheWriteTokens": 20,
+            "outputTokens": 20,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-11",
+            "tokens": 300,
+            "cost": 0.3,
+            "messages": 5,
+            "activeTimeMs": 5000,
+            "perClient": {
+              "claude": {
+                "tokens": 300,
+                "cost": 0.3,
+                "cacheReadTokens": 180,
+                "cacheWriteTokens": 30,
+                "outputTokens": 30,
+                "unclassifiedTokens": 0,
+                "messages": 5
+              }
+            },
+            "perModel": {
+              "claude-sonnet-4-5-20250929": {
+                "tokens": 300,
+                "cost": 0.3,
+                "cacheReadTokens": 180,
+                "cacheWriteTokens": 30,
+                "outputTokens": 30,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 180,
+            "cacheWriteTokens": 30,
+            "outputTokens": 30,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          }
+        ],
+        "monthly": [],
+        "summary": {
+          "totalTokens": 9000,
+          "totalCost": 9.0,
+          "activeDays": 7,
+          "activeDaysComplete": true,
+          "currentStreak": 3,
+          "longestStreak": 3,
+          "peakDayTokens": 500,
+          "favoriteModel": "claude-sonnet-4-5",
+          "messages": 22,
+          "activeTimeMs": 22000
+        }
+      }
+    },
+    "beta": {
+      "deviceId": "beta",
+      "hostname": "Beta-PC",
+      "platform": "linux",
+      "osName": "Ubuntu",
+      "osVersion": "24.04",
+      "deviceKind": "server",
+      "updatedAt": "2026-03-11T09:52:00.000Z",
+      "periodWindows": {
+        "today": {
+          "key": "2026-03-11",
+          "endsAt": "2026-03-11T16:00:00.000Z"
+        },
+        "month": {
+          "key": "2026-03",
+          "endsAt": "2026-03-31T16:00:00.000Z"
+        },
+        "timeZone": "Asia/Shanghai"
+      },
+      "periods": {
+        "today": {
+          "capabilities": {
+            "tokenComponents": true,
+            "throughput": true
+          },
+          "totalTokens": 300,
+          "costUsd": 0.3,
+          "cacheReadTokens": 180,
+          "cacheWriteTokens": 30,
+          "outputTokens": 30,
+          "unclassifiedTokens": 0,
+          "timedTokens": 300,
+          "modelThroughput": {},
+          "clients": {
+            "codex": 300
+          },
+          "clientCosts": {
+            "codex": 0.3
+          },
+          "clientCacheReads": {
+            "codex": 180
+          },
+          "clientCacheWrites": {
+            "codex": 30
+          },
+          "clientOutputs": {
+            "codex": 30
+          },
+          "clientUnclassifiedTokens": {
+            "codex": 0
+          },
+          "models": {
+            "deepseek-flash": 300
+          },
+          "modelCosts": {
+            "deepseek-flash": 0.3
+          },
+          "modelCacheReads": {
+            "deepseek-flash": 180
+          },
+          "modelCacheWrites": {
+            "deepseek-flash": 30
+          },
+          "modelOutputs": {
+            "deepseek-flash": 30
+          },
+          "modelUnclassifiedTokens": {
+            "deepseek-flash": 0
+          },
+          "clientModels": {
+            "codex": {
+              "deepseek-flash": 300
+            }
+          },
+          "clientModelCosts": {
+            "codex": {
+              "deepseek-flash": 0.3
+            }
+          },
+          "projects": {
+            "p-beta": {
+              "label": "Beta",
+              "tokens": 300,
+              "costUsd": 0.3,
+              "clients": {
+                "codex": 300
+              },
+              "models": {
+                "deepseek-flash": 300
+              }
+            }
+          },
+          "sessions": {
+            "codex:live-beta": {
+              "client": "codex",
+              "sessionId": "live-beta",
+              "totalTokens": 300,
+              "costUsd": 0.3,
+              "messageCount": 4,
+              "inputTokens": 60,
+              "outputTokens": 30,
+              "cacheReadTokens": 180,
+              "cacheWriteTokens": 30,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 30,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-11T09:10:00.000Z",
+              "lastUsedAt": "2026-03-11T09:40:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Beta",
+              "title": "Live Beta",
+              "sessionKind": "",
+              "models": {
+                "deepseek-flash": 300
+              },
+              "modelCosts": {
+                "deepseek-flash": 0.3
+              },
+              "providers": {},
+              "latestModel": "deepseek-flash",
+              "turnEnded": true
+            }
+          }
+        },
+        "month": {
+          "capabilities": {
+            "tokenComponents": true,
+            "throughput": true
+          },
+          "totalTokens": 1500,
+          "costUsd": 1.5,
+          "cacheReadTokens": 900,
+          "cacheWriteTokens": 150,
+          "outputTokens": 150,
+          "unclassifiedTokens": 0,
+          "timedTokens": 1500,
+          "modelThroughput": {},
+          "clients": {
+            "codex": 1500
+          },
+          "clientCosts": {
+            "codex": 1.5
+          },
+          "clientCacheReads": {
+            "codex": 900
+          },
+          "clientCacheWrites": {
+            "codex": 150
+          },
+          "clientOutputs": {
+            "codex": 150
+          },
+          "clientUnclassifiedTokens": {
+            "codex": 0
+          },
+          "models": {
+            "deepseek-flash": 1500
+          },
+          "modelCosts": {
+            "deepseek-flash": 1.5
+          },
+          "modelCacheReads": {
+            "deepseek-flash": 900
+          },
+          "modelCacheWrites": {
+            "deepseek-flash": 150
+          },
+          "modelOutputs": {
+            "deepseek-flash": 150
+          },
+          "modelUnclassifiedTokens": {
+            "deepseek-flash": 0
+          },
+          "clientModels": {
+            "codex": {
+              "deepseek-flash": 1500
+            }
+          },
+          "clientModelCosts": {
+            "codex": {
+              "deepseek-flash": 1.5
+            }
+          },
+          "projects": {
+            "p-beta": {
+              "label": "Beta",
+              "tokens": 1500,
+              "costUsd": 1.5,
+              "clients": {
+                "codex": 1500
+              },
+              "models": {
+                "deepseek-flash": 1500
+              }
+            }
+          },
+          "sessions": {
+            "codex:b-month": {
+              "client": "codex",
+              "sessionId": "b-month",
+              "totalTokens": 1500,
+              "costUsd": 1.5,
+              "messageCount": 6,
+              "inputTokens": 300,
+              "outputTokens": 150,
+              "cacheReadTokens": 900,
+              "cacheWriteTokens": 150,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 150,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-06T09:00:00.000Z",
+              "lastUsedAt": "2026-03-06T10:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Beta",
+              "title": "Beta Month",
+              "sessionKind": "",
+              "models": {
+                "deepseek-flash": 1500
+              },
+              "modelCosts": {
+                "deepseek-flash": 1.5
+              },
+              "providers": {},
+              "latestModel": "deepseek-flash",
+              "turnEnded": true
+            }
+          }
+        },
+        "allTime": {
+          "capabilities": {
+            "tokenComponents": true,
+            "throughput": true
+          },
+          "totalTokens": 3000,
+          "costUsd": 3.0,
+          "cacheReadTokens": 1800,
+          "cacheWriteTokens": 300,
+          "outputTokens": 300,
+          "unclassifiedTokens": 0,
+          "timedTokens": 3000,
+          "modelThroughput": {},
+          "clients": {
+            "codex": 3000
+          },
+          "clientCosts": {
+            "codex": 3.0
+          },
+          "clientCacheReads": {
+            "codex": 1800
+          },
+          "clientCacheWrites": {
+            "codex": 300
+          },
+          "clientOutputs": {
+            "codex": 300
+          },
+          "clientUnclassifiedTokens": {
+            "codex": 0
+          },
+          "models": {
+            "deepseek-flash": 3000
+          },
+          "modelCosts": {
+            "deepseek-flash": 3.0
+          },
+          "modelCacheReads": {
+            "deepseek-flash": 1800
+          },
+          "modelCacheWrites": {
+            "deepseek-flash": 300
+          },
+          "modelOutputs": {
+            "deepseek-flash": 300
+          },
+          "modelUnclassifiedTokens": {
+            "deepseek-flash": 0
+          },
+          "clientModels": {
+            "codex": {
+              "deepseek-flash": 3000
+            }
+          },
+          "clientModelCosts": {
+            "codex": {
+              "deepseek-flash": 3.0
+            }
+          },
+          "projects": {
+            "p-beta": {
+              "label": "Beta",
+              "tokens": 3000,
+              "costUsd": 3.0,
+              "clients": {
+                "codex": 3000
+              },
+              "models": {
+                "deepseek-flash": 3000
+              }
+            }
+          },
+          "sessions": {}
+        }
+      },
+      "limits": {
+        "updatedAt": "2026-03-11T09:58:00.000Z",
+        "providers": [
+          {
+            "provider": "claude",
+            "accountLabel": "Pro",
+            "planLabel": "",
+            "accountName": "",
+            "status": "ok",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:58:00.000Z",
+            "windows": [
+              {
+                "kind": "session",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 20,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-11T12:00:00.000Z",
+                "windowMinutes": 300,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              },
+              {
+                "kind": "weekly",
+                "productId": "test",
+                "label": "",
+                "used": null,
+                "limit": null,
+                "remaining": null,
+                "usedPercent": 50,
+                "remainingPercent": null,
+                "resetsAt": "2026-03-15T10:00:00.000Z",
+                "windowMinutes": 10080,
+                "resetDescription": "",
+                "detail": "",
+                "currency": null,
+                "metric": null,
+                "showMeter": true
+              }
+            ],
+            "balance": null,
+            "resetCredits": null
+          },
+          {
+            "provider": "workbuddy",
+            "accountLabel": "Personal",
+            "planLabel": "",
+            "accountName": "",
+            "status": "notConfigured",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:58:30.000Z",
+            "windows": [],
+            "balance": null,
+            "resetCredits": null
+          },
+          {
+            "provider": "opencode",
+            "accountLabel": "Go",
+            "planLabel": "",
+            "accountName": "",
+            "status": "unavailable",
+            "source": "test",
+            "updatedAt": "2026-03-11T09:59:30.000Z",
+            "windows": [],
+            "balance": null,
+            "resetCredits": null
+          }
+        ]
+      },
+      "projectsEnabled": true,
+      "history": {
+        "daily": [
+          {
+            "date": "2026-02-15",
+            "tokens": 25,
+            "cost": 0.025,
+            "messages": 1,
+            "activeTimeMs": 1500,
+            "perClient": {
+              "codex": {
+                "tokens": 25,
+                "cost": 0.025,
+                "cacheReadTokens": 15,
+                "cacheWriteTokens": 2,
+                "outputTokens": 3,
+                "unclassifiedTokens": 0,
+                "messages": 1
+              }
+            },
+            "perModel": {
+              "deepseek-flash": {
+                "tokens": 25,
+                "cost": 0.025,
+                "cacheReadTokens": 15,
+                "cacheWriteTokens": 2,
+                "outputTokens": 3,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 15,
+            "cacheWriteTokens": 2,
+            "outputTokens": 3,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-09",
+            "tokens": 50,
+            "cost": 0.05,
+            "messages": 1,
+            "activeTimeMs": 500,
+            "perClient": {
+              "codex": {
+                "tokens": 50,
+                "cost": 0.05,
+                "cacheReadTokens": 30,
+                "cacheWriteTokens": 5,
+                "outputTokens": 5,
+                "unclassifiedTokens": 0,
+                "messages": 1
+              }
+            },
+            "perModel": {
+              "deepseek-flash": {
+                "tokens": 50,
+                "cost": 0.05,
+                "cacheReadTokens": 30,
+                "cacheWriteTokens": 5,
+                "outputTokens": 5,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 30,
+            "cacheWriteTokens": 5,
+            "outputTokens": 5,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-10",
+            "tokens": 100,
+            "cost": 0.1,
+            "messages": 2,
+            "activeTimeMs": 1000,
+            "perClient": {
+              "codex": {
+                "tokens": 100,
+                "cost": 0.1,
+                "cacheReadTokens": 60,
+                "cacheWriteTokens": 10,
+                "outputTokens": 10,
+                "unclassifiedTokens": 0,
+                "messages": 2
+              }
+            },
+            "perModel": {
+              "deepseek-flash": {
+                "tokens": 100,
+                "cost": 0.1,
+                "cacheReadTokens": 60,
+                "cacheWriteTokens": 10,
+                "outputTokens": 10,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 60,
+            "cacheWriteTokens": 10,
+            "outputTokens": 10,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          },
+          {
+            "date": "2026-03-11",
+            "tokens": 250,
+            "cost": 0.25,
+            "messages": 3,
+            "activeTimeMs": 2500,
+            "perClient": {
+              "codex": {
+                "tokens": 250,
+                "cost": 0.25,
+                "cacheReadTokens": 150,
+                "cacheWriteTokens": 25,
+                "outputTokens": 25,
+                "unclassifiedTokens": 0,
+                "messages": 3
+              }
+            },
+            "perModel": {
+              "deepseek-flash": {
+                "tokens": 250,
+                "cost": 0.25,
+                "cacheReadTokens": 150,
+                "cacheWriteTokens": 25,
+                "outputTokens": 25,
+                "unclassifiedTokens": 0
+              }
+            },
+            "cacheReadTokens": 150,
+            "cacheWriteTokens": 25,
+            "outputTokens": 25,
+            "unclassifiedTokens": 0,
+            "tokenComponentsAvailable": true
+          }
+        ],
+        "monthly": [],
+        "summary": {
+          "totalTokens": 3000,
+          "totalCost": 3.0,
+          "activeDays": 4,
+          "activeDaysComplete": true,
+          "currentStreak": 3,
+          "longestStreak": 3,
+          "peakDayTokens": 300,
+          "favoriteModel": "deepseek-v4.1-flash",
+          "messages": 7,
+          "activeTimeMs": 5500
+        }
+      }
+    }
+  },
+  "fixedRanges": {
+    "alpha": {
+      "observedAt": "2026-03-11T09:55:00.000Z",
+      "revision": 3,
+      "ranges": {
+        "2026-03-09": {
+          "start": "2026-03-09",
+          "end": "2026-03-09",
+          "firstPage": 0,
+          "pageCount": 1,
+          "sessions": 1,
+          "projects": 1,
+          "totals": {
+            "capabilities": {
+              "tokenComponents": true,
+              "throughput": true
+            },
+            "totalTokens": 100,
+            "costUsd": 0.1,
+            "cacheReadTokens": 60,
+            "cacheWriteTokens": 10,
+            "outputTokens": 10,
+            "unclassifiedTokens": 0,
+            "timedTokens": 100,
+            "modelThroughput": {},
+            "clients": {
+              "claude": 100
+            },
+            "clientCosts": {
+              "claude": 0.1
+            },
+            "clientCacheReads": {
+              "claude": 60
+            },
+            "clientCacheWrites": {
+              "claude": 10
+            },
+            "clientOutputs": {
+              "claude": 10
+            },
+            "clientUnclassifiedTokens": {
+              "claude": 0
+            },
+            "models": {
+              "claude-sonnet-4-5": 100
+            },
+            "modelCosts": {
+              "claude-sonnet-4-5": 0.1
+            },
+            "modelCacheReads": {
+              "claude-sonnet-4-5": 60
+            },
+            "modelCacheWrites": {
+              "claude-sonnet-4-5": 10
+            },
+            "modelOutputs": {
+              "claude-sonnet-4-5": 10
+            },
+            "modelUnclassifiedTokens": {
+              "claude-sonnet-4-5": 0
+            },
+            "clientModels": {
+              "claude": {
+                "claude-sonnet-4-5": 100
+              }
+            },
+            "clientModelCosts": {
+              "claude": {
+                "claude-sonnet-4-5": 0.1
+              }
+            }
+          }
+        },
+        "2026-03-10": {
+          "start": "2026-03-10",
+          "end": "2026-03-10",
+          "firstPage": 1,
+          "pageCount": 1,
+          "sessions": 1,
+          "projects": 1,
+          "totals": {
+            "capabilities": {
+              "tokenComponents": true,
+              "throughput": true
+            },
+            "totalTokens": 220,
+            "costUsd": 0.22,
+            "cacheReadTokens": 132,
+            "cacheWriteTokens": 22,
+            "outputTokens": 22,
+            "unclassifiedTokens": 0,
+            "timedTokens": 220,
+            "modelThroughput": {},
+            "clients": {
+              "claude": 220
+            },
+            "clientCosts": {
+              "claude": 0.22
+            },
+            "clientCacheReads": {
+              "claude": 132
+            },
+            "clientCacheWrites": {
+              "claude": 22
+            },
+            "clientOutputs": {
+              "claude": 22
+            },
+            "clientUnclassifiedTokens": {
+              "claude": 0
+            },
+            "models": {
+              "claude-sonnet-4-5-20250929": 220
+            },
+            "modelCosts": {
+              "claude-sonnet-4-5-20250929": 0.22
+            },
+            "modelCacheReads": {
+              "claude-sonnet-4-5-20250929": 132
+            },
+            "modelCacheWrites": {
+              "claude-sonnet-4-5-20250929": 22
+            },
+            "modelOutputs": {
+              "claude-sonnet-4-5-20250929": 22
+            },
+            "modelUnclassifiedTokens": {
+              "claude-sonnet-4-5-20250929": 0
+            },
+            "clientModels": {
+              "claude": {
+                "claude-sonnet-4-5-20250929": 220
+              }
+            },
+            "clientModelCosts": {
+              "claude": {
+                "claude-sonnet-4-5-20250929": 0.22
+              }
+            }
+          }
+        }
+      },
+      "pages": [
+        [
+          [
+            "2026-03-09",
+            "sessions",
+            "claude:s1",
+            {
+              "client": "claude",
+              "sessionId": "s1",
+              "totalTokens": 100,
+              "costUsd": 0.1,
+              "messageCount": 2,
+              "inputTokens": 20,
+              "outputTokens": 10,
+              "cacheReadTokens": 60,
+              "cacheWriteTokens": 10,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 10,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-09T09:00:00.000Z",
+              "lastUsedAt": "2026-03-09T10:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Alpha",
+              "title": "Day One",
+              "sessionKind": "",
+              "models": {
+                "claude-sonnet-4-5": 100
+              },
+              "modelCosts": {
+                "claude-sonnet-4-5": 0.1
+              },
+              "providers": {},
+              "latestModel": "claude-sonnet-4-5",
+              "turnEnded": true
+            }
+          ],
+          [
+            "2026-03-09",
+            "projects",
+            "p-alpha",
+            {
+              "label": "Alpha",
+              "tokens": 100,
+              "costUsd": 0.1,
+              "clients": {
+                "claude": 100
+              },
+              "models": {
+                "claude-sonnet-4-5": 100
+              }
+            }
+          ]
+        ],
+        [
+          [
+            "2026-03-10",
+            "sessions",
+            "claude:s2",
+            {
+              "client": "claude",
+              "sessionId": "s2",
+              "totalTokens": 220,
+              "costUsd": 0.22,
+              "messageCount": 3,
+              "inputTokens": 44,
+              "outputTokens": 22,
+              "cacheReadTokens": 132,
+              "cacheWriteTokens": 22,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 22,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-10T09:00:00.000Z",
+              "lastUsedAt": "2026-03-10T10:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Alpha",
+              "title": "Day Two",
+              "sessionKind": "",
+              "models": {
+                "claude-sonnet-4-5-20250929": 220
+              },
+              "modelCosts": {
+                "claude-sonnet-4-5-20250929": 0.22
+              },
+              "providers": {},
+              "latestModel": "claude-sonnet-4-5-20250929",
+              "turnEnded": true
+            }
+          ],
+          [
+            "2026-03-10",
+            "projects",
+            "p-alpha",
+            {
+              "label": "Alpha",
+              "tokens": 220,
+              "costUsd": 0.22,
+              "clients": {
+                "claude": 220
+              },
+              "models": {
+                "claude-sonnet-4-5-20250929": 220
+              }
+            }
+          ]
+        ]
+      ],
+      "retiredRevisions": []
+    },
+    "beta": {
+      "observedAt": "2026-03-11T09:52:00.000Z",
+      "revision": 2,
+      "ranges": {
+        "2026-03-09": {
+          "start": "2026-03-09",
+          "end": "2026-03-09",
+          "firstPage": 0,
+          "pageCount": 1,
+          "sessions": 1,
+          "projects": 1,
+          "totals": {
+            "capabilities": {
+              "tokenComponents": true,
+              "throughput": true
+            },
+            "totalTokens": 50,
+            "costUsd": 0.05,
+            "cacheReadTokens": 30,
+            "cacheWriteTokens": 5,
+            "outputTokens": 5,
+            "unclassifiedTokens": 0,
+            "timedTokens": 50,
+            "modelThroughput": {},
+            "clients": {
+              "codex": 50
+            },
+            "clientCosts": {
+              "codex": 0.05
+            },
+            "clientCacheReads": {
+              "codex": 30
+            },
+            "clientCacheWrites": {
+              "codex": 5
+            },
+            "clientOutputs": {
+              "codex": 5
+            },
+            "clientUnclassifiedTokens": {
+              "codex": 0
+            },
+            "models": {
+              "deepseek-flash": 50
+            },
+            "modelCosts": {
+              "deepseek-flash": 0.05
+            },
+            "modelCacheReads": {
+              "deepseek-flash": 30
+            },
+            "modelCacheWrites": {
+              "deepseek-flash": 5
+            },
+            "modelOutputs": {
+              "deepseek-flash": 5
+            },
+            "modelUnclassifiedTokens": {
+              "deepseek-flash": 0
+            },
+            "clientModels": {
+              "codex": {
+                "deepseek-flash": 50
+              }
+            },
+            "clientModelCosts": {
+              "codex": {
+                "deepseek-flash": 0.05
+              }
+            }
+          }
+        },
+        "2026-03-10": {
+          "start": "2026-03-10",
+          "end": "2026-03-10",
+          "firstPage": 1,
+          "pageCount": 1,
+          "sessions": 1,
+          "projects": 1,
+          "totals": {
+            "capabilities": {
+              "tokenComponents": true,
+              "throughput": true
+            },
+            "totalTokens": 100,
+            "costUsd": 0.1,
+            "cacheReadTokens": 60,
+            "cacheWriteTokens": 10,
+            "outputTokens": 10,
+            "unclassifiedTokens": 0,
+            "timedTokens": 100,
+            "modelThroughput": {},
+            "clients": {
+              "codex": 100
+            },
+            "clientCosts": {
+              "codex": 0.1
+            },
+            "clientCacheReads": {
+              "codex": 60
+            },
+            "clientCacheWrites": {
+              "codex": 10
+            },
+            "clientOutputs": {
+              "codex": 10
+            },
+            "clientUnclassifiedTokens": {
+              "codex": 0
+            },
+            "models": {
+              "deepseek-flash": 100
+            },
+            "modelCosts": {
+              "deepseek-flash": 0.1
+            },
+            "modelCacheReads": {
+              "deepseek-flash": 60
+            },
+            "modelCacheWrites": {
+              "deepseek-flash": 10
+            },
+            "modelOutputs": {
+              "deepseek-flash": 10
+            },
+            "modelUnclassifiedTokens": {
+              "deepseek-flash": 0
+            },
+            "clientModels": {
+              "codex": {
+                "deepseek-flash": 100
+              }
+            },
+            "clientModelCosts": {
+              "codex": {
+                "deepseek-flash": 0.1
+              }
+            }
+          }
+        }
+      },
+      "pages": [
+        [
+          [
+            "2026-03-09",
+            "sessions",
+            "codex:b1",
+            {
+              "client": "codex",
+              "sessionId": "b1",
+              "totalTokens": 50,
+              "costUsd": 0.05,
+              "messageCount": 1,
+              "inputTokens": 10,
+              "outputTokens": 5,
+              "cacheReadTokens": 30,
+              "cacheWriteTokens": 5,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 5,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-09T07:00:00.000Z",
+              "lastUsedAt": "2026-03-09T08:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Beta",
+              "title": "Beta Day One",
+              "sessionKind": "",
+              "models": {
+                "deepseek-flash": 50
+              },
+              "modelCosts": {
+                "deepseek-flash": 0.05
+              },
+              "providers": {},
+              "latestModel": "deepseek-flash",
+              "turnEnded": true
+            }
+          ],
+          [
+            "2026-03-09",
+            "projects",
+            "p-beta",
+            {
+              "label": "Beta",
+              "tokens": 50,
+              "costUsd": 0.05,
+              "clients": {
+                "codex": 50
+              },
+              "models": {
+                "deepseek-flash": 50
+              }
+            }
+          ]
+        ],
+        [
+          [
+            "2026-03-10",
+            "sessions",
+            "codex:b2",
+            {
+              "client": "codex",
+              "sessionId": "b2",
+              "totalTokens": 100,
+              "costUsd": 0.1,
+              "messageCount": 2,
+              "inputTokens": 20,
+              "outputTokens": 10,
+              "cacheReadTokens": 60,
+              "cacheWriteTokens": 10,
+              "reasoningTokens": 0,
+              "timedOutputTokens": 10,
+              "timedDurationMs": 100000,
+              "startedAt": "2026-03-10T07:00:00.000Z",
+              "lastUsedAt": "2026-03-10T08:00:00.000Z",
+              "contextTokens": 0,
+              "contextWindow": 0,
+              "projectId": "",
+              "projectLabel": "Beta",
+              "title": "Beta Day Two",
+              "sessionKind": "",
+              "models": {
+                "deepseek-flash": 100
+              },
+              "modelCosts": {
+                "deepseek-flash": 0.1
+              },
+              "providers": {},
+              "latestModel": "deepseek-flash",
+              "turnEnded": true
+            }
+          ],
+          [
+            "2026-03-10",
+            "projects",
+            "p-beta",
+            {
+              "label": "Beta",
+              "tokens": 100,
+              "costUsd": 0.1,
+              "clients": {
+                "codex": 100
+              },
+              "models": {
+                "deepseek-flash": 100
+              }
+            }
+          ]
+        ]
+      ],
+      "retiredRevisions": []
+    }
+  },
+  "subscriptions": {
+    "version": 1,
+    "updatedAt": "",
+    "subscriptions": []
+  },
+  "syncSettings": {}
+}

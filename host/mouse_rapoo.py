@@ -20,7 +20,6 @@ from dataclasses import dataclass
 log = logging.getLogger("mouse_rapoo")
 
 VENDOR_ID = 0x24AE
-PRODUCT_ID = 0x1444
 USAGE_PAGE = 0xFF00
 USAGE = 0x02
 

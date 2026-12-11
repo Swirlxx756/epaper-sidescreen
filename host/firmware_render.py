@@ -1,6 +1,6 @@
 """经典面板：调用固件预览渲染器（epaper_render.exe）出整屏仪表盘，再裁出其中一块面板（见 docs/studio-v4.md 第二轮 A 节）。
 
-不 import gui（它会拉起 tk）；协议行编码和 gui.preview_input 等价，渲染器查找位置和 gui.renderer_candidates 一致。
+不 import 界面入口；协议行编码和 core.helpers.preview_input 等价，渲染器查找位置和 core.helpers.renderer_candidates 一致。
 """
 from __future__ import annotations
 

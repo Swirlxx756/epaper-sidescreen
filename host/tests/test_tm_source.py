@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -230,28 +230,6 @@ class SnapshotTests(unittest.TestCase):
 
 
 class ModelNameTests(unittest.TestCase):
-    def test_canonical_model_name_strips_prefix_date_and_variant_suffixes(self):
-        cases = {
-            "claude-opus-4-6-thinking-20260101": "claude-opus-4-6",
-            "claude-opus-4-6-2026-01-01": "claude-opus-4-6",
-            "provider/gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen",
-            "gpt-6-luna-xhigh": "gpt-6-luna",
-            "deepseek-v3.2-exp-high": "deepseek-v3.2-exp",
-            "deepseek-flash": "deepseek-v4.1-flash",
-            "model-medium": "model",
-            "model-low": "model",
-            "model-minimal": "model",
-            "model-max": "model",
-            "claude-opus-5-5": "claude-opus-5-5",             # 不动正常名字
-            "highway-model": "highway-model",                 # 只去尾巴，不动中间
-            "model-high-quality": "model-high-quality",
-            "  provider/model  ": "model",
-            "": "",
-        }
-        for raw, want in cases.items():
-            with self.subTest(raw=raw):
-                self.assertEqual(tm_source.canonical_model_name(raw), want)
-
     def test_build_snapshot_merges_same_model_after_canonicalisation(self):
         raw = {"devices": {
             "d1": {"periods": {
@@ -279,6 +257,43 @@ class ModelNameTests(unittest.TestCase):
                          [("claude-opus-4-6", 1000, 50), ("gemini-4-hydrogen", 500, 25)])
         self.assertEqual([(m.name, m.tokens, m.pct) for m in snap.today_models],
                          [("claude-opus-4-6", 200, 67), ("gemini-4-hydrogen", 100, 33)])
+        # 周期聚合在数据入口就合并，数据明细 / 画布 / 墨水屏共用同一份结果
+        self.assertEqual(snap.periods["allTime"]["models"],
+                         {"claude-opus-4-6": 1000, "gemini-4-hydrogen": 500})
+        self.assertEqual(snap.periods["today"]["models"],
+                         {"claude-opus-4-6": 200, "gemini-4-hydrogen": 100})
+
+    def test_build_snapshot_merges_free_region_and_alias_in_periods(self):
+        raw = {"devices": {"d1": {"periods": {
+            "allTime": {
+                "totalTokens": 100, "costUsd": 1.0,
+                "models": {
+                    "hy4-flash-free": 1, "hy4-flash": 2,
+                    "hy4-free": 3, "hy4": 4,
+                    "deepseek-flash": 5, "deepseek-v4.1-flash": 6,
+                    "deepseek-v4.1-flash-sg": 7, "gpt-4o-mini": 8,
+                },
+                "modelCosts": {"hy4-flash-free": 0.1, "hy4-flash": 0.2, "deepseek-flash": 0.3},
+                "modelCacheReads": {"hy4-free": 10, "hy4": 20},
+                "modelThroughput": {
+                    "hy4-flash-free": {"timedOutputTokens": 10, "timedDurationMs": 1000},
+                    "hy4-flash": {"timedOutputTokens": 20, "timedDurationMs": 1000},
+                },
+                "clientModels": {"dsh": {"deepseek-flash": 5}, "zcode": {"deepseek-v4.1-flash": 6}},
+            },
+        }}}}
+        snap = build_snapshot(raw, NOW)
+        p = snap.periods["allTime"]
+        self.assertEqual(p["models"], {"hy4-flash": 3, "hy4": 7, "deepseek-v4.1-flash": 18,
+                                       "gpt-4o-mini": 8})
+        self.assertEqual(set(p["model_costs"]), {"hy4-flash", "deepseek-v4.1-flash"})
+        self.assertAlmostEqual(p["model_costs"]["hy4-flash"], 0.3)
+        self.assertAlmostEqual(p["model_costs"]["deepseek-v4.1-flash"], 0.3)
+        self.assertEqual(p["model_cache_reads"], {"hy4": 30})
+        self.assertEqual(p["model_throughput"], {"hy4-flash": {"out": 30.0, "ms": 2000.0}})
+        # 「模型 · 按客户端」保留各客户端上报的原始 ID，不做合并
+        self.assertEqual(p["client_models"], {"dsh": {"deepseek-flash": 5},
+                                              "zcode": {"deepseek-v4.1-flash": 6}})
 
 
 class TmSourceTests(unittest.TestCase):
@@ -342,6 +357,150 @@ class TmSourceTests(unittest.TestCase):
                 del os.environ["APPDATA"]
             else:
                 os.environ["APPDATA"] = old
+
+
+# ---------------------------------------------------------------------------
+# 7d / 30d periods (fixedRanges + history.daily fallback)
+# ---------------------------------------------------------------------------
+PERIOD_NOW = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+PERIOD_REF = PERIOD_NOW.date()
+
+
+def _d(back: int) -> str:
+    return (PERIOD_REF - timedelta(days=back)).isoformat()
+
+
+def _daily(back: int, tokens: int, *, cost: float | None = None, cache_read: int = 0,
+           cache_write: int = 0, output: int = 0, unclassified: int = 0,
+           model: str = "m", client: str = "c") -> dict:
+    cost = tokens / 100.0 if cost is None else cost
+    return {
+        "date": _d(back), "tokens": tokens, "cost": cost,
+        "cacheReadTokens": cache_read, "cacheWriteTokens": cache_write,
+        "outputTokens": output, "unclassifiedTokens": unclassified,
+        "perModel": {model: {"tokens": tokens, "cost": cost, "cacheReadTokens": cache_read,
+                             "cacheWriteTokens": cache_write, "outputTokens": output,
+                             "unclassifiedTokens": unclassified}},
+        "perClient": {client: {"tokens": tokens, "cost": cost, "cacheReadTokens": cache_read,
+                               "cacheWriteTokens": cache_write, "outputTokens": output}},
+    }
+
+
+def _fixed(tokens: int, *, cost: float | None = None, cache_read: int = 0, cache_write: int = 0,
+           output: int = 0, unclassified: int = 0, model: str = "a", client: str = "c") -> dict:
+    cost = tokens / 100.0 if cost is None else cost
+    return {"totals": {
+        "totalTokens": tokens, "costUsd": cost,
+        "cacheReadTokens": cache_read, "cacheWriteTokens": cache_write,
+        "outputTokens": output, "unclassifiedTokens": unclassified,
+        "models": {model: tokens}, "modelCosts": {model: cost},
+        "clients": {client: tokens}, "clientCosts": {client: cost},
+        "clientModels": {client: {model: tokens}}, "clientModelCosts": {client: {model: cost}},
+        "modelThroughput": {model: {"timedOutputTokens": output, "timedDurationMs": 1000}},
+    }}
+
+
+class PeriodWindowTests(unittest.TestCase):
+    """7d / 30d 都是从「今天往前数」：7d 含今天共 7 天，30d 含今天共 30 天。"""
+
+    def _raw(self, *, periods=None, daily=None, ranges=None, today_valid: bool = True) -> dict:
+        dev: dict = {"periods": periods or {}, "history": {"daily": daily or []}}
+        if today_valid:
+            dev["periodWindows"] = {"today": {"endsAt": (PERIOD_NOW + timedelta(hours=2)).isoformat()}}
+        raw: dict = {"devices": {"d1": dev}}
+        if ranges is not None:
+            raw["fixedRanges"] = {"d1": {"ranges": ranges}}
+        return raw
+
+    def test_fixed_ranges_are_preferred_and_30d_excludes_the_31st_day(self):
+        ranges = {
+            _d(30): _fixed(9999, model="old"),
+            _d(29): _fixed(1000, cache_read=100, output=10),
+            _d(7): _fixed(200, cache_read=20, output=2),
+            _d(6): _fixed(300, cache_read=30, output=3),
+            _d(1): _fixed(400, cache_read=40, output=4),
+            _d(0): _fixed(500, cache_read=50, output=5),
+        }
+        periods = {"today": {
+            "totalTokens": 500, "costUsd": 5.0, "cacheReadTokens": 50, "outputTokens": 5,
+            "models": {"a": 500}, "modelCosts": {"a": 5.0}, "clients": {"c": 500},
+            "clientCosts": {"c": 5.0}, "clientModels": {"c": {"a": 500}},
+            "clientModelCosts": {"c": {"a": 5.0}},
+            "modelThroughput": {"a": {"timedOutputTokens": 5, "timedDurationMs": 1000}},
+        }}
+        # history.daily 也有今天 / 昨天，但 fixedRanges 存在时不能重复计入
+        daily = [_daily(0, 1), _daily(1, 2)]
+        snap = build_snapshot(self._raw(periods=periods, daily=daily, ranges=ranges), PERIOD_NOW)
+
+        p7, p30 = snap.periods["7d"], snap.periods["30d"]
+        self.assertEqual((p7["tokens"], p30["tokens"]), (1200, 2400))        # 300 + 400 + 500 / + 200 + 1000
+        self.assertEqual((p7["cost"], p30["cost"]), (12.0, 24.0))
+        self.assertEqual((p7["cache_read"], p30["cache_read"]), (120, 240))  # daily 的 1 / 2 不能混进来
+        self.assertEqual((p7["output"], p30["output"]), (12, 24))
+        self.assertEqual(p7["models"], {"a": 1200})
+        self.assertEqual(p7["clients"], {"c": 1200})
+        self.assertEqual(p7["model_costs"], {"a": 12.0})
+        self.assertEqual(p7["client_models"], {"c": {"a": 1200}})
+        self.assertEqual(p7["model_throughput"], {"a": {"out": 12.0, "ms": 3000.0}})
+        self.assertEqual(snap.periods["today"]["tokens"], 500)               # 今日不被 daily 覆盖
+
+    def test_daily_fallback_sums_only_last_7_and_30_days(self):
+        daily = [
+            _daily(1, 200, cache_read=20, output=10),
+            _daily(6, 400, cache_read=40, cache_write=4, output=20, unclassified=1),
+            _daily(7, 800, cache_read=80, output=40),
+            _daily(29, 1600, cache_read=160, output=80),
+            _daily(30, 3200, cache_read=320, output=160),
+        ]
+        snap = build_snapshot(self._raw(daily=daily), PERIOD_NOW)
+        p7, p30 = snap.periods["7d"], snap.periods["30d"]
+        self.assertEqual((p7["tokens"], p30["tokens"]), (600, 3000))
+        self.assertEqual((p7["cost"], p30["cost"]), (6.0, 30.0))
+        self.assertEqual((p7["models"], p7["model_costs"]), ({"m": 600}, {"m": 6.0}))
+        self.assertEqual((p7["clients"], p7["client_costs"]), ({"c": 600}, {"c": 6.0}))
+        self.assertEqual(p7["model_outputs"], {"m": 30})                     # 每模型输出能带过来
+        self.assertEqual(p7["model_throughput"], {})                        # 单日记录没有耗时
+
+    def test_daily_fallback_keeps_row_level_cache_and_output_totals(self):
+        """已知缺口：_daily_row_to_period 没把 daily 行顶层的 cache/output/unclassified 带进 period。"""
+        daily = [
+            _daily(1, 200, cache_read=20, cache_write=2, output=10),
+            _daily(6, 400, cache_read=40, cache_write=4, output=20, unclassified=1),
+        ]
+        snap = build_snapshot(self._raw(daily=daily), PERIOD_NOW)
+        p7 = snap.periods["7d"]
+        self.assertEqual((p7["cache_read"], p7["cache_write"], p7["output"], p7["unclassified"]),
+                         (60, 6, 30, 1))
+
+    def test_today_period_fills_the_ref_date_when_no_daily_row_exists(self):
+        periods = {"today": {
+            "totalTokens": 500, "costUsd": 5.0, "cacheReadTokens": 50, "cacheWriteTokens": 5,
+            "outputTokens": 7, "unclassifiedTokens": 2, "clients": {"c": 500},
+            "clientCosts": {"c": 5.0}, "models": {"m": 500}, "modelCosts": {"m": 5.0},
+            "modelOutputs": {"m": 7}, "clientModels": {"c": {"m": 500}},
+            "modelThroughput": {"m": {"timedOutputTokens": 7, "timedDurationMs": 1000}},
+        }}
+        snap = build_snapshot(self._raw(periods=periods, daily=[_daily(1, 200)]), PERIOD_NOW)
+        p7, p30 = snap.periods["7d"], snap.periods["30d"]
+        self.assertEqual((p7["tokens"], p30["tokens"]), (700, 700))          # 今天只加一次
+        self.assertEqual((p7["cache_read"], p7["output"], p7["unclassified"]), (50, 7, 2))
+        self.assertEqual(p7["models"], {"m": 700})
+        self.assertEqual(p7["clients"], {"c": 700})
+        self.assertEqual(p7["model_throughput"], {"m": {"out": 7.0, "ms": 1000.0}})
+
+    def test_date_boundaries_are_inclusive(self):
+        daily = [_daily(6, 300), _daily(7, 700), _daily(29, 1100), _daily(30, 1300)]
+        snap = build_snapshot(self._raw(daily=daily), PERIOD_NOW)
+        self.assertEqual(snap.periods["7d"]["tokens"], 300)                  # 6 天前算，7 天前不算
+        self.assertEqual(snap.periods["30d"]["tokens"], 300 + 700 + 1100)    # 29 天前算，30 天前不算
+
+    def test_7d_today_slice_uses_fresh_today_period_not_older_daily_row(self):
+        """已知缺口：daily 今天的数据有 perModel 时，7d 会用它而不是更新的 periods.today，
+        结果可能「近 7 天」比「今日」还小（近 7 天理应包含今日）。"""
+        periods = {"today": {"totalTokens": 500, "costUsd": 5.0, "models": {"m": 500},
+                             "modelCosts": {"m": 5.0}}}
+        snap = build_snapshot(self._raw(periods=periods, daily=[_daily(0, 100)]), PERIOD_NOW)
+        self.assertGreaterEqual(snap.periods["7d"]["tokens"], snap.periods["today"]["tokens"])
 
 
 if __name__ == "__main__":

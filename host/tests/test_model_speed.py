@@ -47,8 +47,18 @@ class TestFormula(unittest.TestCase):
         a = ms.window_args(date(2026, 12, 2))
         self.assertIn("today:2026-12-02:2026-12-02", a)
         self.assertIn("week:2026-11-26:2026-12-02", a)
+        self.assertIn("d30:2026-11-03:2026-12-02", a)
         self.assertIn("month:2026-12-01:2026-12-02", a)
         self.assertIn("all::", a)
+        self.assertEqual(len(a), 2 * len(ms.WINDOWS))
+
+    def test_d30_window_exists_and_is_29_days_back(self):
+        self.assertIn("d30", ms.WINDOWS)
+        # 30 天窗口与 tm_source 的 periods["30d"] 同口径：含今天共 30 天
+        args = ms.window_args(date(2026, 3, 1))
+        self.assertIn("d30:2026-01-31:2026-03-01", args)      # 跨月 + 2 月
+        args = ms.window_args(date(2026, 1, 1))
+        self.assertIn("d30:2025-12-03:2026-01-01", args)      # 跨年
 
     def test_parse_windows(self):
         self.assertEqual(ms.parse_windows({"entries": [1]}), {"today": [1]})
@@ -63,25 +73,22 @@ class TestFormula(unittest.TestCase):
 
 
 class TestMatching(unittest.TestCase):
-    def test_normalize_model(self):
-        for raw, want in (("claude-opus-5-5", "opus-5-5"), ("Claude/opus-5-5", "opus-5-5"),
-                          ("claude-opus-4-6-thinking-20260101", "opus-4-6"),
-                          ("provider/gpt.6_sol@2026-01-01", "gpt-6-sol"),
-                          ("gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"),
-                          ("gpt-6-luna-xhigh", "gpt-6-luna"),
-                          ("model-high", "model"), ("model-medium", "model"),
-                          ("model-low", "model"), ("model-minimal", "model"),
-                          ("model-max", "model"),
-                          ("highway-model", "highway-model"),
-                          ("  ", "")):
-            with self.subTest(raw=raw):
-                self.assertEqual(ms.normalize_model(raw), want)
+    def test_aggregate_uses_merged_model_names(self):
+        got = ms.aggregate([_e("workbuddy", "hy4-flash-free", 10, 1000),
+                            _e("codebuddy", "hy4-flash", 20, 1000),
+                            _e("workbuddy", "hy4-free", 30, 1000),
+                            _e("workbuddy", "hy4", 40, 1000),
+                            _e("dsh", "deepseek-flash", 5, 1000),
+                            _e("zcode", "deepseek-v4.1-flash", 15, 1000)])
+        self.assertEqual({k: (v["out"], v["ms"]) for k, v in got.items()},
+                         {"hy4-flash": (30.0, 2000.0), "hy4": (70.0, 2000.0),
+                          "deepseek-v4.1-flash": (20.0, 2000.0)})
 
-    def test_match_speed_exact_then_normalized(self):
+    def test_match_speed_canonical_name(self):
         rows = [{"model": "claude-opus-5-5", "tps": 88.0, "out": 88.0, "ms": 1000.0},
                 {"model": "claude-opus-4-6", "tps": 87.4, "out": 87.4, "ms": 1000.0}]
         self.assertEqual(ms.match_speed(rows, "claude-opus-5-5"), 88.0)
-        self.assertEqual(ms.match_speed(rows, "Claude/opus-4-6-thinking-20260101"), 87.4)
+        self.assertEqual(ms.match_speed(rows, "Claude/claude-opus-4-6-thinking-20260101"), 87.4)
         self.assertIsNone(ms.match_speed(rows, "claude-sonnet-5-5"))
         self.assertIsNone(ms.match_speed([], "claude-opus-5-5"))
         self.assertIsNone(ms.match_speed(rows, ""))
@@ -89,8 +96,16 @@ class TestMatching(unittest.TestCase):
     def test_match_speed_sums_variants_weighted(self):
         rows = [{"model": "claude-opus-4-6", "tps": 100.0, "out": 100.0, "ms": 1000.0},
                 {"model": "claude-opus-4-6-thinking", "tps": 10.0, "out": 100.0, "ms": 9000.0}]
-        # 规范化后同名：分子分母分别累加 (200 / 10s = 20)，不是对 100 和 10 求平均
-        self.assertAlmostEqual(ms.match_speed(rows, "opus-4-6"), 20.0)
+        # 合并后同名：分子分母分别累加 (200 / 10s = 20)，不是对 100 和 10 求平均
+        self.assertAlmostEqual(ms.match_speed(rows, "claude-opus-4-6"), 20.0)
+
+    def test_match_speed_merges_alias_and_free_variants(self):
+        rows = [{"model": "deepseek-flash", "out": 100.0, "ms": 1000.0},
+                {"model": "deepseek-v4.1-flash", "out": 300.0, "ms": 3000.0},
+                {"model": "hy4-flash-free", "out": 50.0, "ms": 1000.0},
+                {"model": "hy4-flash", "out": 50.0, "ms": 1000.0}]
+        self.assertAlmostEqual(ms.match_speed(rows, "deepseek-v4.1-flash"), 100.0)
+        self.assertAlmostEqual(ms.match_speed(rows, "hy4-flash-free"), 50.0)
 
 
 class TestSource(unittest.TestCase):

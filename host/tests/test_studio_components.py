@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import datetime as _dt
+import hashlib
 import sys
 import unittest
 from pathlib import Path
@@ -12,14 +14,16 @@ if str(HOST) not in sys.path:
 
 import studio_canvas  # noqa: E402
 import studio_components as comp  # noqa: E402
+import studio_data as sd  # noqa: E402
 import studio_model as sm  # noqa: E402
 import studio_presets  # noqa: E402
 import studio_render  # noqa: E402
 
 CTX = studio_canvas.build_studio_data_context({}, {})
 KINDS = [
-    "metric", "token_total", "token_panel", "quota_list", "quota_single", "weather_now", "weather_12h", "todo",
-    "activity", "models", "clock_date", "status_bar", "countdown", "life_progress", "pace",
+    "metric", "token_total", "quota_list", "weather_now", "weather_hourly", "weather_header",
+    "weather_updated", "weather_cond_tag", "weather_alert", "weather_range", "weather_metrics",
+    "weather_daily", "todo", "activity", "models", "clock_date", "status_bar", "life_progress", "pace",
 ]
 
 
@@ -29,9 +33,10 @@ def comp_el(kind, variant, w, h, **extra):
     return {"id": "c1", "type": "component", "x": 20, "y": 30, "w": w, "h": h, "props": props}
 
 
-def sizes(kind):
+def sizes(kind, variant=None):
     spec = comp.COMPONENTS[kind]
-    return [tuple(spec["min_size"]), tuple(spec["default_size"]), (400, 300)]
+    vmin = (((spec.get("min_by_variant") or {}).get(variant)) if variant else None) or spec["min_size"]
+    return [tuple(vmin), tuple(spec["default_size"]), (400, 300)]
 
 
 class RegistryTests(unittest.TestCase):
@@ -40,11 +45,15 @@ class RegistryTests(unittest.TestCase):
         for kind, spec in comp.COMPONENTS.items():
             self.assertTrue(spec["label"])
             self.assertTrue(spec["category"])
-            self.assertTrue(2 <= len(spec["variants"]) <= (6 if kind == "metric" else 4), kind)
+            self.assertTrue(2 <= len(spec["variants"]) <= (6 if kind in ("metric", "clock_date") else 4), kind)
             for k in ("default_size", "min_size", "props"):
                 self.assertIn(k, spec)
             self.assertGreaterEqual(spec["default_size"][0], spec["min_size"][0])
             self.assertGreaterEqual(spec["default_size"][1], spec["min_size"][1])
+            for v, vmin in (spec.get("min_by_variant") or {}).items():
+                self.assertIn(v, [x[0] for x in spec["variants"]])
+                self.assertGreaterEqual(vmin[0], spec["min_size"][0])
+                self.assertGreaterEqual(vmin[1], spec["min_size"][1])
 
     def test_choices_and_schema(self):
         ch = comp.component_choices()
@@ -73,7 +82,7 @@ class ExpandTests(unittest.TestCase):
     def test_children_inside_frame_and_valid(self):
         for kind in KINDS:
             for vid, _ in comp.COMPONENTS[kind]["variants"]:
-                for w, h in sizes(kind):
+                for w, h in sizes(kind, vid):
                     for ctx in (CTX, {}):
                         el = comp_el(kind, vid, w, h)
                         kids = comp.expand_component(el, ctx)
@@ -97,11 +106,17 @@ class ExpandTests(unittest.TestCase):
                                 self.assertEqual(norm[key], k[key], tag)
 
     def test_token_panel_variants_control_badge(self):
-        classic = comp.expand_component(comp_el("token_panel", "classic", 188, 72), CTX)
-        no_badge = comp.expand_component(comp_el("token_panel", "no_badge", 188, 72), CTX)
-        self.assertEqual([(k["type"], k["props"]["panel"]) for k in classic], [("classic", "tokens")])
-        self.assertFalse(classic[0]["props"]["hide_badge"])
+        badge = comp.expand_component(comp_el("token_total", "panel", 188, 72, show_badge=True), CTX)
+        no_badge = comp.expand_component(comp_el("token_total", "panel", 188, 72, show_badge=False), CTX)
+        self.assertEqual([(k["type"], k["props"]["panel"]) for k in badge], [("classic", "tokens")])
+        self.assertFalse(badge[0]["props"]["hide_badge"])
         self.assertTrue(no_badge[0]["props"]["hide_badge"])
+        # 经典面板的固件像素能力与原 token_panel 完全一致
+        direct = {"id": "d", "type": "classic", "x": 20, "y": 30, "w": 188, "h": 72,
+                  "props": {"panel": "tokens", "hide_badge": False}}
+        a = studio_render.render_layout([comp_el("token_total", "panel", 188, 72, show_badge=True)], CTX)
+        b = studio_render.render_layout([direct], CTX)
+        self.assertEqual(a.to_planes(), b.to_planes())
 
     def test_render_matches_exploded(self):
         for kind in KINDS:
@@ -146,8 +161,8 @@ class NormalizeTests(unittest.TestCase):
     def test_garbage(self):
         for raw in (None, 5, "abc", [], {}, {"kind": 3}, {"kind": None, "variant": []},
                     {"kind": "todo", "variant": "nope", "max_items": 999, "rule": "x", "junk": 1},
-                    {"kind": "quota_single", "provider": ["x"]},
-                    {"kind": "countdown", "title": 12, "text": None},
+                    {"kind": "quota_list", "provider": ["x"]},
+                    {"kind": "clock_date", "title": 12, "text": None},
                     {"kind": "unknown_future", "foo": 1}):
             out = comp.normalize_component_props(raw)
             self.assertIsInstance(out, dict)
@@ -160,9 +175,9 @@ class NormalizeTests(unittest.TestCase):
 
     def test_through_model(self):
         e = sm.normalize_element({"type": "component", "x": 1, "y": 2, "w": 1, "h": 1,
-                                  "props": {"kind": "quota_single", "provider": "codex", "variant": "bars"}}, set())
+                                  "props": {"kind": "quota_list", "provider": "codex", "variant": "bars"}}, set())
         self.assertEqual(e["props"]["provider"], "codex")
-        self.assertGreaterEqual(e["w"], comp.COMPONENTS["quota_single"]["min_size"][0])
+        self.assertGreaterEqual(e["w"], comp.COMPONENTS["quota_list"]["min_size"][0])
 
 
 FID_PCT = "quota.Claude.5h_left"
@@ -352,6 +367,340 @@ class PresetTests(unittest.TestCase):
                 self.assertLessEqual(e["y"] + e["h"], c["h"], c["id"])
             img = studio_render.render_elements_preview(c["elements"], CTX, c["w"], c["h"])
             self.assertEqual(img.size, (c["w"], c["h"]))
+
+
+class SizeBoundaryTests(unittest.TestCase):
+    """极小/超宽/超高尺寸不抛异常，子元素永远在框内（新组件尤其要能优雅降级）。"""
+
+    def test_extreme_sizes(self):
+        ctx = fixed_ctx()
+        for kind in KINDS:
+            spec = comp.COMPONENTS[kind]
+            for vid, _ in spec["variants"]:
+                vmin = ((spec.get("min_by_variant") or {}).get(vid)) or spec["min_size"]
+                for w, h in ((1, 1), (4, 4), (16, 8), (40, 20), (vmin[0], 300), (400, vmin[1]), (400, 300)):
+                    el = comp_el(kind, vid, w, h)
+                    kids = comp.expand_component(el, ctx)
+                    for k in kids:
+                        tag = (kind, vid, w, h, k["type"])
+                        self.assertGreaterEqual(k["x"], el["x"], tag)
+                        self.assertGreaterEqual(k["y"], el["y"], tag)
+                        self.assertLessEqual(k["x"] + k["w"], el["x"] + w, tag)
+                        self.assertLessEqual(k["y"] + k["h"], el["y"] + h, tag)
+                        self.assertGreaterEqual(k["w"], 1, tag)
+                        self.assertGreaterEqual(k["h"], 1, tag)
+
+
+FIXED_NOW = _dt.datetime(2026, 12, 9, 12, 0, tzinfo=_dt.timezone(_dt.timedelta(hours=10, minutes=30)))
+
+
+def fixed_ctx():
+    """固定数据上下文：只用手写的 now + studio_data 的确定性样例（不读本机遥测/配置）。"""
+    return {"now": FIXED_NOW,
+            "weather": sd.sample_rich_weather("Shanghai", FIXED_NOW),
+            "harnesses": sd.sample_hub_analytics(FIXED_NOW)["harnesses"]}
+
+
+def _planes_hash(cv) -> str:
+    black, red = cv.to_planes()
+    return hashlib.sha256(black + red).hexdigest()
+
+
+# 合并前（旧组件实现）在同一固定数据上下文下的渲染像素哈希，用来证明迁移后的合并组件逐像素一致。
+LEGACY_HASHES = {
+    "token_total/hero": "dd901f9eba51c4ffaf9a14d177159a0938e73c95038a6397205837b3632ab233",
+    "token_total/compact": "6f3a0412c9db6fe9fd6336ddb4e85aaf72c4ab9be9bd6f9d4df1f39916273814",
+    "token_total/ring": "87c79f42d0f00f9e100705a56b3a505816f2380bc52d97eeb5e5fee91c2b3d51",
+    "quota_list/bars": "5368c92f71abecfcd36c0836106cfe2107cc30f1f27c820d44e36877405b8f0e",
+    "quota_list/rings": "cc7472b19f7a673a102ee9cc0d32f44e897963da6452f3fdee482d843fb8fe3c",
+    "quota_list/table": "ee791929bb0b80556a87b2e4c57bbe9bc839af2c4e68296edcb4c42a4bd45b26",
+    "quota_single/rings": "6c0581ee3089b484a61177da9fb7e5ef995bc6b3003013d5c76bbcf94907ec37",
+    "quota_single/bars": "636501766146d515583fd71330d16c5a425dda8668c674fed76cd13a648ca274",
+    "weather_12h/curve": "e05ed5fd22bb4aa83950e4a448fdd6700fdfe021e0d19e2e0f660f8e1b2ecfd1",
+    "weather_12h/rain": "a44043d1d3cb10b758870095997763d21203c862af0cfa855cef87b90a6d98c9",
+    "weather_12h/area": "fa56431908eec49a887b4c47c9a3f906bfd5facc04fcb7efd6dab40528fb4667",
+    "clock_date/date": "b2539e7771a7f43a93a9ff4922ca98eefe765993364b066a94cb2123690ee488",
+    "clock_date/time": "52b36f130368be30a19088015e342f9ea133100d3f27120191a2d59041b710dc",
+    "clock_date/line": "cbe6a3020367d0ad887dc0a2eb454d07de41f04b72b66387f9f2bdd71b5d6459",
+    "countdown/days": "641317e9fc0d68a33389da6857ac19f4629848567c9b0808475a4f5e3479c715",
+    "countdown/slogan": "bdbc7fdc22b30ca0d9ab4e55d8c7f774ba2103404a27be11e9daa634c0851d0d",
+    "countdown/both": "a5d17524ebae7a0f7dd41d7bfe8b0eb29a19ba881cfef9ef6828e3dff55ecf91",
+}
+
+# 旧 id + 选项 -> 旧实现几何（用于像素对比）。token_panel 的经典面板像素单独在 ExpandTests 里对比。
+LEGACY_CASES = {
+    "token_total/hero": ("token_total", "hero", 188, 88, {}),
+    "token_total/compact": ("token_total", "compact", 188, 88, {}),
+    "token_total/ring": ("token_total", "ring", 188, 88, {}),
+    "quota_list/bars": ("quota_list", "bars", 188, 150, {"max_rows": 4}),
+    "quota_list/rings": ("quota_list", "rings", 188, 150, {"max_rows": 4}),
+    "quota_list/table": ("quota_list", "table", 188, 150, {"max_rows": 4}),
+    "quota_single/rings": ("quota_single", "rings", 140, 104, {"provider": "claude"}),
+    "quota_single/bars": ("quota_single", "bars", 140, 104, {"provider": "claude"}),
+    "weather_12h/curve": ("weather_12h", "curve", 184, 76, {}),
+    "weather_12h/rain": ("weather_12h", "rain", 184, 76, {}),
+    "weather_12h/area": ("weather_12h", "area", 184, 76, {}),
+    "clock_date/date": ("clock_date", "date", 120, 72, {}),
+    "clock_date/time": ("clock_date", "time", 120, 72, {}),
+    "clock_date/line": ("clock_date", "line", 120, 72, {}),
+    "countdown/days": ("countdown", "days", 120, 72, {}),
+    "countdown/slogan": ("countdown", "slogan", 120, 72, {}),
+    "countdown/both": ("countdown", "both", 120, 72, {}),
+}
+
+
+class MergedComponentTests(unittest.TestCase):
+    """合并组件：旧 ID 迁移后与旧实现逐像素一致（固定数据上下文），且旧显示能力都还在。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ctx = fixed_ctx()
+
+    def test_legacy_pixels_unchanged(self):
+        for key, (kind, variant, w, h, extra) in LEGACY_CASES.items():
+            raw = {"id": "c1", "type": "component", "x": 20, "y": 30, "w": w, "h": h,
+                   "props": {"kind": kind, "variant": variant, **extra}}
+            e = sm.normalize_element(raw, set())
+            self.assertIsNotNone(e, key)
+            got = _planes_hash(studio_render.render_layout([e], self.ctx))
+            self.assertEqual(got, LEGACY_HASHES[key], key)
+
+    def test_token_total_covers_panel(self):
+        spec = comp.COMPONENTS["token_total"]
+        ids = [v for v, _ in spec["variants"]]
+        for v in ("hero", "compact", "ring", "panel"):
+            self.assertIn(v, ids)
+        schema = {i["key"]: i for i in comp.component_prop_schema("token_total")}
+        self.assertIn("show_total", schema)
+        self.assertEqual(schema["show_badge"]["when"], {"key": "variant", "in": ["panel"]})
+        self.assertEqual(comp.normalize_component_props(
+            {"kind": "token_total", "variant": "panel", "show_badge": False})["show_badge"], False)
+        # 面板样式需要完整 188x72（变体最小尺寸）
+        self.assertEqual(sm.component_min_size({"kind": "token_total", "variant": "panel"}), (188, 72))
+        self.assertEqual(sm.component_min_size({"kind": "token_total", "variant": "compact"}),
+                         tuple(spec["min_size"]))
+
+    def test_quota_list_covers_single(self):
+        spec = comp.COMPONENTS["quota_list"]
+        self.assertEqual([v for v, _ in spec["variants"]], ["bars", "rings", "table"])
+        self.assertNotIn("quota_single", comp.COMPONENTS)
+        opts = next(i for i in comp.component_prop_schema("quota_list") if i["key"] == "provider")["options"]
+        self.assertEqual(opts[0], ("all", "全部厂商"))
+        for k, _n in comp._PROVIDERS:  # noqa: SLF001
+            self.assertIn((k, _n), opts)
+        kids = comp.expand_component(comp_el("quota_list", "rings", 140, 104, provider="claude"), self.ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("Claude", texts)
+        self.assertNotIn("Codex", texts)          # 单家视图只画这一家
+        kids = comp.expand_component(comp_el("quota_list", "bars", 188, 150, provider="all"), self.ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("Claude", texts)
+        self.assertIn("Codex", texts)
+
+    def test_clock_date_covers_countdown(self):
+        ids = [v for v, _ in comp.COMPONENTS["clock_date"]["variants"]]
+        for v in ("date", "time", "line", "days", "slogan", "both"):
+            self.assertIn(v, ids)
+        self.assertNotIn("countdown", comp.COMPONENTS)
+        schema = {i["key"]: i for i in comp.component_prop_schema("clock_date")}
+        self.assertEqual(schema["title"]["when"], {"key": "variant", "in": ["days", "both"]})
+        self.assertEqual(schema["text"]["when"], {"key": "variant", "in": ["slogan", "both"]})
+        kids = comp.expand_component(comp_el("clock_date", "days", 120, 72, title="春节"), self.ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("春节", texts)
+
+    def test_weather_hourly_covers_12h_and_rain(self):
+        ids = [v for v, _ in comp.COMPONENTS["weather_hourly"]["variants"]]
+        for v in ("overlay", "curve", "rain", "area"):
+            self.assertIn(v, ids)
+        self.assertNotIn("weather_12h", comp.COMPONENTS)
+        self.assertEqual([v for v, _ in comp.COMPONENTS["weather_now"]["variants"]], ["hero", "line"])
+        kids = comp.expand_component(comp_el("weather_hourly", "overlay", 182, 112), self.ctx)
+        chart = next(k for k in kids if k["type"] == "chart")
+        self.assertEqual((chart["props"]["kind"], chart["props"]["field"], chart["props"]["field2"]),
+                         ("overlay", "wx.hourly_temp_12h", "wx.hourly_rain_12h"))
+
+
+class MigrationTests(unittest.TestCase):
+    OLD = [
+        ({"kind": "token_panel", "variant": "classic"}, "token_total", "panel", {"show_badge": True}),
+        ({"kind": "token_panel", "variant": "no_badge"}, "token_total", "panel", {"show_badge": False}),
+        ({"kind": "quota_single", "variant": "rings", "provider": "claude"}, "quota_list", "rings",
+         {"provider": "claude"}),
+        ({"kind": "quota_single", "variant": "bars", "provider": "codex"}, "quota_list", "bars",
+         {"provider": "codex"}),
+        ({"kind": "countdown", "variant": "days"}, "clock_date", "days", {}),
+        ({"kind": "countdown", "variant": "slogan"}, "clock_date", "slogan", {}),
+        ({"kind": "countdown", "variant": "both"}, "clock_date", "both", {}),
+        ({"kind": "weather_12h", "variant": "curve"}, "weather_hourly", "curve", {}),
+        ({"kind": "weather_12h", "variant": "rain"}, "weather_hourly", "rain", {}),
+        ({"kind": "weather_12h", "variant": "area"}, "weather_hourly", "area", {}),
+        ({"kind": "weather_now", "variant": "rain"}, "weather_hourly", "overlay", {}),
+    ]
+
+    def test_each_old_id_maps_and_is_idempotent(self):
+        for old, kind, variant, extra in self.OLD:
+            raw = {"id": "e1", "type": "component", "x": 8, "y": 8, "w": 180, "h": 80, "props": dict(old)}
+            e = sm.normalize_element(copy.deepcopy(raw), set())
+            self.assertEqual((e["props"]["kind"], e["props"]["variant"]), (kind, variant), old)
+            for k, v in extra.items():
+                self.assertEqual(e["props"][k], v, (old, k))
+            again = sm.normalize_element(copy.deepcopy(e), set())
+            self.assertEqual(again["props"], e["props"], old)
+
+    def test_migrates_layouts_and_library_without_losing_geometry(self):
+        old_el = {"id": "e9", "type": "component", "x": 12, "y": 34, "w": 188, "h": 72,
+                  "props": {"kind": "token_panel", "variant": "no_badge"}}
+        raw = {"version": 4, "layouts": {"main": {"name": "旧", "elements": [copy.deepcopy(old_el)]}},
+               "library": [{"id": "c1", "name": "卡", "elements": [copy.deepcopy(old_el)]}]}
+        cfg = sm.normalize_studio_config(raw)
+        lay = cfg["layouts"]["main"]["elements"][0]
+        card = cfg["library"][0]["elements"][0]
+        for e in (lay, card):
+            self.assertEqual((e["props"]["kind"], e["props"]["variant"], e["props"]["show_badge"]),
+                             ("token_total", "panel", False))
+            self.assertEqual((e["x"], e["y"], e["w"], e["h"]), (12, 34, 188, 72))
+        self.assertEqual(sm.normalize_studio_config(copy.deepcopy(cfg)), cfg)
+
+    def test_real_host_config_migrates_readonly(self):
+        import json
+        path = HOST / "config.json"
+        if not path.is_file():
+            self.skipTest("no config.json")
+        before = path.read_bytes()
+        st = (json.loads(before).get("v2") or {}).get("studio")
+        if not isinstance(st, dict) or not st:
+            self.skipTest("no studio config")
+        cfg = sm.normalize_studio_config(st)
+        self.assertEqual(path.read_bytes(), before)          # 只读验证，绝不改写
+        self.assertEqual(sm.normalize_studio_config(copy.deepcopy(cfg)), cfg)
+        old_kinds, new_kinds = [], []
+        for lid, lay in st.get("layouts", {}).items():
+            for e in lay.get("elements", []):
+                if isinstance(e, dict) and e.get("type") == "component":
+                    old_kinds.append((e.get("props") or {}).get("kind"))
+        new_els = [e for lay in cfg["layouts"].values() for e in lay["elements"]]
+        new_kinds = [(e.get("props") or {}).get("kind") for e in new_els if e["type"] == "component"]
+        self.assertEqual(len(old_kinds), len(new_kinds))
+        for bad in ("token_panel", "quota_single", "countdown", "weather_12h"):
+            self.assertNotIn(bad, new_kinds)
+        if "token_panel" in old_kinds:
+            panel = next(e for e in new_els if (e.get("props") or {}).get("kind") == "token_total"
+                         and (e.get("props") or {}).get("variant") == "panel")
+            self.assertIs(panel["props"]["show_badge"], False)   # 原 no_badge
+
+
+class WeatherComponentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ctx = fixed_ctx()
+
+    def test_sparse_weather_degrades_without_inventing(self):
+        ctx = {"now": FIXED_NOW, "weather": {"place": "Test"}}
+        for kind in ("weather_now", "weather_hourly", "weather_header", "weather_updated",
+                     "weather_cond_tag", "weather_alert", "weather_range", "weather_metrics", "weather_daily"):
+            for v, _ in comp.COMPONENTS[kind]["variants"]:
+                for w, h in sizes(kind, v):
+                    el = comp_el(kind, v, w, h)
+                    kids = comp.expand_component(el, ctx)
+                    self.assertTrue(kids, (kind, v, w, h))
+                    texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+                    self.assertNotIn("CLEAR", texts, (kind, v))
+                    for k in kids:
+                        norm = sm.normalize_element(copy.deepcopy(k), set())
+                        self.assertIsNotNone(norm, (kind, v, k["type"]))
+
+    def test_overlay_renders_line_and_rain(self):
+        el = comp_el("weather_hourly", "overlay", 182, 112)
+        cv = studio_render.render_layout([el], self.ctx)
+        self.assertIsNotNone(cv.black.getbbox())
+        self.assertIsNotNone(cv.red.getbbox())          # 红色降雨柱
+        kids = comp.expand_component(el, self.ctx)
+        chart = next(k for k in kids if k["type"] == "chart")
+        self.assertEqual(chart["props"]["labels"], "all")
+
+    def test_weather_data_fields(self):
+        self.assertEqual(sd.resolve_field(self.ctx, "wx.updated_time").value, "12:00")
+        self.assertEqual(sd.resolve_field(self.ctx, "wx.updated_date").value, "12-09")
+        self.assertEqual(sd.resolve_field(self.ctx, "wx.weekday").value, "WED")
+        d3 = sd.resolve_field(self.ctx, "wx.daily_3d")
+        self.assertEqual([pt["label"] for pt in d3.series], ["WED", "THU", "FRI"])
+        self.assertIn("未来3日", d3.sub)
+
+    def test_daily_rows(self):
+        kids = comp.expand_component(comp_el("weather_daily", "rows", 184, 132), self.ctx)
+        names = [k["props"]["text"] for k in kids if k["type"] == "text" and k["props"].get("font") == "helvB12"]
+        self.assertEqual(names, ["WED", "THU", "FRI"])
+        self.assertEqual(sum(1 for k in kids if k["type"] == "icon" and k["props"]["name"] != "drop"), 3)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("82%", texts)
+        self.assertIn("25°", texts)
+        self.assertIn("16°", texts)
+        # 天数选项生效
+        kids = comp.expand_component(comp_el("weather_daily", "rows", 184, 132, days=2), self.ctx)
+        names = [k["props"]["text"] for k in kids if k["type"] == "text" and k["props"].get("font") == "helvB12"]
+        self.assertEqual(names, ["WED", "THU"])
+
+    def test_metrics_cover_all_indicators(self):
+        for variant in ("rows", "grid"):
+            kids = comp.expand_component(comp_el("weather_metrics", variant, 188, 150), self.ctx)
+            texts = [studio_render.resolve_template(k["props"]["text"], self.ctx)[0]
+                     for k in kids if k["type"] == "text"]
+            for lab in ("RAIN CHANCE", "HUMIDITY", "WIND", "UV", "PRESSURE", "SUNRISE / SET"):
+                self.assertIn(lab, texts, (variant, lab))
+            self.assertIn("62%", texts, variant)        # 湿度
+            self.assertIn("14 km/h", texts, variant)    # 风速
+            self.assertIn("1014 hPa", texts, variant)   # 气压
+            self.assertIn("06:28 / 17:14", texts, variant)  # 日出 / 日落
+
+    def test_range_marks_now(self):
+        kids = comp.expand_component(comp_el("weather_range", "bar", 184, 52), self.ctx)
+        self.assertTrue(any(k["type"] == "icon" and k["props"]["name"] == "tri_down" for k in kids))
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("16°", texts)
+        self.assertIn("25°", texts)
+        self.assertIn("NOW 24°", texts)
+        self.assertEqual(sum(1 for k in kids if k["type"] == "rect"), 2)  # 底轨 + 已填充到 NOW
+
+    def test_header_updated_and_tag(self):
+        kids = comp.expand_component(comp_el("weather_header", "full", 188, 24), self.ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("SHANGHAI", texts)
+        self.assertIn("12-09", texts)
+        self.assertIn("WED", texts)
+        kids = comp.expand_component(comp_el("weather_updated", "line", 188, 20), self.ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("UPD 12:00", texts)
+        kids = comp.expand_component(comp_el("weather_cond_tag", "solid", 160, 24), self.ctx)
+        rect = next(k for k in kids if k["type"] == "rect")
+        tag = next(k for k in kids if k["type"] == "text" and k["props"].get("color") == "white")
+        self.assertEqual((rect["props"]["fill"], tag["props"]["text"]), ("black", "PARTLY CLOUDY"))
+        self.assertTrue(any("FEELS 23" in k["props"]["text"] for k in kids if k["type"] == "text"))
+
+    def test_alert_severity_is_red(self):
+        ctx = dict(self.ctx)
+        wx = dict(ctx["weather"])
+        wx["code"] = 95
+        ctx["weather"] = wx
+        kids = comp.expand_component(comp_el("weather_alert", "dot", 160, 22), ctx)
+        dot = next(k for k in kids if k["type"] == "rect")
+        self.assertEqual(dot["props"]["fill"], "red")
+        texts = [k for k in kids if k["type"] == "text"]
+        self.assertTrue(texts and all(k["props"]["color"] == "red" for k in texts))
+        self.assertIn("雷暴预警", texts[0]["props"]["text"])
+
+    def test_updated_and_header_use_weather_time(self):
+        ctx = dict(self.ctx)
+        wx = dict(ctx["weather"])
+        wx.pop("time", None)
+        ctx["weather"] = wx
+        kids = comp.expand_component(comp_el("weather_updated", "line", 188, 20), ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertIn("UPD --", texts)
+        kids = comp.expand_component(comp_el("weather_header", "full", 188, 24), ctx)
+        texts = [k["props"]["text"] for k in kids if k["type"] == "text"]
+        self.assertNotIn("12-09", texts)                      # 缺更新时间就不画日期
+        self.assertIn("SHANGHAI", texts)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""可视化布局工作室 V3 — 统一原子数据中心、0ms Hub 缓存与非阻塞富天气引擎（不依赖 tkinter）。
+"""可视化布局工作室 V3 — 统一原子数据中心、0ms Hub 缓存与非阻塞富天气引擎（不依赖界面库）。
 
 提供：
 1. 6 大数据分类 (`DATA_CATEGORIES`) 与统一解析结果 (`ResolvedField`)
@@ -30,7 +30,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import coerce
 import dashboard_v2
+import model_alias
 import tm_source
 import todo_page
 import weather as weather_mod
@@ -72,7 +74,6 @@ USER_AGENT = "epaper-sidescreen-host"
 
 _WEATHER_LOCK = threading.Lock()
 _WEATHER_CACHE: dict[tuple[float, float], tuple[float, dict[str, Any]]] = {}
-_WEATHER_IN_FLIGHT: set[tuple[float, float]] = set()
 _CLOCK = time.monotonic
 
 # 0ms mtime/size 键控 Hub 缓存 & 单调版本号
@@ -177,18 +178,11 @@ _STATUS_RANK: dict[str, int] = {"active": 4, "waiting": 3, "ok": 2, "missing": 1
 
 
 def _safe_float(v: Any, default: float | None = None) -> float | None:
-    if isinstance(v, bool) or v is None:
-        return default
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return default
-    return f if math.isfinite(f) else default
+    return coerce.as_float(v, default, booleans=False, finite=True)   # bool / None / ±inf / nan -> default
 
 
 def _safe_int(v: Any, default: int | None = None) -> int | None:
-    f = _safe_float(v)
-    return int(round(f)) if f is not None else default
+    return coerce.as_int(v, default, booleans=False)
 
 
 def _clamp_pct(v: float | None) -> float | None:
@@ -241,7 +235,6 @@ def clear_weather_cache() -> None:
     """清空内存天气缓存（主要用于测试或手动刷新）。"""
     with _WEATHER_LOCK:
         _WEATHER_CACHE.clear()
-        _WEATHER_IN_FLIGHT.clear()
 
 
 def clear_hub_cache() -> None:
@@ -708,7 +701,7 @@ def extract_hub_analytics(raw_hub: dict[str, Any], now: datetime | None = None) 
         if not lm and isinstance(s.get("models"), dict) and s["models"]:
             lm = max(s["models"].items(), key=lambda kv: _safe_float(kv[1], 0.0) or 0.0)[0]
         if lm and (not latest_model or ts >= latest_ts):
-            latest_model = lm
+            latest_model = model_alias.canonical_model(lm)
             latest_ts = ts
 
     sessions_summary = {
@@ -1260,7 +1253,7 @@ def _uv_level_cn(uv: float) -> str:
     return "极强 · 严格防晒"
 
 
-def _short_alert_tag(code: int, temp_c: float | None, pop: int, wind_kmh: float | None = None) -> str:
+def short_alert_tag(code: int, temp_c: float | None, pop: int, wind_kmh: float | None = None) -> str:
     if code >= 95:
         return "STORM"
     if code in (65, 67, 82):
@@ -1393,7 +1386,7 @@ def parse_rich_weather(raw_json: bytes | str | dict, place: str = "") -> dict[st
         "sunset": daily[0]["sunset"] if daily else "",
         "hourly": hourly,
         "daily": daily,
-        "alert": _short_alert_tag(code, temp_c, pop0, wind_kmh),
+        "alert": short_alert_tag(code, temp_c, pop0, wind_kmh),
         "sample": False,
     }
 
@@ -1444,43 +1437,6 @@ def get_cached_rich_weather(
     if place:
         out["place"] = place
     return out
-
-
-def trigger_background_weather_fetch(
-    lat: float,
-    lon: float,
-    place: str = "",
-    on_done=None,
-) -> None:
-    """若缓存缺失/过期且当前无在途请求，启动守护线程后台拉取富天气，绝不阻塞 UI。"""
-    coords = _valid_coords(lat, lon)
-    if coords is None:
-        return
-    la, lo = coords
-    key = _cache_key(la, lo)
-    with _WEATHER_LOCK:
-        hit = _WEATHER_CACHE.get(key)
-        if hit is not None and (_CLOCK() - hit[0]) < RICH_WEATHER_CACHE_TTL_S:
-            return
-        if key in _WEATHER_IN_FLIGHT:
-            return
-        _WEATHER_IN_FLIGHT.add(key)
-
-    def _worker() -> None:
-        result = None
-        try:
-            result = fetch_rich_weather(la, lo, place=place)
-        finally:
-            with _WEATHER_LOCK:
-                _WEATHER_IN_FLIGHT.discard(key)
-        if on_done is not None:
-            try:
-                on_done(result)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("weather on_done callback failed: %s", exc)
-
-    t = threading.Thread(target=_worker, name="studio-weather", daemon=True)
-    t.start()
 
 
 def sample_rich_weather(place: str = "Shanghai", now: datetime | None = None) -> dict[str, Any]:
@@ -3244,6 +3200,42 @@ def _resolve_wx_extra(ctx: dict, field_id: str) -> ResolvedField:
     code = _safe_int(wx.get("code"), 0) or 0
     daily = wx.get("daily") if isinstance(wx.get("daily"), list) else []
     d0 = daily[0] if daily and isinstance(daily[0], dict) else {}
+    if field_id in ("wx.updated", "wx.updated_date", "wx.updated_time", "wx.weekday"):
+        dt = _parse_local_dt(str(wx.get("time") or ""))
+        if dt is None:
+            return ResolvedField(field_id=field_id, label="天气更新时间", value="--", sub="")
+        if field_id == "wx.updated_date":
+            return ResolvedField(field_id=field_id, label="天气数据日期", value=dt.strftime("%m-%d"), sub="")
+        if field_id == "wx.updated_time":
+            return ResolvedField(field_id=field_id, label="天气更新时间", value=dt.strftime("%H:%M"), sub="")
+        if field_id == "wx.weekday":
+            return ResolvedField(field_id=field_id, label="天气日期星期", value=_WEEKDAYS_EN[dt.weekday()], sub="")
+        return ResolvedField(field_id=field_id, label="天气更新时间", value=dt.strftime("%m-%d %H:%M"), sub="")
+    if field_id == "wx.daily_3d":
+        series = []
+        max_pop = 0
+        for idx, d in enumerate(daily[:3]):
+            if not isinstance(d, dict):
+                continue
+            dt = _parse_local_dt(str(d.get("date") or "") + "T00:00")
+            lbl = _WEEKDAYS_EN[dt.weekday()] if dt is not None else "--"
+            tx = _safe_int(d.get("tmax"))
+            tn = _safe_int(d.get("tmin"))
+            pop = int(_safe_int(d.get("pop"), 0) or 0)
+            dc = int(_safe_int(d.get("code"), 0) or 0)
+            max_pop = max(max_pop, pop)
+            series.append({
+                "label": lbl,
+                "value": float(tx if tx is not None else 0),
+                "sub": f"{tn if tn is not None else '-'}~{tx if tx is not None else '-'}° {pop}%",
+                "alert": bool(pop >= 60 or dc >= 65),
+            })
+        val_s = f"{d0.get('tmin', '-')}~{d0.get('tmax', '-')}°C" if d0 else "--"
+        return ResolvedField(
+            field_id=field_id, label="3日天气预报", value=val_s,
+            sub=f"未来{len(series)}日 · 最高降水 {max_pop}%",
+            is_alert=(max_pop >= 70), unit="°C", series=series,
+        )
     if field_id == "wx.range_pct":
         # 现在气温在今日最低~最高之间的位置（0~100），给「今日温度区间」条用
         lo, hi = _safe_float(d0.get("tmin_c", d0.get("tmin"))), _safe_float(d0.get("tmax_c", d0.get("tmax")))
@@ -3296,7 +3288,8 @@ def resolve_field(ctx: dict, field_id: str, props: dict | None = None) -> Resolv
             nw = _ctx_now(safe_ctx)
             return ResolvedField(field_id=fid, label="日期 (11-28 SAT)",
                                  value=f"{nw:%m-%d} {_WEEKDAYS_EN[nw.weekday()]}", sub=f"{nw:%H:%M}")
-        if fid in ("wx.cond", "wx.cond_en", "wx.hi", "wx.lo", "wx.range_pct", "wx.place", "wx.rain_prob_3h"):
+        if fid in ("wx.cond", "wx.cond_en", "wx.hi", "wx.lo", "wx.range_pct", "wx.place", "wx.rain_prob_3h",
+                   "wx.updated", "wx.updated_date", "wx.updated_time", "wx.weekday", "wx.daily_3d"):
             return _resolve_wx_extra(safe_ctx, fid)
         if fid.startswith("wx."):
             return _resolve_weather_field(safe_ctx, fid, p)
@@ -3352,6 +3345,11 @@ _STATIC_FIELDS: tuple[tuple[str, str, str, str, bool, bool], ...] = (
     ("wx.temp_delta", "weather", "明日升降温提醒", "alert", False, False),
     ("wx.alert", "weather", "天气灾害与强降雨预警", "alert", False, False),
     ("wx.daily_5d", "weather", "未来5日天气预报", "series", False, True),
+    ("wx.daily_3d", "weather", "未来3日天气预报 (英文星期)", "series", False, True),
+    ("wx.updated", "weather", "天气更新时间 (MM-DD HH:MM)", "metric", False, False),
+    ("wx.updated_date", "weather", "天气数据日期 (MM-DD)", "text", False, False),
+    ("wx.updated_time", "weather", "天气更新时间 (HH:MM)", "text", False, False),
+    ("wx.weekday", "weather", "天气日期星期 (WED)", "text", False, False),
     # quota + pace
     ("quota.lowest", "quota", "全平台最低剩余额度", "pct", True, False),
     ("pace.worst", "quota", "全平台最紧额度配速预警", "alert", True, False),

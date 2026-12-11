@@ -14,17 +14,6 @@ from PIL import Image
 
 FONT_FILE = Path(__file__).resolve().parent / "fw_fonts.bin"
 
-# 固件字体清单（界面下拉框用）：名字 -> 中文说明
-FONT_LABELS: dict[str, str] = {
-    "helvR08": "Helvetica 8", "helvB08": "Helvetica 粗 8",
-    "helvR10": "Helvetica 10", "helvB10": "Helvetica 粗 10",
-    "helvB12": "Helvetica 粗 12", "helvB14": "Helvetica 粗 14",
-    "helvR18": "Helvetica 18", "helvB18": "Helvetica 粗 18", "helvB24": "Helvetica 粗 24",
-    "logisoso20": "Logisoso 20 (数字)", "logisoso24": "Logisoso 24 (数字)",
-    "logisoso28": "Logisoso 28 (数字)", "logisoso32": "Logisoso 32 (数字)",
-    "logisoso38": "Logisoso 38 (纯数字)", "logisoso54": "Logisoso 54 (数字)",
-    "wqy12": "文泉驿 12 (中文)", "wqy14": "文泉驿 14 (中文)",
-}
 _FILE_NAMES = {
     "helvR08": "helvR08_tf", "helvB08": "helvB08_tf", "helvR10": "helvR10_tf", "helvB10": "helvB10_tf",
     "helvB12": "helvB12_tf", "helvB14": "helvB14_tf", "helvR18": "helvR18_tf", "helvB18": "helvB18_tf",

@@ -1,4 +1,4 @@
-"""EditorController 单元测试（不依赖 tkinter）。"""
+"""EditorController 单元测试（不依赖界面库）。"""
 from __future__ import annotations
 
 import importlib
@@ -1165,17 +1165,24 @@ class UiPrefTests(unittest.TestCase):
         c = make()
         # 配置里没存过 ui.collapsed：内置分组（预设 / 组件类型 / 示例）默认收起
         builtin = [g["id"] for g in c.library_groups() if g["builtin"]]
-        base = {"left_w": 240, "right_w": 300, "tab": "add", "collapsed": builtin, "sidebar_split": 0.62,
-                "collapsed_set": False}
+        base = {"left_w": 240, "right_w": 260, "tab": "add", "collapsed": builtin, "sidebar_split": 0.62,
+                "dock_collapsed": False, "dock_folded": [], "collapsed_set": False}
         self.assertEqual(c.ui_prefs(), base)
         self.assertEqual(c.to_config()["ui"], c.ui_prefs())
         v = c.version
         out = c.set_ui_prefs(left_w=300, tab="layers")
         self.assertEqual(out, {**base, "left_w": 300, "tab": "layers"})
         self.assertIs(out["collapsed_set"], False)  # 只改宽度 / 标签不动展开状态
-        self.assertGreater(c.version, v)
+        self.assertEqual(c.version, v)              # 界面偏好不算画面改动：不触发重渲染 / 推送
         c2 = se.EditorController(c.to_config())
         self.assertEqual(c2.ui_prefs(), out)
+
+    def test_dock_prefs_roundtrip(self):
+        c = make()
+        out = c.set_ui_prefs(dock_collapsed=True, dock_folded=["props", "layers", "props"])
+        self.assertIs(out["dock_collapsed"], True)
+        self.assertEqual(out["dock_folded"], ["layers", "props"])
+        self.assertEqual(se.EditorController(c.to_config()).ui_prefs(), out)
 
     def test_range_clamped(self):
         c = make()
@@ -1517,7 +1524,7 @@ class LibraryGroupTests(unittest.TestCase):
         out = c.set_ui_prefs(collapsed=["preset:dashboard", "samples", "samples"], sidebar_split=0.9)
         self.assertEqual(out["collapsed"], ["preset:dashboard", "samples"])
         self.assertEqual(out["sidebar_split"], 0.8)
-        self.assertGreater(c.version, v)
+        self.assertEqual(c.version, v)
         self.assertEqual(c.set_ui_prefs(sidebar_split=0.05)["sidebar_split"], 0.2)
         v = c.version
         c.set_ui_prefs(collapsed=["preset:dashboard", "samples"])

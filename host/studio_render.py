@@ -12,10 +12,12 @@ import os
 import re
 from collections import OrderedDict
 from datetime import date, timedelta
+from functools import partial
 from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw
 
+import coerce
 import dashboard_v2
 import studio_data
 from studio_canvas import (
@@ -42,7 +44,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
     "ring": {"field": "quota.Claude.5h_left", "value": None, "thickness": 6, "color": "auto",
              "track": "dither", "sweep": 360, "center": "{quota.Claude.5h_left|pct}%",
              "center_size": 16, "center_bold": True},
-    "chart": {"field": "tm.trend_15d", "kind": "line", "color": "black", "alert_color": "red",
+    "chart": {"field": "tm.trend_15d", "field2": "", "kind": "line", "color": "black", "alert_color": "red",
               "labels": "ends", "label_size": 10, "baseline": True, "max_marker": True, "last_marker": False},
     "icon": {"name": "weather", "field": "", "color": "black", "accent": "red"},
     "image": {"path": ""},
@@ -55,26 +57,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
 # ---------------------------------------------------------------------------
 # 小工具
 # ---------------------------------------------------------------------------
-def _int(v: Any, default: int, lo: int | None = None, hi: int | None = None) -> int:
-    try:
-        r = int(round(float(v)))
-    except (TypeError, ValueError, OverflowError):
-        r = default
-    if lo is not None:
-        r = max(lo, r)
-    if hi is not None:
-        r = min(hi, r)
-    return r
-
-
-def _bool(v: Any, default: bool = False) -> bool:
-    if isinstance(v, bool):
-        return v
-    if v is None:
-        return default
-    if isinstance(v, str):
-        return v.strip().lower() in ("1", "true", "yes", "on")
-    return bool(v)
+# 取值小工具（实现见 coerce.py）；_int 连 default 一起裁剪，与旧实现一致
+_int = partial(coerce.as_int, clamp_default=True)
+_bool = coerce.as_bool
 
 
 def _ink(v: Any, default: str = "black") -> str:
@@ -721,6 +706,7 @@ def _draw_chart(cv: DualPlaneCanvas, el: dict, p: dict, x: int, y: int, w: int, 
     labels = str(p.get("labels", "ends"))
     lsize = _int(p.get("label_size"), 10, 8, 24)
     pts = _series_values(_resolve(ctx, fid)) if fid else []
+    pts2 = _series_values(_resolve(ctx, str(p.get("field2") or ""))) if (kind == "overlay" and p.get("field2")) else []
 
     lfont = get_font(lsize, False, False)
     lab_t, lab_h = _ref_metrics(lfont, False)
@@ -740,7 +726,7 @@ def _draw_chart(cv: DualPlaneCanvas, el: dict, p: dict, x: int, y: int, w: int, 
     if base_on:
         _fill(cv, x, y1, x + w - 1, y1, "black")
     base_y = y1 - 1 if base_on else y1        # 数据的 0 值所在行
-    top_y = y + (2 if _bool(p.get("max_marker"), True) and kind in ("line", "area", "dots") else 0)
+    top_y = y + (2 if _bool(p.get("max_marker"), True) and kind in ("line", "area", "dots", "overlay") else 0)
     sh = base_y - top_y                       # 值域像素高度
     if not pts or sh < 2:
         if not pts:
@@ -754,7 +740,7 @@ def _draw_chart(cv: DualPlaneCanvas, el: dict, p: dict, x: int, y: int, w: int, 
 
     minv = min(pt["v"] for pt in pts)
     lo = 0.0
-    if kind in ("line", "area", "dots") and maxv > minv and minv >= 0.4 * maxv:
+    if kind in ("line", "area", "dots", "overlay") and maxv > minv and minv >= 0.4 * maxv:
         lo = max(0.0, minv - 0.25 * (maxv - minv))     # 温度之类变化小的曲线：不从 0 起算，否则一条平线
 
     def vy(v: float) -> int:
@@ -779,6 +765,19 @@ def _draw_chart(cv: DualPlaneCanvas, el: dict, p: dict, x: int, y: int, w: int, 
         xs = [x + (round(i * (w - 1) / (n - 1)) if n > 1 else (w - 1) // 2) for i in range(n)]
         ys = [vy(pt["v"]) for pt in pts]
         centers = xs
+        if kind == "overlay" and pts2:
+            # 叠加图：温度折线下面垫细降雨柱（同固件 NEXT 12H 的红色 5px 柱）
+            band = max(6, min(26, sh * 45 // 100))
+            col = acol or color
+            half = 2 if w >= 100 else 1
+            for i, pt in enumerate(pts2[:n]):
+                v = max(0.0, min(100.0, pt["v"]))
+                if v <= 0:
+                    continue
+                bh = max(2, int(round(v * band / 100.0)))
+                xx = xs[i]
+                _fill(cv, max(x, xx - half), max(top_y, base_y - bh + 1),
+                      min(x + w - 1, xx + half), base_y, col)
         if kind == "area" and n >= 2:
             for i in range(n - 1):
                 xa, xb, ya, yb = xs[i], xs[i + 1], ys[i], ys[i + 1]
@@ -787,9 +786,9 @@ def _draw_chart(cv: DualPlaneCanvas, el: dict, p: dict, x: int, y: int, w: int, 
                     yy = int(round(ya + (yb - ya) * t))
                     if yy + 1 <= base_y:
                         _dots(cv, xx, yy + 1, xx, base_y, color)
-        if kind in ("line", "area"):
+        if kind in ("line", "area", "overlay"):
             if n >= 2:
-                cv.line(list(zip(xs, ys)), color, width=2 if (kind == "line" and sh >= 24) else 1)
+                cv.line(list(zip(xs, ys)), color, width=2 if (kind in ("line", "overlay") and sh >= 24) else 1)
             else:
                 cv.point((xs[0], ys[0]), color)
         elif kind == "dots":
@@ -1012,6 +1011,12 @@ def _build_icon(name: str, n: int, ctx: dict, p: dict) -> tuple[Image.Image, Ima
         ic.poly(da, pts)
     elif name == "dot":
         ic.circle(da, 12, 12, 6.5)
+    elif name == "drop":
+        # 小雨滴：圆底 + 上尖，固件天气页 drop() 同形
+        ic.poly(da, [(12, 1.5), (7.4, 12.0), (16.6, 12.0)])
+        ic.circle(da, 12, 14.0, 5.0)
+    elif name == "tri_down":
+        ic.poly(da, [(2.5, 4.0), (21.5, 4.0), (12, 20.5)])
     elif name == "arrow_up":
         ic.poly(db, [(12, 2.5), (20.5, 12), (14.6, 12), (14.6, 21.5), (9.4, 21.5), (9.4, 12), (3.5, 12)])
     elif name == "arrow_down":

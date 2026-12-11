@@ -18,10 +18,10 @@
 | `host/studio_render.py` | 元素渲染：`render_layout`、模板解析、各元素绘制。 |
 | `host/studio_model.py` | 元素类型、属性 schema、默认值、归一化、配置迁移。 |
 | `host/studio_presets.py` | 内置整屏布局 `PRESETS` 和内置卡片 `LIBRARY_CARDS`（纯数据）。 |
-| `host/studio_editor.py` | 无界面编辑控制器 `EditorController`（不导入 tkinter）。 |
-| `host/studio_tab.py` | Tk 界面 `StudioTab`，只调用 `EditorController`。 |
+| `host/studio_editor.py` | 无界面编辑控制器 `EditorController`（不导入界面库）。 |
+| `host/qt/studio.py` | Qt 画布工坊界面，只调用 `EditorController` / `studio_render`。 |
 
-删除：`studio_layout.py`、`studio_widgets.py`，以及旧测试 `tests/test_studio.py`、`tests/test_studio_data.py` 里依赖 V3 组件的部分、`tests/test_studio_tab.py`。
+删除：`studio_layout.py`、`studio_widgets.py`，以及旧测试 `tests/test_studio.py`、`tests/test_studio_data.py` 里依赖 V3 组件的部分。Tk 版 `studio_tab.py` / `studio_sidebar.py` 与对应测试已随 Tk 界面删除。
 
 ## 配置格式（`config.json` 的 `v2.studio`）
 
@@ -255,7 +255,7 @@ element_types() -> list[(type, name)]; prop_schema(type) -> list[dict]
 get_refresh_min() -> int | None; set_refresh_min(v)
 ```
 
-## StudioTab 构造和对外方法（gui.py 依赖，签名不能变）
+## StudioTab 构造和对外方法（历史记录：Tk 版已删除，Qt 见 `host/qt/studio.py`）
 
 ```python
 StudioTab(parent, *, studio_cfg, app_cfg, last_msgs, colors, ui_scale,
@@ -296,7 +296,7 @@ cancel_jobs(); on_push_clicked(refresh=False)
 
 ## A. 经典面板 `classic`（复用固件样式，像素级一致）
 
-新增第十一种元素 `classic`。它直接用固件绘图代码（`firmware/test/preview/build/epaper_render.exe`，gui.py 的屏幕预览也用它）渲染整屏仪表盘，再裁出其中一块面板贴到画布上，所以和真屏一模一样。
+新增第十一种元素 `classic`。它直接用固件绘图代码（`firmware/test/preview/build/epaper_render.exe`，Qt 屏幕预览也用它）渲染整屏仪表盘，再裁出其中一块面板贴到画布上，所以和真屏一模一样。
 
 - `props: {"panel": "tokens" | "quota" | "status" | "activity" | "trend" | "models" | "full"}`
 - **尺寸固定**：等于面板原始尺寸，不能改尺寸，只能移动。
@@ -357,11 +357,12 @@ end_component_edit(save: bool, name=None) -> dict | None
 
 ## D. 界面偏好
 
-`studio_cfg["ui"] = {"left_w": int, "right_w": int, "tab": str}` 原样保存，normalize 只做范围校验：left 180–480，right 240–520。界面拖动分栏后写回这里。
+`studio_cfg["ui"] = {"left_w": int, "right_w": int, "tab": str, "collapsed": [str], "sidebar_split": int, "dock_collapsed": bool, "dock_folded": [str], "dock_tab": "props" | "layers"}` 原样保存，normalize 只做范围校验：left 180–480，right 240–520。界面拖动分栏、隐藏停靠区或折叠属性 / 图层面板后写回这里；`collapsed` / `dock_folded` 是折叠的组件组 / 面板 id 列表。
 
 ## E. 界面简化原则
 
 - 顶栏只留一行，常用操作用图标按钮，悬停有提示。
 - 对齐、分布、层级不常驻：多选时出现在右栏顶部，单选时放进右键菜单。
-- 左栏改成三个标签页：「添加」「我的组件」「图层」，同一时间只看一个。
-- 左右栏用可拖动分隔条调宽度，并记住宽度。默认左栏 240、右栏 300。
+- 左栏（组件库 / 属性）与右侧停靠区（属性 / 图层）各用一个胶囊切换，同一时间只看一个；
+  Qt 版把「添加」与「我的组件」合在组件库里，用分组展开，不再单独占一个标签页。
+- 画布与停靠区之间用可拖动分隔条调宽度，并记住宽度。默认右栏约 260。

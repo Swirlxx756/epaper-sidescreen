@@ -1,6 +1,6 @@
 """仪表盘整图：用画布布局在电脑上渲染 400x300 整图（固件 >= 1.9.0 的「自动 / 仪表盘 / 画布」页都显示它）。
 
-不 import tkinter，GUI 和后台线程（worker.py）共用：
+不 import 界面库，GUI 和后台线程（worker.py）共用：
   layout_elements()   布局来源：dash_layout = None -> 内置经典仪表盘（每次从 studio_presets 取，跟随代码更新）；
                       或用户画布里的某个布局 id（不存在 -> 回落内置）；
   effective_cfg()     数据上下文用的配置：实时的 v2 选项（primary / calendar / models_view / speed_window / heat_* …）、

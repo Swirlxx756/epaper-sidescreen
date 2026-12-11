@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The v2 session shared by the command line (epaper_host.main) and the GUI: no tkinter, testable headless.
+"""The v2 session shared by the command line (epaper_host.main) and the GUI: no GUI libraries, testable headless.
 
   V2Session   one step of "connected -> negotiate -> (weather sync) -> push the due v2 blocks"; notices a new
               connection and a rebooted board (a second READY line) and then forgets what the board was sent.

@@ -15,10 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 同目录的 test_dashboard_v2 / test_gui
 import dashboard_v2 as dv
 import epaper_host as host
-import gui
 import todo_page as tp
 from test_dashboard_v2 import NOW, FakeTm, V2Serial, snapshot
-from test_gui import READY_V2, AppTestBase, FakeWorker, drain_until, wait_for
+import core.helpers as helpers
+from test_gui import READY_V2, drain_until, wait_for
+from worker import HostWorker
 
 VECTORS = Path(__file__).parent / "fixtures" / "packbits_vectors.json"
 T0 = datetime(2026, 11, 2, 20, 20)
@@ -259,7 +260,7 @@ class WorkerSequenceTests(unittest.TestCase):
         self.cfg["v2"] = {"page": "todo"}
         opts = host.v2_options(self.cfg)
         opts["mouse"] = False
-        self.w = gui.HostWorker(self.cfg, "COM_TEST", self.events, tm_factory=lambda _p: FakeTm(snapshot()),
+        self.w = HostWorker(self.cfg, "COM_TEST", self.events, tm_factory=lambda _p: FakeTm(snapshot()),
                                 now_fn=lambda: NOW, options=opts)
         self.addCleanup(lambda: (self.w.stop(), self.w.join(10)))
         self.w.start()
@@ -306,261 +307,9 @@ class WorkerSequenceTests(unittest.TestCase):
         self.w.request_command("todo", frames, 5)
         res = self.result("todo")
         self.assertEqual((res["ok"], res["err"], res["sent"]), (False, "unknown_type", 0))
-        self.assertEqual(gui.page_error_text(res["err"]), gui.OLD_FW_TEXT)
+        self.assertEqual(helpers.page_error_text(res["err"]), helpers.OLD_FW_TEXT)
         wait_for(lambda: False, 1.2)                      # 又过了一轮推送：没有再发 img_*
         self.assertEqual(sum(m.get("type") == "img_begin" for m in ser.writes[n:]), 1)
-
-
-class AppTodoTests(AppTestBase):
-    def connect(self, app):
-        app.toggle_connection()
-        self.feed(("link", "serial", "v2"))
-        return FakeWorker.instances[-1]
-
-    def test_buttons_disabled_until_v2_link(self):
-        app = self.make()
-        self.assertEqual(str(app.push_now_btn.cget("state")), "disabled")
-        self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")
-        self.connect(app)
-        self.assertEqual(str(app.push_now_btn.cget("state")), "normal")
-        self.assertEqual(str(app.push_page_btn.cget("state")), "normal")
-
-    def saved_page(self):
-        if not self.path.exists():
-            return None
-        return (self.read().get("v2") or {}).get("page")
-
-    def test_radio_only_previews_and_push_button_sends_page_then_refresh_now_and_saves(self):
-        app = self.make()
-        w = self.connect(app)
-        app.page_var.set("dash")
-        app.on_page()
-        self.assertEqual(w.commands, [])                              # 点单选框什么也不发
-        self.assertIsNone(self.saved_page())                          # 也不保存
-        self.assertEqual(app.view_page, "dash")
-        self.assertEqual(app.page_status_var.get(), "")                # 只是预览：没有状态文字
-        self.assertEqual(str(app.data_tabs.select()), str(app.preview_tab))      # 切到屏幕预览标签
-        app.push_page()
-        tag, msgs, _ = w.commands[-1]
-        self.assertEqual((tag, msgs), ("page", [tp.page_msg("dash"), tp.refresh_now_msg()]))
-        self.assertIsNone(self.saved_page())                          # 板子确认后才保存
-        self.feed(("cmd", "page", {"ok": True, "err": ""}))
-        self.assertEqual(self.saved_page(), "dash")
-        self.assertEqual(app.page, "dash")
-        self.assertEqual(app.page_status_var.get(), gui.REFRESHING_TEXT)       # 固件没有开始事件：自己进入刷新中
-        self.assertTrue(app.refreshing)
-        for w in (app.push_page_btn, app.push_now_btn):
-            self.assertEqual(str(w.cget("state")), "disabled")
-        app.page_tiles.click("dash")                                  # 页面块只是预览，刷新中也能点
-        self.assertEqual(app.view_page, "dash")
-        self.assertTrue(app.page_tiles.tiles["dash"].selected)
-        self.assertEqual(app.page_status_var.get(), gui.REFRESHING_TEXT)
-        self.feed(("refreshed", datetime(2026, 10, 29, 23, 48, 5)))
-        self.assertEqual(app.page_status_var.get(), "屏幕已刷新 23:48:05")
-        self.assertFalse(app.refreshing)
-        for w in (app.push_page_btn, app.push_now_btn):
-            self.assertEqual(str(w.cget("state")), "normal")
-
-    def test_failed_page_push_is_not_saved(self):
-        app = self.make()
-        self.connect(app)
-        app.page_var.set("dash")
-        app.on_page()
-        app.push_page()
-        self.feed(("cmd", "page", {"ok": False, "err": "timeout"}))
-        self.assertIsNone(self.saved_page())
-        self.assertEqual(app.page, "auto")
-        self.assertFalse(app.refreshing)
-
-    def test_push_todo_page_sends_image_first_only_when_edited_since_last_push(self):
-        app = self.make(v2={"todo": {"items": [item("写周报")]}})
-        w = self.connect(app)
-        app.page_var.set("todo")
-        app.on_page()
-        self.assertEqual(w.commands, [])
-        self.assertTrue(app._todo_view_ppm.startswith(b"P6\n400 300\n"))        # 预览标签里是待办页
-        app.push_page()
-        tag, msgs, _ = w.commands[-1]
-        types = [m["type"] for m in msgs]
-        self.assertEqual(tag, "todo")
-        self.assertEqual((types[0], types[-3], types[-2], types[-1]), ("img_begin", "img_end", "page", "refresh_now"))
-        self.assertEqual(types.count("refresh_now"), 1)               # 只刷新一次
-        self.assertEqual(msgs[-2], tp.page_msg("todo"))
-        self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")
-        self.feed(("cmd", "todo", {"ok": True, "err": "", "sent": len(msgs)}))
-        self.assertEqual(self.saved_page(), "todo")
-        self.feed(("refreshed", datetime(2026, 10, 29, 23, 48, 5)))
-        app.push_page()                                               # 没改过：只推页面
-        self.assertEqual(w.commands[-1][:2], ("page", [tp.page_msg("todo"), tp.refresh_now_msg()]))
-        self.feed(("cmd", "page", {"ok": True, "err": ""}), ("refreshed", datetime(2026, 10, 29, 23, 50, 5)))
-        app.todo_text_var.set("买牛奶")                               # 改了待办：预览标签跟着变，下次推送重新带图
-        app.todo_add()
-        self.assertIsNotNone(app._todo_view_ppm)
-        app.push_page()
-        self.assertEqual(w.commands[-1][0], "todo")
-
-    def test_refreshing_ends_by_timeout(self):
-        with patch.object(gui, "REFRESH_TIMEOUT_MS", 30):
-            app = self.make()
-            self.connect(app)
-            app.push_page()
-            self.feed(("cmd", "page", {"ok": True, "err": ""}))
-            self.assertTrue(app.refreshing)
-            self.assertTrue(self.pump(lambda: not app.refreshing))
-        self.assertIn("没有收到刷新完成", app.page_status_var.get())
-        self.assertEqual(str(app.push_now_btn.cget("state")), "normal")
-
-    def test_push_sends_page_and_all_data_without_refresh(self):
-        app = self.make()
-        app.push_page(refresh=False)
-        self.assertEqual(FakeWorker.instances, [])                    # 没连接：什么也不发
-        w = self.connect(app)
-        app.page_var.set("weather")
-        app.on_page()
-        app.push_page(refresh=False)                                  # 「推送」：不带 refresh_now
-        self.assertEqual(w.commands[-1][:2], ("page", [tp.page_msg("weather")]))
-        self.assertEqual(w.resets, 1)                                 # 全部数据块也重发
-        self.feed(("cmd", "page", {"ok": True, "err": ""}))
-        self.assertFalse(app.refreshing)                              # 屏幕按刷新间隔自己更新
-        self.assertEqual(self.saved_page(), "weather")
-        self.assertIn("已推送「天气」", app.page_status_var.get())
-        app.push_page()                                               # 「立即推送」：带 refresh_now
-        self.assertEqual(w.commands[-1][:2], ("page", [tp.page_msg("weather"), tp.refresh_now_msg()]))
-        self.assertEqual(w.resets, 2)
-        self.feed(("cmd", "page", {"ok": True, "err": ""}))
-        self.assertTrue(app.refreshing)
-        app.push_page()
-        self.assertEqual(len(w.commands), 2)                          # 刷新中不重复发
-
-    def test_page_without_connection_previews_but_sends_nothing(self):
-        app = self.make()
-        app.page_var.set("dash")
-        app.on_page()
-        self.assertEqual(app.view_page, "dash")
-        self.assertEqual(app.page_status_var.get(), "")
-        self.assertEqual(str(app.push_page_btn.cget("state")), "disabled")
-        app.push_page()
-        self.assertEqual(FakeWorker.instances, [])
-        self.assertIsNone(self.saved_page())                          # 没推送就没有保存
-        # 没有悄悄灰掉：点另一页的页面块仍然能切预览
-        app.page_tiles.click("weather")
-        self.assertEqual(app.page_var.get(), "weather")
-        self.assertEqual(app.view_page, "weather")
-        self.assertTrue(app.page_tiles.tiles["weather"].selected)
-        app.page_tiles.click("dash")
-        self.assertEqual((app.page_var.get(), app.view_page), ("dash", "dash"))
-        w = self.connect(app)                                          # 连上后不会补发
-        self.assertEqual(w.commands, [])
-        self.assertIsNone(self.saved_page())
-        self.assertEqual(str(app.push_page_btn.cget("state")), "normal")
-
-    def test_edit_list_saves_to_config(self):
-        self.path.write_text(json.dumps({"ota_token": "T", "v2": {"weather": {"on": True}}}), encoding="utf-8")
-        app = self.make()
-        for text in ("写周报", "买牛奶", "打电话"):
-            app.todo_text_var.set(text)
-            app.todo_add()
-        self.assertEqual([i["text"] for i in app.todo_items], ["写周报", "买牛奶", "打电话"])
-        app.todo_tree.selection_set("2")
-        self.root.update()
-        app.todo_move(-1)
-        self.assertEqual([i["text"] for i in app.todo_items], ["写周报", "打电话", "买牛奶"])
-        app.todo_imp_var.set(True)
-        app.on_todo_flags()
-        app.todo_done_var.set(True)
-        app.on_todo_flags()
-        app.todo_text_var.set("买牛奶和鸡蛋")
-        app.todo_update()
-        app.todo_tree.selection_set("0")
-        self.root.update()
-        app.todo_delete()
-        data = self.read()
-        self.assertEqual(data["ota_token"], "T")
-        self.assertTrue(data["v2"]["weather"]["on"])
-        self.assertEqual(data["v2"]["todo"]["items"], [item("买牛奶和鸡蛋", True, True), item("买牛奶")])
-        self.assertEqual(len(app.todo_tree.get_children()), 2)
-
-    def test_editing_todo_switches_preview_to_todo_page_without_sending(self):
-        app = self.make()
-        w = self.connect(app)
-        self.assertEqual(app.view_page, "auto")
-        app.todo_text_var.set("写周报")
-        app.todo_add()
-        self.assertEqual((app.view_page, app.page_var.get()), ("todo", "todo"))      # 单选框跟着切到待办
-        self.assertEqual(str(app.data_tabs.select()), str(app.preview_tab))
-        self.assertTrue(app._todo_view_ppm.startswith(b"P6\n400 300\n"))
-        self.assertEqual(w.commands, [])                                              # 只预览，不推送
-        self.assertIsNone(self.saved_page())
-
-    def test_failed_todo_page_push_shows_error_and_frees_buttons(self):
-        app = self.make(v2={"todo": {"items": [item("写周报")]}})
-        self.connect(app)
-        app.page_var.set("todo")
-        app.on_page()
-        app.push_page()
-        self.feed(("cmd", "todo", {"ok": False, "err": "timeout", "sent": 1}))
-        self.assertEqual(app.page_status_var.get(), gui.page_error_text("timeout"))
-        self.assertFalse(app.refreshing)
-        self.assertIsNone(self.saved_page())
-        self.assertEqual(str(app.push_page_btn.cget("state")), "normal")
-
-    def test_old_firmware_shows_one_line_note_without_dialog(self):
-        app = self.make()
-        self.connect(app)
-        app.page_var.set("todo")
-        app.on_page()
-        with patch("tkinter.messagebox.showerror") as dlg, patch("tkinter.messagebox.showwarning") as dlg2:
-            app.push_page()
-            self.feed(("cmd", "todo", {"ok": False, "err": "unknown_type", "sent": 0}))
-            self.assertEqual(app.page_status_var.get(), gui.OLD_FW_TEXT)
-            app.push_page()
-            self.feed(("cmd", "todo", {"ok": False, "err": "unknown_type", "sent": 0}))
-            self.assertEqual(app.page_status_var.get(), gui.OLD_FW_TEXT)
-        dlg.assert_not_called()
-        dlg2.assert_not_called()
-        self.assertEqual(len(FakeWorker.instances[-1].commands), 2)                  # 没有重试
-
-    def test_enter_updates_selected_row_else_adds(self):
-        app = self.make()
-        self.assertEqual(str(app.todo_update_btn.cget("state")), "disabled")
-        self.assertNotEqual(app.todo_empty.place_info(), {})                            # 空状态提示
-        self.assertEqual(int(str(app.todo_tree.cget("height"))), 1)
-        app.todo_text_var.set("写周报")
-        app.todo_commit()
-        self.assertEqual(app.todo_empty.place_info(), {})
-        self.assertEqual([i["text"] for i in app.todo_items], ["写周报"])
-        self.assertIsNone(app._selected_todo())                                         # 添加后回到「新增」
-        app.todo_text_var.set("买牛奶")
-        app.todo_commit()
-        self.assertEqual(len(app.todo_items), 2)
-        self.assertEqual(int(str(app.todo_tree.cget("height"))), 2)                    # 有几条就几行高
-        app.todo_tree.selection_set("0")
-        self.root.update()
-        self.assertEqual(app.todo_text_var.get(), "写周报")
-        self.assertEqual(str(app.todo_update_btn.cget("state")), "normal")
-        app.todo_text_var.set("写月报")
-        app.todo_commit()                                                               # 选中 = 修改
-        self.assertEqual([i["text"] for i in app.todo_items], ["写月报", "买牛奶"])
-        app.todo_tree.selection_set("1")
-        self.root.update()
-        app.todo_cancel_edit()                                                          # Esc：回到新增
-        self.assertIsNone(app._selected_todo())
-        self.assertEqual(app.todo_text_var.get(), "")
-
-    def test_delete_key_and_limit_message(self):
-        app = self.make(v2={"todo": {"items": [item("a"), item("b")]}})
-        app.todo_tree.selection_set("0")
-        self.root.update()
-        self.assertTrue(app.todo_tree.bind("<Delete>"))                 # Delete 键绑定的就是 todo_delete
-        app.todo_delete()
-        self.assertEqual([i["text"] for i in app.todo_items], ["b"])
-        with patch.object(tp, "ITEMS_MAX", 1):
-            app.todo_text_var.set("c")
-            app.todo_add()
-            self.assertEqual([i["text"] for i in app.todo_items], ["b"])
-            self.assertEqual(app.todo_status_var.get(), "最多 1 条，先删掉一些")
-            app._update_todo_mode()
-            self.assertEqual(str(app.todo_add_btn.cget("state")), "disabled")
 
 
 if __name__ == "__main__":

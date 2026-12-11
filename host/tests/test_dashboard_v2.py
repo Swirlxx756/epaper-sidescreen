@@ -1076,7 +1076,9 @@ class MainV2Tests(unittest.TestCase):
 class ConfigExampleTests(unittest.TestCase):
     def test_example_config_has_v2_section_matching_defaults(self):
         example = json.loads((Path(__file__).resolve().parents[1] / "config.example.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(example["v2"]), set(host.DEFAULT_V2))
+        # v2 里还允许有数据明细这类纯 GUI 键（后端不读，但 GUI 会写回）
+        gui_only = {"detail_period", "detail_order", "detail_hidden", "detail_trend"}
+        self.assertEqual(set(example["v2"]), set(host.DEFAULT_V2) | gui_only)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,6 @@ dashboard_v2.py 里按「当前时间」算，这样同一份快照可以反复�
 from __future__ import annotations
 
 import hashlib
-import hashlib
 import json
 import logging
 import math
@@ -20,6 +19,9 @@ import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import coerce
+import model_alias
 
 log = logging.getLogger("epaper_host.tm")
 
@@ -124,9 +126,7 @@ class TmSnapshot:
 # 小工具
 # ---------------------------------------------------------------------------
 def _num(x) -> float:
-    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
-        return 0.0
-    return float(x)
+    return coerce.as_float(x, 0.0, strings=False, booleans=False, finite=True)   # bool / 非数字 / ±inf / nan -> 0.0
 
 
 def parse_iso(s) -> datetime | None:
@@ -140,16 +140,11 @@ def parse_iso(s) -> datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
-def _dict(x) -> dict:
-    return x if isinstance(x, dict) else {}
+_dict = coerce.as_dict
+_list = coerce.as_list
 
 
-def _list(x) -> list:
-    return x if isinstance(x, list) else []
-
-
-def _round_half_up(x: float) -> int:
-    return math.floor(x + 0.5)
+_round_half_up = coerce.round_half_up
 
 
 def _money(amount, currency) -> str | None:
@@ -310,50 +305,13 @@ def _pick_quota_all(devices: list[dict]) -> tuple[QuotaProvider, ...]:
     return tuple(out)
 
 
-def _pick_quota(devices: list[dict]) -> tuple[QuotaProvider, ...]:
-    """默认 4 家（固定顺序），保持向后兼容。"""
-    return tuple(p for p in _pick_quota_all(devices) if p.key in PROVIDERS)
-
-
 # ---------------------------------------------------------------------------
 # 快照
 # ---------------------------------------------------------------------------
-_MODEL_DATE = re.compile(r"[-_@]?(?:20\d{2}-?\d{2}-?\d{2}|\d{8})$")
-# 变体后缀：思考模式、分级（tiered-xxx）、推理强度档位。显示和合并时都去掉，只留模型本名
-_MODEL_TAIL = re.compile(r"[-_](?:thinking|tiered(?:[-_][a-z0-9]+)?|xhigh|high|medium|low|minimal|max)$", re.I)
-
-# 已知的同一模型别名：DSH 的 deepseek-flash 实际就是 DeepSeek V4.1 Flash，
-# 屏幕/汇总按一个模型显示；客户端明细仍保留原始 id 和各自的费用。
-MODEL_ALIASES = {
-    "deepseek-flash": "deepseek-v4.1-flash",
-    "deepseek-v4.1-flash-sg": "deepseek-v4.1-flash",
-}
-
-
-def canonical_model_name(name: str) -> str:
-    """模型显示名：去 provider/ 前缀、日期后缀和变体后缀（-thinking、-tiered-high、-high 等）。
-    例：gemini-4-hydrogen-tiered-high → gemini-4-hydrogen；claude-opus-4-6-thinking-20260101 → claude-opus-4-6。"""
-    n = str(name or "").strip()
-    n = n.split("/")[-1].strip() or n
-    for _ in range(6):
-        m = _MODEL_TAIL.sub("", _MODEL_DATE.sub("", n))
-        if m == n or not m:
-            break
-        n = m
-    return MODEL_ALIASES.get(n, n)
-
-
-def _merge_models(sums: dict[str, float]) -> dict[str, float]:
-    out: dict[str, float] = {}
-    for n, t in sums.items():
-        k = canonical_model_name(n)
-        out[k] = out.get(k, 0.0) + t
-    return out
-
-
 def _rank(sums: dict[str, float], total: int) -> tuple[ModelShare, ...]:
     """按 token 降序取前 MAX_MODELS 个，占比的分母是该范围的总量。"""
-    ranked = sorted(((n, int(t)) for n, t in _merge_models(sums).items() if t > 0), key=lambda kv: (-kv[1], kv[0]))
+    merged = model_alias.merge_model_values(sums, float)
+    ranked = sorted(((n, int(t)) for n, t in merged.items() if t > 0), key=lambda kv: (-kv[1], kv[0]))
     denom = total or sum(t for _, t in ranked)
     return tuple(ModelShare(n, t, _round_half_up(t * 100 / denom) if denom else 0)
                  for n, t in ranked[:MAX_MODELS])
@@ -367,12 +325,13 @@ def _empty_period() -> dict:
         "model_unclassified": {},
         "clients": {}, "client_costs": {}, "client_cache_reads": {}, "client_cache_writes": {}, "client_outputs": {},
         "client_models": {}, "client_model_costs": {},
+        "model_throughput": {},
     }
 
 
-def _add_map(dst: dict, src: dict, cast=float) -> None:
+def _add_map(dst: dict, src: dict, cast=float, canonical: bool = False) -> None:
     for key, value in _dict(src).items():
-        k = str(key)
+        k = model_alias.canonical_model(str(key)) if canonical else str(key)
         dst[k] = dst.get(k, 0) + cast(_num(value))
 
 
@@ -391,12 +350,12 @@ def _merge_period(agg: dict, period: dict) -> None:
     agg["cache_write"] += int(_num(period.get("cacheWriteTokens")))
     agg["output"] += int(_num(period.get("outputTokens")))
     agg["unclassified"] += int(_num(period.get("unclassifiedTokens")))
-    _add_map(agg["models"], period.get("models"), int)
-    _add_map(agg["model_costs"], period.get("modelCosts"), float)
-    _add_map(agg["model_cache_reads"], period.get("modelCacheReads"), int)
-    _add_map(agg["model_cache_writes"], period.get("modelCacheWrites"), int)
-    _add_map(agg["model_outputs"], period.get("modelOutputs"), int)
-    _add_map(agg["model_unclassified"], period.get("modelUnclassifiedTokens"), int)
+    _add_map(agg["models"], period.get("models"), int, canonical=True)
+    _add_map(agg["model_costs"], period.get("modelCosts"), float, canonical=True)
+    _add_map(agg["model_cache_reads"], period.get("modelCacheReads"), int, canonical=True)
+    _add_map(agg["model_cache_writes"], period.get("modelCacheWrites"), int, canonical=True)
+    _add_map(agg["model_outputs"], period.get("modelOutputs"), int, canonical=True)
+    _add_map(agg["model_unclassified"], period.get("modelUnclassifiedTokens"), int, canonical=True)
     _add_map(agg["clients"], period.get("clients"), int)
     _add_map(agg["client_costs"], period.get("clientCosts"), float)
     _add_map(agg["client_cache_reads"], period.get("clientCacheReads"), int)
@@ -404,6 +363,39 @@ def _merge_period(agg: dict, period: dict) -> None:
     _add_map(agg["client_outputs"], period.get("clientOutputs"), int)
     _add_nested(agg["client_models"], period.get("clientModels"), int)
     _add_nested(agg["client_model_costs"], period.get("clientModelCosts"), float)
+    for m, info in _dict(period.get("modelThroughput")).items():
+        if not isinstance(info, dict):
+            continue
+        out, ms = _num(info.get("timedOutputTokens")), _num(info.get("timedDurationMs"))
+        if ms > 0:
+            key = model_alias.canonical_model(str(m))
+            slot = agg.setdefault("model_throughput", {}).setdefault(key, {"out": 0.0, "ms": 0.0})
+            slot["out"] += out
+            slot["ms"] += ms
+
+
+def _daily_row_to_period(row: dict) -> dict:
+    """history.daily 的单日记录 -> 与 periods[*] 同构的字典（没有 fixedRanges 时的回退）。"""
+    row = _dict(row)
+    per_model, per_client = _dict(row.get("perModel")), _dict(row.get("perClient"))
+    out = {"totalTokens": row.get("tokens"), "costUsd": row.get("cost"),
+           # 行顶层的 cache/output/unclassified 总量（_merge_period 读这些顶层字段）
+           "cacheReadTokens": row.get("cacheReadTokens"), "cacheWriteTokens": row.get("cacheWriteTokens"),
+           "outputTokens": row.get("outputTokens"), "unclassifiedTokens": row.get("unclassifiedTokens")}
+    for src, dst in (("tokens", "models"), ("cost", "modelCosts"), ("cacheReadTokens", "modelCacheReads"),
+                     ("cacheWriteTokens", "modelCacheWrites"), ("outputTokens", "modelOutputs"),
+                     ("unclassifiedTokens", "modelUnclassifiedTokens")):
+        out[dst] = {str(k): _dict(v).get(src, 0) for k, v in per_model.items() if isinstance(v, dict)}
+    for src, dst in (("tokens", "clients"), ("cost", "clientCosts"), ("cacheReadTokens", "clientCacheReads"),
+                     ("cacheWriteTokens", "clientCacheWrites"), ("outputTokens", "clientOutputs")):
+        out[dst] = {str(k): _dict(v).get(src, 0) for k, v in per_client.items() if isinstance(v, dict)}
+    # 单日记录没有 client×model 明细：有客户端又只有一个模型时可确定归属，否则留给表格层的「（全部模型）」兜底
+    models = out["models"]
+    if len(models) == 1:
+        only = next(iter(models))
+        out["clientModels"] = {c: {only: t} for c, t in out["clients"].items() if _num(t)}
+        out["clientModelCosts"] = {c: {only: _num(out["clientCosts"].get(c))} for c in out["clientModels"]}
+    return out
 
 
 def _streaks(dates: list[str]) -> tuple[int, int]:
@@ -435,8 +427,8 @@ def _streaks(dates: list[str]) -> tuple[int, int]:
 
 
 def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
-    """hub-devices.json 的内容 -> TmSnapshot。`now` 只用来判断设备的「今天」是否已过期。"""
-    now = now or datetime.now(timezone.utc)
+    """hub-devices.json 的内容 -> TmSnapshot。`now` 用来判断设备的「今天」是否已过期，并（转成本地时区后）取「今天」的日期。"""
+    now = now or datetime.now().astimezone()
     if now.tzinfo is None:
         now = now.astimezone()
     snap = TmSnapshot()
@@ -444,9 +436,14 @@ def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
     model_sum: dict[str, float] = {}
     today_sum: dict[str, float] = {}
     first_dates: list[str] = []
-    periods = {key: _empty_period() for key in ("today", "month", "allTime")}
+    periods = {key: _empty_period() for key in ("today", "7d", "30d", "month", "allTime")}
     daily: dict[str, dict] = {}
     messages = 0
+    ref_date = now.astimezone().date()   # UTC 的 now 也映射到本地日
+    ref_iso = ref_date.isoformat()
+    d7_start = (ref_date - timedelta(days=6)).isoformat()
+    d30_start = (ref_date - timedelta(days=29)).isoformat()
+    fixed_all = _dict(_dict(raw).get("fixedRanges"))
 
     for did, dev in devices.items():
         dev_periods = _dict(dev.get("periods"))
@@ -470,6 +467,24 @@ def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
 
         history = _dict(dev.get("history"))
         rows = [r for r in _list(history.get("daily")) if isinstance(r, dict)]
+        fr_ranges = _dict(_dict(fixed_all.get(did)).get("ranges"))
+        daily_by_date = {r["date"]: r for r in rows if isinstance(r.get("date"), str)}
+        cand_dates = sorted({dt for dt in (*fr_ranges.keys(), *daily_by_date.keys())
+                             if isinstance(dt, str) and d30_start <= dt <= ref_iso})
+        today_p = _dict(dev_periods.get("today"))
+        for dt in cand_dates:
+            day_period = _dict(_dict(fr_ranges.get(dt)).get("totals"))
+            if not day_period:
+                day_period = _daily_row_to_period(daily_by_date.get(dt))
+            # 今天：本机最新的 periods.today 比 history 里可能已过期的行更新，优先用它
+            if dt == ref_iso and today_valid and (_dict(today_p.get("models")) or _num(today_p.get("totalTokens"))):
+                day_period = today_p
+            _merge_period(periods["30d"], day_period)
+            if dt >= d7_start:
+                _merge_period(periods["7d"], day_period)
+        if ref_iso not in cand_dates and today_valid and (today_p.get("totalTokens") or today_p.get("models")):
+            _merge_period(periods["30d"], today_p)
+            _merge_period(periods["7d"], today_p)
         dates = [r["date"] for r in rows if isinstance(r.get("date"), str)]
         if dates:
             first_dates.append(min(dates))
@@ -544,7 +559,6 @@ def build_snapshot(raw: dict, now: datetime | None = None) -> TmSnapshot:
 # provider 标成 unavailable 或丢掉 windows；这里按引用保留上一次能显示的读数。
 # ---------------------------------------------------------------------------
 _QUOTA_CACHE_LOCK = threading.Lock()
-_QUOTA_CACHE_MAX_AGE = timedelta(days=30)
 
 
 def _quota_cache_path(tm_path: str | os.PathLike | None = None,
@@ -696,3 +710,16 @@ class TmSource:
         if self.keep_last and snap is not None:
             snap = apply_last_known_quota(snap, self.path)
         return snap
+
+    @property
+    def raw(self) -> dict | None:
+        """最近一次成功读取的 hub-devices.json 内容（只读；数据明细页用）。"""
+        return self._raw
+
+    def detail(self, period: str, now: datetime | None = None):
+        """数据明细页入口：detail_data.build_detail 的薄包装；无可用文件时返回 None。"""
+        if not self.refresh():
+            return None
+        import detail_data  # 延迟导入：detail_data 反向依赖本模块的解析工具
+
+        return detail_data.build_detail(self._raw, period, now)

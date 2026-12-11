@@ -17,6 +17,12 @@
   "ccusage_cmd": null,
   "disk": null,
   "gpu": true,
+  "tray_release_min": 0,
+  "tray_note_off": false,
+  "window_w": 0,
+  "window_h": 0,
+  "window_x": 0,
+  "window_y": 0,
   "v2": {
     "enabled": true,
     "tm_file": null,
@@ -30,12 +36,22 @@
     "refresh_min": 3,
     "quota_providers": null,
     "dash_layout": null,
+    "detail_period": "today",
+    "detail_order": null,
+    "detail_hidden": null,
+    "detail_trend": null,
     "weather": {
       "on": false,
-      "place": "上海",
-      "lat": 31.23,
-      "lon": 121.47,
-      "after_min": 10
+      "after_min": 10,
+      "source": "board",
+      "cities": [
+        {
+          "name": "上海",
+          "lat": 31.23,
+          "lon": 121.47
+        }
+      ],
+      "current": 0
     },
     "studio": {
       "enabled": false,

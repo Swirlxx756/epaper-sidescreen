@@ -1,0 +1,92 @@
+{
+  "name": "墨水屏副屏上位机",
+  "version": 1,
+  "color": {
+    "themes": [
+      {"id": "light", "name": "纸（浅色）"},
+      {"id": "dark", "name": "夜墨（深色）"}
+    ],
+    "tokens": [
+      {"name": "canvas", "value": {"light": "#efece4", "dark": "#141311"}, "usage": "窗口底色：右侧工作区、预览舞台四周。层级最低的一层纸。"},
+      {"name": "surface", "value": {"light": "#f5f3ed", "dark": "#1b1a17"}, "usage": "侧栏底色，比 canvas 高一层。"},
+      {"name": "raised", "value": {"light": "#fbfaf6", "dark": "#23211e"}, "usage": "卡片、输入框、下拉框、次按钮、分段切换的选中段。最高一层纸。"},
+      {"name": "sunken", "value": {"light": "#e7e3d9", "dark": "#0f0e0d"}, "usage": "凹下去的井：日志文本区、分段切换的轨道、代码 / JSON 预览。"},
+      {"name": "hover", "value": {"light": "#ebe7dd", "dark": "#292723"}, "usage": "可点击行、次按钮、图标按钮的悬停底色。"},
+      {"name": "select", "value": {"light": "#e3ded1", "dark": "#302d29"}, "usage": "选中的导航块、列表行、表格行底色；搭配 ink 文字与 4px ink 指示条。"},
+      {"name": "ink", "value": {"light": "#1f1d1a", "dark": "#ece8df"}, "usage": "正文、标题、主按钮底色、焦点环、选中指示条。可用于 canvas / surface / raised / sunken / select 上，两套主题均 ≥ 12:1。"},
+      {"name": "ink-2", "value": {"light": "#5f5a52", "dark": "#a8a196"}, "usage": "次要文字：副标题、信息行、表头、未选中图标。可用于 canvas / surface / raised / sunken / select 上，两套主题均 ≥ 5:1。"},
+      {"name": "ink-3", "value": {"light": "#8a847a", "dark": "#6f6a61"}, "usage": "仅用于禁用文字和输入框占位提示（约 3:1–3.5:1，不满足正文 4.5:1），不得承载需要读懂的信息。"},
+      {"name": "on-ink", "value": {"light": "#fbfaf6", "dark": "#141311"}, "usage": "ink 底上的文字：主按钮文字、横幅里的反白文字。"},
+      {"name": "line", "value": {"light": "#dcd7cc", "dark": "#2e2b27"}, "usage": "发丝线：卡片外框、分隔线、表格行线。只做分隔，不承载含义。"},
+      {"name": "line-strong", "value": {"light": "#8b8478", "dark": "#777166"}, "usage": "控件边框（输入框、次按钮、复选框），在 raised 和 surface 上 ≥ 3:1。"},
+      {"name": "focus", "value": "{ink}", "usage": "键盘焦点：2px 实线环，外偏 2px。两套主题都与所有表面 ≥ 3:1。"},
+      {"name": "vermilion", "value": {"light": "#b8321f", "dark": "#ef6a5a"}, "usage": "印泥红，唯一的强调色，只表示「需要注意」：错误、告警、额度超限、连接失败。文字可用于 canvas / surface / raised / vermilion-soft 上（≥ 4.8:1）。不用于主按钮、选中态和装饰。"},
+      {"name": "vermilion-soft", "value": {"light": "#f6e3dd", "dark": "#3a1f1a"}, "usage": "错误横幅底色，上面放 vermilion 文字。"},
+      {"name": "moss", "value": {"light": "#346b40", "dark": "#7fbf8a"}, "usage": "苔绿：已连接、推送成功。只配合文字出现（「已连接 v2」），从不单独用颜色表达成功。"},
+      {"name": "moss-soft", "value": {"light": "#e2ebdf", "dark": "#1d2a1f"}, "usage": "成功横幅底色，上面放 moss 文字。"},
+      {"name": "ochre", "value": {"light": "#8a540b", "dark": "#e0a64a"}, "usage": "赭黄：连接中、固件过旧、刷新冷却中等「等一下 / 建议处理」。文字可用于 canvas / surface / raised / ochre-soft 上。"},
+      {"name": "ochre-soft", "value": {"light": "#f3e8d2", "dark": "#2e2414"}, "usage": "警示横幅底色，上面放 ochre 文字。"},
+      {"name": "paper", "value": "#f6f5f0", "usage": "墨水屏纸色（gui_helpers.PAPER）。所有屏幕预览、画布的底，两套主题不变——预览永远是真实纸色。"},
+      {"name": "paper-text", "value": "#555555", "usage": "纸色底上的说明文字（「未连接」「渲染中…」），在 paper 上 7:1。"},
+      {"name": "bezel", "value": "#34322e", "usage": "预览外框：像屏幕的边框，衬出纸色。两套主题不变。替换旧的冷灰 #3c3f44。"},
+      {"name": "stage", "value": {"light": "#4a4742", "dark": "#2a2825"}, "usage": "画布工坊里画布外的舞台色。"},
+      {"name": "epd-black", "value": "#111111", "usage": "墨水屏黑：画布色块、属性面板颜色色板。只用于表示屏上内容。"},
+      {"name": "epd-white", "value": "#ffffff", "usage": "墨水屏白：画布色块、颜色色板。只用于表示屏上内容。"},
+      {"name": "epd-red", "value": "#d32f2f", "usage": "墨水屏红：画布色块、颜色色板。只用于表示屏上内容，界面告警用 vermilion。"},
+      {"name": "guide", "value": "#0e8a9a", "usage": "编辑辅助青：只在画布工坊里用于对齐线、选框、缩放手柄、尺寸标注。青色是三色屏显示不出的颜色，所以一眼就知道它是编辑器而不是屏幕内容。在 paper 上 3.7:1。"}
+    ]
+  },
+  "type": {
+    "fonts": [],
+    "families": {
+      "sans": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", system-ui, sans-serif",
+      "num": "Bahnschrift, \"DIN Alternate\", \"Segoe UI\", sans-serif",
+      "mono": "\"Cascadia Mono\", Consolas, monospace"
+    },
+    "groups": [
+      {"name": "界面", "family": "sans", "styles": [
+        {"name": "title", "fontSize": "15px", "lineHeight": "22px", "fontWeight": 700, "sample": "墨水屏副屏", "usage": "侧栏顶部应用名、弹窗标题。Tk：UI_PT + 1，粗体。"},
+        {"name": "heading", "fontSize": "13px", "lineHeight": "20px", "fontWeight": 700, "sample": "页面　仪表盘　已连接 v2", "usage": "区块标题、导航块标题、连接状态。Tk：UI_PT，粗体。"},
+        {"name": "body", "fontSize": "13px", "lineHeight": "20px", "fontWeight": 400, "sample": "关闭窗口后继续在托盘推送", "usage": "正文、表单标签、按钮文字。Tk：UI_PT = 10pt。"},
+        {"name": "caption", "fontSize": "12px", "lineHeight": "18px", "fontWeight": 400, "sample": "上次推送 10:52:43 · 固件 1.9.0", "usage": "副标题、信息行、提示、表头。Tk：UI_PT − 1。"}
+      ]},
+      {"name": "数字", "family": "num", "styles": [
+        {"name": "num-lg", "fontSize": "22px", "lineHeight": "28px", "fontWeight": 600, "sample": "302,183,542", "usage": "数据明细里的主计量值。与屏上大数字同为 Bahnschrift。"},
+        {"name": "num", "fontSize": "13px", "lineHeight": "20px", "fontWeight": 400, "sample": "76%  1h37m  ¥58.68", "usage": "表格里的数值、百分比、时长、金额，右对齐。"}
+      ]},
+      {"name": "等宽", "family": "mono", "styles": [
+        {"name": "mono", "fontSize": "12px", "lineHeight": "18px", "fontWeight": 400, "sample": "09:59:48 INFO board: OK", "usage": "日志、串口原文、JSON。Tk：LOG_FONTS，UI_PT − 1。"}
+      ]}
+    ]
+  },
+  "spacing": {
+    "tokens": [
+      {"name": "space-1", "value": "4px", "usage": "图标与文字、状态点与状态文字的间距。"},
+      {"name": "space-2", "value": "8px", "usage": "同组按钮之间、表单行之间、按钮左右内边距的一半。"},
+      {"name": "space-3", "value": "12px", "usage": "卡片内边距、侧栏左右边距、按钮左右内边距。"},
+      {"name": "space-4", "value": "16px", "usage": "区块之间（连接卡片 → 页面行）、右侧工作区边距。"},
+      {"name": "space-5", "value": "24px", "usage": "大区块之间、预览纸与舞台边缘的最小留白。"},
+      {"name": "space-6", "value": "32px", "usage": "弹窗内边距、空状态上下留白。"}
+    ]
+  },
+  "radius": {
+    "tokens": [
+      {"name": "radius-0", "value": "0", "usage": "卡片、面板、预览外框、表格：直角，靠 1px line 分隔。"},
+      {"name": "radius-sm", "value": "4px", "usage": "按钮、输入框、下拉框、分段切换的选中段（沿用 sv-ttk）。"},
+      {"name": "radius-md", "value": "6px", "usage": "分段切换外轨、弹出菜单。"},
+      {"name": "radius-pill", "value": "999px", "usage": "状态点（8px 圆）。界面里唯一的圆形。"}
+    ]
+  },
+  "size": {
+    "tokens": [
+      {"name": "sidebar-w", "value": "320px", "usage": "左侧栏展开宽度（gui.LEFT_COL_W）。"},
+      {"name": "rail-w", "value": "44px", "usage": "左侧栏收起后的图标竖条宽（sidebar_nav.RAIL_W）。"},
+      {"name": "header-h", "value": "44px", "usage": "侧栏顶栏高度（sidebar_nav.HEADER_H）。"},
+      {"name": "nav-tile-h", "value": "52px", "usage": "导航块高度（sidebar_nav.TILE_H）。"},
+      {"name": "control-h", "value": "32px", "usage": "按钮、输入框、下拉框高度。"},
+      {"name": "icon", "value": "20px", "usage": "导航与按钮图标的显示尺寸（24 栅格绘制后缩放）。"},
+      {"name": "indicator-w", "value": "4px", "usage": "选中导航块左侧 ink 指示条宽（sidebar_nav.BAR_W）。"},
+      {"name": "statusbar-h", "value": "36px", "usage": "右侧底部状态栏高度。"}
+    ]
+  }
+}

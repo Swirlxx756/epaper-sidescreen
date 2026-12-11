@@ -1,22 +1,18 @@
-"""画布工坊 V5 无界面编辑控制器 EditorController（不导入 tkinter）。"""
+"""画布工坊 V5 无界面编辑控制器 EditorController（不导入界面库）。"""
 from __future__ import annotations
 
 import copy
 import importlib
-import math
 from typing import Any
 
 import studio_data
+from coerce import round_half_up as _rint
 import studio_model as sm
 from studio_model import CANVAS_H, CANVAS_W
 
 MAX_UNDO = 100
 SNAP_THRESHOLD = 4
 HANDLES = ("nw", "n", "ne", "e", "se", "s", "sw", "w")
-
-
-def _rint(v: float) -> int:
-    return int(math.floor(v + 0.5))
 
 
 class EditorController:
@@ -1050,8 +1046,14 @@ class EditorController:
             return next((n for v, n in spec["variants"] if v == p.get("variant")), "")
 
         # 4 个顶层分组：仪表盘 / 天气与时间 / 其他（用户分组在最前，示例卡片并入「其他」）
-        section_of_kind = {"token_total": "用量", "token_panel": "用量", "pace": "用量", "quota_list": "额度",
-                           "quota_single": "额度", "activity": "活动", "models": "模型", "status_bar": "状态"}
+        section_of_kind = {
+            "token_total": "用量", "pace": "用量", "quota_list": "额度",
+            "activity": "活动", "models": "模型", "status_bar": "状态",
+            "clock_date": "时间",
+            "weather_now": "天气", "weather_hourly": "天气", "weather_daily": "天气",
+            "weather_metrics": "天气", "weather_range": "天气", "weather_header": "天气",
+            "weather_updated": "天气", "weather_cond_tag": "天气", "weather_alert": "天气",
+        }
         section_of_panel = {"tokens": "用量", "quota": "额度", "activity": "活动", "trend": "活动",
                             "models": "模型", "status": "状态"}
         section_order = ("用量", "额度", "活动", "模型", "状态")
@@ -1349,6 +1351,27 @@ class EditorController:
             return True
         return bool(self._mutate(run))
 
+    def snapshot_component_edit(self) -> dict | None:
+        """组件编辑中的画布快照（供后台渲染 / 推送在另一个控制器里复现同一画面）。"""
+        if self._comp is None:
+            return None
+        return {"comp": copy.deepcopy(self._comp), "elements": copy.deepcopy(self._comp_els)}
+
+    def resume_component_edit(self, snap: dict | None) -> bool:
+        """把 snapshot_component_edit() 的快照装进新控制器（只用于渲染，不进撤销栈）。"""
+        if not isinstance(snap, dict) or not isinstance(snap.get("comp"), dict):
+            return False
+        comp = copy.deepcopy(snap["comp"])
+        w, h = self._clamp_comp(comp.get("w"), comp.get("h"))
+        comp["w"], comp["h"] = w, h
+        self._comp = comp
+        self._comp_els = copy.deepcopy(snap.get("elements") or [])
+        self._undo, self._redo = [], []
+        self.selection = []
+        self._isolated = None
+        self.version += 1
+        return True
+
     def end_component_edit(self, save: bool, name: str | None = None) -> dict | None:
         """退出组件编辑并恢复整屏撤销栈。save=True 时存入 library（覆盖原用户卡片；内置卡片另存为新卡片）。"""
         if self._comp is None:
@@ -1395,8 +1418,10 @@ class EditorController:
     def ui_prefs(self) -> dict:
         return copy.deepcopy(self._ui)
 
-    def set_ui_prefs(self, left_w=None, right_w=None, tab=None, collapsed=None, sidebar_split=None) -> dict:
-        """left_w / right_w / tab 为兼容保留；V5 界面用 left_w（侧栏宽）、collapsed（收起的分组 id）、sidebar_split。"""
+    def set_ui_prefs(self, left_w=None, right_w=None, tab=None, collapsed=None, sidebar_split=None,
+                     dock_collapsed=None, dock_folded=None, dock_tab=None) -> dict:
+        """left_w / right_w / tab 为兼容保留；V5 界面用 left_w（侧栏宽）、collapsed（收起的分组 id）、
+        sidebar_split、dock_collapsed / dock_folded（右侧停靠区收起与单独折叠的面板）、dock_tab（当前面板）。"""
         cur = dict(self._ui)
         if collapsed is not None:
             cur["collapsed"] = list(collapsed)
@@ -1409,10 +1434,16 @@ class EditorController:
             cur["right_w"] = right_w
         if tab is not None:
             cur["tab"] = tab
+        if dock_collapsed is not None:
+            cur["dock_collapsed"] = dock_collapsed
+        if dock_folded is not None:
+            cur["dock_folded"] = list(dock_folded)
+        if dock_tab is not None:
+            cur["dock_tab"] = dock_tab
         new = sm.normalize_ui(cur)
         if new != self._ui:
+            # 只是界面偏好（侧栏宽 / 分隔 / 收起分组）：不改画面，不加 version，免得触发整图重渲染 / 推送
             self._ui = new
-            self.version += 1
         return copy.deepcopy(self._ui)
 
     # ------------------------------------------------------------------ 组件

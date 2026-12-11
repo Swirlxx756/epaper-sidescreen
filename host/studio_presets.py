@@ -78,8 +78,8 @@ def _dashboard():
 def _weather_todo():
     s = _Seq()
     s.comp("weather_now", "hero", 8, 8, 188, 92)
-    s.comp("weather_12h", "curve", 8, 108, 188, 76)
-    s.comp("weather_12h", "rain", 8, 192, 188, 72)
+    s.comp("weather_hourly", "curve", 8, 108, 188, 76)
+    s.comp("weather_hourly", "rain", 8, 192, 188, 72)
     s.vline(203, 8, 256)
     s.comp("clock_date", "time", 210, 8, 182, 64)
     s.comp("todo", "list", 210, 80, 182, 184, max_items=8)
@@ -92,7 +92,7 @@ def _quota_monitor():
     s.comp("quota_list", "bars", 8, 8, 188, 256, max_rows=6)
     s.vline(203, 8, 256)
     s.comp("pace", "big", 210, 8, 182, 88)
-    s.comp("quota_single", "rings", 210, 104, 182, 112, provider="claude")
+    s.comp("quota_list", "rings", 210, 104, 182, 112, provider="claude")
     s.comp("token_total", "compact", 210, 224, 182, 40)
     s.comp("status_bar", "solid", 8, 272, 384, 20)
     return s.items
@@ -110,7 +110,7 @@ def _big_type():
 def _schedule():
     s = _Seq()
     s.comp("clock_date", "date", 8, 8, 120, 96)
-    s.comp("countdown", "days", 8, 112, 120, 96)
+    s.comp("clock_date", "days", 8, 112, 120, 96)
     s.comp("weather_now", "line", 8, 216, 120, 48)
     s.vline(136, 8, 256)
     s.comp("todo", "list", 144, 8, 248, 168, max_items=8)
@@ -123,7 +123,7 @@ def _focus():
     s = _Seq()
     s.comp("clock_date", "time", 8, 8, 188, 96)
     s.vline(203, 8, 208)
-    s.comp("countdown", "slogan", 210, 8, 182, 96)
+    s.comp("clock_date", "slogan", 210, 8, 182, 96)
     s.comp("todo", "ring", 8, 120, 188, 96)
     s.comp("life_progress", "rings", 210, 120, 182, 96)
     s.comp("pace", "line", 8, 232, 384, 32)
@@ -137,7 +137,7 @@ def _mixed():
     s.comp("quota_list", "rings", 8, 68, 188, 96)
     s.comp("todo", "list", 8, 172, 188, 92, max_items=4)
     s.vline(203, 8, 256)
-    s.comp("weather_now", "rain", 210, 8, 182, 112)
+    s.comp("weather_hourly", "overlay", 210, 8, 182, 112)
     s.comp("activity", "heat", 210, 128, 182, 92)
     s.comp("pace", "line", 210, 228, 182, 36)
     s.comp("status_bar", "line", 8, 272, 384, 20)
@@ -161,8 +161,9 @@ _OVERVIEW_ELEMENTS = [{'id': 'e1',
   'group': None,
   'hidden': False,
   'locked': False,
-  'props': {'kind': 'token_panel',
-            'variant': 'no_badge'}},
+  'props': {'kind': 'token_total',
+            'variant': 'panel',
+            'show_badge': False}},
  {'id': 'e5',
   'type': 'line',
   'x': 6,

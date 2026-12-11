@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import subprocess
 import threading
@@ -22,14 +21,16 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import coerce
+import model_alias
+
 log = logging.getLogger("epaper_host.model_speed")
 
 TOKSCALE_BUNDLED = (Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Token Monitor" / "resources"
                     / "app.asar.unpacked" / "node_modules" / "@tokscale" / "cli-win32-x64-msvc"
                     / "bin" / "tokscale.exe")
 
-WINDOWS = ("today", "week", "month", "all")
-WINDOW_LABELS = {"today": "今日", "week": "近 7 天", "month": "本月", "all": "全部"}
+WINDOWS = ("today", "week", "d30", "month", "all")
 DEFAULT_INTERVAL_S = 120.0
 MIN_INTERVAL_S = 30.0
 RUN_TIMEOUT_S = 180.0
@@ -44,11 +45,7 @@ DISJOINT_REASONING_CLIENTS = frozenset({
 
 
 def _num(x: Any) -> float:
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return 0.0
-    return v if v == v and v not in (float("inf"), float("-inf")) else 0.0
+    return coerce.as_float(x, 0.0, strings=True, booleans=True, finite=True)   # 字符串也解析；±inf / nan -> 0.0
 
 
 def effective_timed_output(entry: dict) -> tuple[float, float, int]:
@@ -69,13 +66,13 @@ def effective_timed_output(entry: dict) -> tuple[float, float, int]:
 
 
 def aggregate(entries: list) -> dict[str, dict]:
-    """按 model 累加 -> {model: {"out", "ms", "samples"}}（没有耗时的模型不出现）。"""
+    """按合并后的模型名累加 -> {model: {"out", "ms", "samples"}}（没有耗时的模型不出现）。"""
     acc: dict[str, dict] = {}
     for e in entries or []:
         out, ms, n = effective_timed_output(e)
         if ms <= 0:
             continue
-        model = str(e.get("model") or "").strip() or "?"
+        model = model_alias.canonical_model(str(e.get("model") or "").strip() or "?")
         a = acc.setdefault(model, {"out": 0.0, "ms": 0.0, "samples": 0})
         a["out"] += out
         a["ms"] += ms
@@ -98,7 +95,8 @@ def speed_rows(entries: list) -> list[dict]:
 def window_args(today: date) -> list[str]:
     week0 = today - timedelta(days=6)
     month0 = today.replace(day=1)
-    spans = {"today": (today, today), "week": (week0, today), "month": (month0, today)}
+    d300 = today - timedelta(days=29)
+    spans = {"today": (today, today), "week": (week0, today), "d30": (d300, today), "month": (month0, today)}
     args: list[str] = []
     for name in WINDOWS:
         if name == "all":
@@ -232,55 +230,19 @@ def fmt_tps(v: float | None) -> str:
     return f"{v:.2f}".rstrip("0").rstrip(".")
 
 
-_DATE_SUFFIX = re.compile(r"[-_@]?(?:20\d{2}-?\d{2}-?\d{2}|\d{8})$")
-_TAIL_NOISE = re.compile(r"[-_](?:thinking|tiered(?:[-_][a-z0-9]+)?|xhigh|high|medium|low|minimal|max)$")
-
-
-# 已知的同一模型别名（规范化后的键）。DSH 的 deepseek-flash 实际是 V4.1 Flash；
-# 屏幕/汇总按一个模型显示，原始行仍保留各自客户端和费用。
-_MODEL_ALIASES = {
-    "deepseek-flash": "deepseek-v4-1-flash",
-    "deepseek-v4-1-flash-sg": "deepseek-v4-1-flash",
-}
-_ALIAS_TARGETS = frozenset(_MODEL_ALIASES.values())
-
-
-def normalize_model(name: str) -> str:
-    """模型名规范化：小写、去 provider/ 前缀、去 claude- 前缀、去日期后缀与 -thinking / -tiered-high / -high 等变体尾巴、. / _ 统一成 -。"""
-    n = str(name or "").strip().lower()
-    n = n.split("/")[-1]
-    for _ in range(6):
-        m = _DATE_SUFFIX.sub("", n)
-        m = _TAIL_NOISE.sub("", m)
-        if m == n:
-            break
-        n = m
-    n = re.sub(r"[._\s]+", "-", n)
-    if n.startswith("claude-"):
-        n = n[len("claude-"):]
-    n = n.strip("-")
-    return _MODEL_ALIASES.get(n, n)
-
-
 def match_speed(rows: list[dict], model_name: str) -> float | None:
-    """按模型名在速率行里找 tok/s：先精确，再忽略大小写 / 前缀 / 日期后缀 / -thinking 的规范化匹配。
+    """按合并后的模型名在速率行里找 tok/s。
 
-    规范化后多行同名（例如 thinking 与非 thinking 变体）时，按各自生成量、耗时累加再相除。"""
+    合并后多行同名（例如 thinking / -free / 别名变体）时，按各自生成量、耗时累加再相除。"""
     if not model_name or not rows:
         return None
-    key = normalize_model(model_name)
+    key = model_alias.canonical_model(model_name)
     if not key:
         return None
-    # 别名模型（如 deepseek-flash -> deepseek-v4.1-flash）不能走精确匹配，
-    # 否则只拿到其中一行的速率；下面按规范化后的全部行加权合并。
-    if key not in _ALIAS_TARGETS:
-        for r in rows:
-            if r.get("model") == model_name and r.get("tps") is not None:
-                return float(r["tps"])
     out = ms = 0.0
     hit = False
     for r in rows:
-        if normalize_model(r.get("model") or "") != key:
+        if model_alias.canonical_model(str(r.get("model") or "")) != key:
             continue
         hit = True
         o, m = _num(r.get("out")), _num(r.get("ms"))

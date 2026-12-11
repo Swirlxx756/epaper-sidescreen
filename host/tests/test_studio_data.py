@@ -1,11 +1,10 @@
-"""Studio V2 原子数据中心单元测试（不依赖 tkinter、不联网）。"""
+"""Studio V2 原子数据中心单元测试（不依赖界面库、不联网）。"""
 from __future__ import annotations
 
 import json
 import os
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -164,39 +163,6 @@ class WeatherFetchCacheTests(unittest.TestCase):
         self.assertIsNone(sd.fetch_rich_weather(31.2, 121.4, fetch=boom))
         self.assertIsNone(sd.fetch_rich_weather(999.0, 0.0, fetch=boom))
         self.assertIsNone(sd.get_cached_rich_weather(None, 121.4))
-
-    def test_trigger_background_weather_fetch_dedupes_and_calls_done(self):
-        gate = threading.Event()
-        done_ev = threading.Event()
-        received = []
-        fetch_count = [0]
-
-        def slow_fetch(lat: float, lon: float, place: str = "", timeout: float = 6.0):
-            fetch_count[0] += 1
-            gate.wait(2.0)
-            parsed = sd.parse_rich_weather(_make_open_meteo_payload(), place=place)
-            with sd._WEATHER_LOCK:
-                sd._WEATHER_CACHE[sd._cache_key(lat, lon)] = (sd._CLOCK(), parsed)
-            return parsed
-
-        with patch.object(sd, "fetch_rich_weather", side_effect=slow_fetch):
-            sd.trigger_background_weather_fetch(
-                31.23, 121.47, place="Shanghai",
-                on_done=lambda d: (received.append(d), done_ev.set()),
-            )
-            # 在途期间重复触发应去重，不会重复启动第二次拉取
-            sd.trigger_background_weather_fetch(31.2301, 121.4701, place="Shanghai")
-            gate.set()
-            self.assertTrue(done_ev.wait(2.0))
-
-            self.assertEqual(fetch_count[0], 1)
-            self.assertEqual(len(received), 1)
-            self.assertIsNotNone(received[0])
-
-            # 已有有效缓存时再触发不会再次拉取
-            sd.trigger_background_weather_fetch(31.23, 121.47, place="Shanghai")
-            time.sleep(0.05)
-            self.assertEqual(fetch_count[0], 1)
 
 
 class WeatherMetricsTests(unittest.TestCase):

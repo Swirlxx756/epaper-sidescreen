@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""上位机窗口的纯函数、摘要格式化、离线预览渲染、日志与主题辅助（不依赖 tkinter 窗口实例）。"""
+"""上位机后端纯函数：预览渲染、日志、连接状态与系统辅助（无界面依赖）。
+
+原 gui_helpers.py；Tk 界面删除后移到 core，Qt 与测试共用。"""
 from __future__ import annotations
 
 import logging
@@ -15,43 +17,33 @@ from pathlib import Path
 import dashboard_v2
 import discovery
 import epaper_host as host
-import studio_tab
-import tm_source
 import todo_page
+import ui_tokens
 import weather
 
 log = logging.getLogger("epaper_host.gui")
 
 LOG_LOGGERS = ("epaper_host", "mouse_rapoo")     # tm_source / weather / todo 的日志器是 epaper_host 的子日志器
 LOG_FILE = Path.home() / "AppData" / "Local" / "epaper-sidescreen" / "gui.log"
-LOG_MAX_LINES = 500
 PREVIEW_TIMEOUT_S = 10.0    # 渲染一屏通常 < 0.2 秒
+SCAN_TIMEOUT_S = 10.0       # 板子扫描 Wi-Fi 约 2–4 秒
 
-LABELS_CN = {"TODAY": "今日", "TOTAL": "累计"}
 PRIMARY_CN = {"today": "今日", "total": "累计"}
 MODELS_VIEW_CN = {"share": "占比", "speed": "生成速率"}
-SPEED_WINDOW_CN = {"today": "今日", "week": "近 7 天", "month": "本月", "all": "全部"}
-SPEED_SCOPE_CN = {"TODAY": "今日", "7D": "近 7 天", "MONTH": "本月", "ALL": "全部"}   # models 消息速率视图的 scope
-KIND_CN = {"dash": "Token", "mouse": "鼠标", "quota": "额度", "models": "模型", "heat": "活动"}
-LOCAL_FIELDS = (("cpu", "CPU", "%"), ("mem", "内存", "%"), ("disk", "磁盘", "%"), ("gpu", "GPU", "%"),
-                ("gpu_temp", "GPU 温度", "°C"))
-TODO_SHOW = 5          # 数据明细里最多列几条未完成待办
 
-STATE_STYLE = {   # state -> (圆点颜色, 默认文字)
-    "idle": ("#888888", "未连接"),
-    "connecting": ("#d98c00", "连接中…"),
-    "v2": ("#1a9a3c", "已连接 v2"),
-    "v1": ("#d98c00", "已连接 v1（不支持）"),
-    "error": ("#cc2222", "错误"),
+STATE_STYLE = {   # state -> (圆点颜色（浅色 token；界面按主题用 state_color()）, 默认文字)
+    "idle": ("#8a847a", "未连接"),            # ink-3
+    "connecting": ("#8a540b", "连接中…"),     # ochre
+    "v2": ("#346b40", "已连接 v2"),           # moss
+    "v1": ("#8a540b", "已连接 v1（不支持）"),  # ochre
+    "error": ("#b8321f", "错误"),             # vermilion
 }
-BEZEL = "#3c3f44"          # 预览外框（像屏幕的边框；墨水屏本身就是这个纸色，明暗主题下都不变）
-PAPER_RGB = (246, 245, 240)  # 与 studio_canvas.PAPER_RGB_DEFAULT 一致：画布工坊的米色纸底
-PAPER = "#f6f5f0"          # 墨水屏的纸色（所有页面预览统一用画布的米色）
-PAPER_TEXT = "#555555"     # 纸色底上的说明文字
-_PAPER_LUTS = tuple(tuple(paper if i == 255 else i for i in range(256)) for paper in PAPER_RGB)
+STATE_TOKEN = {"idle": "ink_3", "connecting": "ochre", "v2": "moss", "v1": "ochre", "error": "vermilion"}
+_PAPER_RGB = tuple(int(ui_tokens.TOKENS["paper"][0][i:i + 2], 16) for i in (1, 3, 5))
+_PAPER_LUTS = tuple(tuple(paper if i == 255 else i for i in range(256)) for paper in _PAPER_RGB)
 SOURCE_FW_VERSION = "1.9.0"  # 当前源码对应的固件基线版本（1.9.0：auto_img 页，仪表盘由电脑渲染整图；之前：32KB 画布 + 天气页）
 FW_OUTDATED_WARN = "板载固件版本落后于当前源码，建议点击「升级固件…」；升级后仪表盘改由电脑渲染，以后改显示不用再刷固件"
-WX_PREVIEW_NO_CITY = "没有设置城市\n到「设置」标签的天气一栏搜索并选一个城市，这里就能预览天气页。"
+WX_PREVIEW_NO_CITY = "没有设置城市 · 在天气里选一个城市"
 
 
 def refresh_label(minutes: int) -> str:
@@ -70,329 +62,29 @@ SECRET_KEYS = host.SECRET_KEYS
 save_config = host.save_config
 
 
-# ---------------------------------------------------------------------------
-# 2. 数据摘要（只从消息 dict 推导，不重读文件）
-# ---------------------------------------------------------------------------
 def _hhmm_ts(ts: datetime | None = None) -> str:
     return (ts or datetime.now()).strftime("%H:%M:%S")
-
-
-def _provider_line(p: dict) -> str:
-    head = p.get("n", "?") + (f" ({p['plan']})" if p.get("plan") else "")
-    parts = []
-    if p.get("i"):
-        bars = " / ".join(
-            f"{it.get('l', '?')} " + ("--" if it.get("left") is None else f"{it['left']}%") for it in p["i"])
-        parts.append(bars)
-    if p.get("bal"):
-        parts.append(f"余额 {p['bal']}")
-    for t in p.get("txt") or []:
-        parts.append(t.get("s", "") + (" !" if t.get("w") else ""))
-    st = p.get("st")
-    if st in ("stale", "na"):
-        parts.append("[数据偏旧]" if st == "stale" else "[无数据]")
-    return head + "    " + "    ".join(parts) if parts else head
-
-
-def _is_speed_models(models: dict | None) -> bool:
-    """models 消息是速率视图：带 view:"speed"，或行的第三项都是 -1（占比位置的占位值）。"""
-    if not models:
-        return False
-    if models.get("view") == "speed":
-        return True
-    rows = models.get("m") or []
-    return bool(rows) and all(len(r) >= 3 and r[2] == -1 for r in rows)
-
-
-def _hhmmss(t) -> str:
-    return t.strftime("%H:%M:%S") if hasattr(t, "strftime") else str(t)
-
-
-def _model_lines(models: dict | None) -> list[str]:
-    speed = _is_speed_models(models)
-    scope = str(models.get("scope") or "") if models else ""
-    if speed:
-        head = "【模型】（生成速率" + (f" · {SPEED_SCOPE_CN.get(scope, scope)}" if scope else "") + "）"
-    else:
-        head = "【模型】" + (f"（{PRIMARY_CN.get(scope.lower(), scope)}）" if scope else "")
-    lines = [head]
-    if models is None:
-        lines.append("  （尚未推送）")
-    elif not models.get("m"):
-        lines.append("  无数据")
-    elif speed:
-        for name, val, _pct in models["m"]:
-            v = "—" if val in (None, "", "--") else f"{val} tok/s"
-            lines.append(f"  {name}    {v}")
-    else:
-        lines.extend(f"  {name}    {tok}    {pct}%" for name, tok, pct in models["m"])
-    return lines
-
-
-def _speed_lines(models: dict | None, speeds: dict | None) -> list[str]:
-    """各模型平均速率（今日 / 近 7 天 / 本月 / 全部四列，按占比行的顺序）+ tokscale 统计状态。"""
-    if not speeds:
-        return []
-    rows_by_w = speeds.get("rows") or {}
-    status = speeds.get("status") or {}
-    try:
-        import model_speed
-        match = getattr(model_speed, "match_speed", None)
-        fmt = getattr(model_speed, "fmt_tps", None)
-    except Exception:  # noqa: BLE001
-        match = fmt = None
-
-    def one(rows, name):
-        if match is not None:
-            v = match(rows, name)
-        else:
-            v = next((r.get("tps") for r in rows if r.get("model") == name), None)
-        if v is None:
-            return "—"
-        return fmt(v) if fmt is not None else f"{v:.0f}"
-
-    names = [m[0] for m in (models or {}).get("m") or []]
-    if not names:    # 没有占比行：用速率记录里出现过的模型（今日优先）
-        seen: list[str] = []
-        for w in SPEED_WINDOW_CN:
-            for r in rows_by_w.get(w) or []:
-                if r.get("model") not in seen:
-                    seen.append(r.get("model"))
-        names = seen
-    lines = ["【各模型平均速率】（tok/s）"]
-    if not names:
-        lines.append("  无数据")
-    for name in names:
-        cols = " · ".join(f"{cn} {one(rows_by_w.get(w) or [], name)}" for w, cn in SPEED_WINDOW_CN.items())
-        lines.append(f"  {name}    {cols}")
-    if not status.get("available", True):
-        lines.append("  tokscale 未安装，没有速率数据")
-    elif status.get("error"):
-        lines.append(f"  tokscale 统计出错：{status['error']}")
-    elif status.get("updated") is not None:
-        lines.append(f"  tokscale 上次统计 {_hhmmss(status['updated'])}" + ("（正在统计…）" if status.get("busy") else ""))
-    elif status.get("busy"):
-        lines.append("  tokscale 正在统计…")
-    else:
-        lines.append("  tokscale 还没有统计过")
-    return lines
-
-
-def _weather_lines(wx: dict | None) -> list[str]:
-    lines = ["【天气】"]
-    if not wx:
-        lines.append("  （未设置城市或还没有天气数据）")
-        return lines
-    try:
-        import studio_data
-        desc = studio_data.weather_desc_cn(int(wx.get("code") or 0))
-    except Exception:  # noqa: BLE001
-        desc = ""
-    temp = wx.get("temp")
-    cur = [str(wx.get("place") or "")]
-    if desc:
-        cur.append(desc)
-    if temp is not None:
-        t = f"{temp}°C"
-        if wx.get("feels_like") is not None:
-            t += f"（体感 {wx['feels_like']}°C）"
-        cur.append(t)
-    lines.append("  当前  " + "  ".join(x for x in cur if x))
-    more = []
-    if wx.get("humidity") is not None:
-        more.append(f"湿度 {wx['humidity']}%")
-    if wx.get("wind") is not None:
-        more.append(f"风 {wx['wind']} km/h")
-    if wx.get("uv_index") is not None:
-        more.append(f"紫外线 {wx['uv_index']:.0f}")
-    if more:
-        lines.append("  " + " · ".join(more))
-    day = (wx.get("daily") or [None])[0]
-    if day:
-        bits = []
-        if day.get("tmin") is not None and day.get("tmax") is not None:
-            bits.append(f"{day['tmin']}~{day['tmax']}°C")
-        if day.get("pop") is not None:
-            bits.append(f"降水概率 {day['pop']}%")
-        if day.get("sunrise") and day.get("sunset"):
-            bits.append(f"日出 {str(day['sunrise'])[-5:]} 日落 {str(day['sunset'])[-5:]}")
-        if bits:
-            lines.append("  今日  " + " · ".join(bits))
-    return lines
-
-
-def _todo_lines(items: list[dict] | None) -> list[str]:
-    lines = ["【待办】"]
-    if not items:
-        lines.append("  （没有待办）")
-        return lines
-    open_items = [i for i in items if not i.get("done")]
-    lines.append(f"  共 {len(items)} 条，未完成 {len(open_items)} 条")
-    for it in open_items[:TODO_SHOW]:
-        lines.append("  ○ " + ("！" if it.get("important") else "") + str(it.get("text", "")))
-    if len(open_items) > TODO_SHOW:
-        lines.append(f"  … 还有 {len(open_items) - TODO_SHOW} 条未完成")
-    return lines
-
-
-def _local_lines(local: dict | None) -> list[str]:
-    if not local:
-        return []
-    bits = []
-    for key, label, unit in LOCAL_FIELDS:
-        if local.get(key) is not None:
-            bits.append(f"{label} {local[key]}{unit}")
-    if local.get("net_up") is not None or local.get("net_down") is not None:
-        bits.append(f"网络 ↑{local.get('net_up', '--')} ↓{local.get('net_down', '--')}")
-    lines = ["【本机状态】"]
-    lines.append("  " + (" · ".join(bits) if bits else "无读数"))
-    if local.get("time"):
-        lines.append(f"  读数时间 {local['time']}")
-    return lines
-
-
-def _push_lines(msgs: dict, times: dict | None) -> list[str]:
-    lines = ["【推送记录】"]
-    for kind in dashboard_v2.KINDS:
-        t = (times or {}).get(kind)
-        lines.append(f"  {KIND_CN.get(kind, kind)}    " + (f"上次推送 {_hhmmss(t)}" if t else "尚未推送"))
-    return lines
-
-
-def _board_lines(b: dict | None) -> list[str]:
-    if not b:
-        return []
-    lines = ["【板子】"]
-    fw = b.get("fw")
-    src = b.get("fw_source")
-    if fw:
-        lines.append(f"  固件 {fw}" + (f"（当前源码 {src}" + ("，板上的偏旧）" if b.get("fw_outdated") else "）") if src else ""))
-    else:
-        lines.append("  固件 —" + (f"（当前源码 {src}）" if src else ""))
-    link = b.get("link")
-    if link and link[0]:
-        kind = {"tcp": "Wi-Fi", "serial": "USB 串口"}.get(link[0], str(link[0]))
-        lines.append(f"  连接 {kind}" + (f" · {b['addr']}" if b.get("addr") else "") + (f" · 协议 {link[1]}" if link[1] else ""))
-    else:
-        lines.append("  连接 未连接")
-    if b.get("wifi"):
-        lines.append(f"  Wi-Fi {b['wifi']}")
-    if b.get("screen"):
-        lines.append("  " + str(b["screen"]))
-    if b.get("refresh_count") is not None:
-        lines.append(f"  本次连接屏幕已刷新 {b['refresh_count']} 次")
-    return lines
-
-
-def format_summary(msgs: dict[str, dict], extras: dict | None = None) -> list[str]:
-    """把最近发送的几条消息整理成若干行可读文字。缺的消息显示「尚未推送」。
-
-    extras（可选，gui 传入，全部来自 gui 已有的状态，不联网）补全其余分区：
-      speeds {rows: {窗口: [速率行]}, status: model_speed 状态}、weather（富天气字典）、todos、local（本机状态，
-      也可以放在 msgs["local"]）、msg_times {消息类型: 上次推送时间}、board（板子信息）。没给就不显示对应分区。"""
-    lines: list[str] = []
-    extras = extras or {}
-
-    dash = msgs.get("dash")
-    lines.append("【Token】")
-    if dash is None:
-        lines.append("  （尚未推送）")
-    elif "main" not in dash:
-        lines.append("  无数据（Token Monitor 文件不可读或已过期）")
-    else:
-        main, alt = dash["main"], dash.get("alt") or {}
-        lines.append(f"  {LABELS_CN.get(main.get('l'), main.get('l'))}（主）  "
-                     f"{main.get('tok', '--')} tokens  {main.get('cost', '')}".rstrip())
-        if alt:
-            lines.append(f"  {LABELS_CN.get(alt.get('l'), alt.get('l'))}（副）  {alt.get('tok', '--')} tokens")
-        note = "（数据偏旧）" if dash.get("st") == "stale" else ""
-        if dash.get("time"):
-            lines.append(f"  数据更新于 {dash['time']}{note}")
-
-    mouse = msgs.get("mouse")
-    lines.append("【鼠标】")
-    if mouse is None:
-        lines.append("  （尚未推送）")
-    elif mouse.get("st") == "off":
-        lines.append("  鼠标已关机或休眠")
-    elif mouse.get("st") == "na":
-        lines.append("  无读数")
-    else:
-        pct = mouse.get("pct")
-        bits = ["电量 " + ("--" if pct is None else f"{pct}%")]
-        if mouse.get("chg"):
-            bits.append("充电中")
-        if mouse.get("at"):
-            bits.append(f"读数 {mouse['at']}")
-        if mouse.get("st") == "stale":
-            bits.append("偏旧")
-        lines.append("  " + " · ".join(bits))
-
-    quota = msgs.get("quota")
-    lines.append("【额度】")
-    if quota is None:
-        lines.append("  （尚未推送）")
-    elif not quota.get("p"):
-        lines.append("  无数据")
-    else:
-        lines.extend("  " + _provider_line(p) for p in quota["p"])
-
-    models = msgs.get("models")
-    lines.extend(_model_lines(models))
-    lines.extend(_speed_lines(models, extras.get("speeds")))
-
-    heat = msgs.get("heat")
-    lines.append("【活动】")
-    if heat is None:
-        lines.append("  （尚未推送）")
-    elif "active" not in heat:
-        lines.append(f"  {heat.get('start', '?')} ~ {heat.get('end', '?')}  无数据")
-    else:
-        bits = [f"{heat.get('start')} ~ {heat.get('end')}", f"活跃 {heat['active']} 天"]
-        if heat.get("peak"):
-            bits.append(f"峰值 {heat['peak']}")
-        lines.append("  " + " · ".join(bits))
-
-    if "weather" in extras:
-        lines.extend(_weather_lines(extras["weather"]))
-    if "todos" in extras:
-        lines.extend(_todo_lines(extras["todos"]))
-    lines.extend(_local_lines(extras.get("local") or msgs.get("local") or msgs.get("pc")))
-    if "msg_times" in extras:
-        lines.extend(_push_lines(msgs, extras["msg_times"]))
-    lines.extend(_board_lines(extras.get("board")))
-    return lines
 
 
 # ---------------------------------------------------------------------------
 # 屏幕预览：把最近的消息喂给固件绘图代码编出的 epaper_render，拿回一张 400×300 的 PPM
 # ---------------------------------------------------------------------------
 RENDER_EXE = "epaper_render.exe" if sys.platform == "win32" else "epaper_render"
-FIRMWARE_DIR = Path(__file__).resolve().parents[1] / "firmware"
+FIRMWARE_DIR = Path(__file__).resolve().parents[2] / "firmware"
 RENDER_BUILD_CMD = "bash test/preview/build.sh"
 RENDER_MISSING_TEXT = ("预览渲染器还没编译。\n在 firmware 目录运行：\n" + RENDER_BUILD_CMD +
                        "\n（需要 MSYS2 g++ 和 PlatformIO 下载的库，见 host/README.md）")
-# 渲染器编进去的固件源码：这些文件比 exe 新，说明预览可能和真屏不一样了
-RENDER_SOURCES = ("*.h", "dashboard_v2.cpp", "protocol.cpp", "weather_parse.cpp", "weather_page_b.cpp")
 
 
 def renderer_candidates() -> list[Path]:
     """先找脚本（或打包后的 exe）旁边，再找 firmware/test/preview/build/。"""
-    here = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-    return [here / RENDER_EXE, FIRMWARE_DIR / "test" / "preview" / "build" / RENDER_EXE]
+    base = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parents[1])
+    return [base / RENDER_EXE, FIRMWARE_DIR / "test" / "preview" / "build" / RENDER_EXE]
 
 
 def find_renderer(candidates: list[Path] | None = None) -> Path | None:
     return next((p for p in (candidates or renderer_candidates()) if p.is_file()), None)
-
-
-def renderer_stale(exe: Path, src_dir: Path = FIRMWARE_DIR / "src") -> bool:
-    """firmware/src 里渲染器用到的源码有比 exe 新的 -> True（该重新编译了）。读不到时当作不旧。"""
-    try:
-        built = exe.stat().st_mtime
-        return any(p.stat().st_mtime > built for pat in RENDER_SOURCES for p in src_dir.glob(pat))
-    except OSError:
-        return False
 
 
 def preview_input(msgs: dict[str, dict]) -> bytes:
@@ -450,7 +142,7 @@ def render_weather(cmd: list[str], body: bytes, place: str,
 
 
 class WeatherPreviewer:
-    """后台拉 Open-Meteo（缓存约 10 分钟）+ 渲染天气页，不依赖 tkinter。request() 立刻返回，同一时间最多一个
+    """后台拉 Open-Meteo（缓存约 10 分钟）+ 渲染天气页，不依赖界面库。request() 立刻返回，同一时间最多一个
     线程；结果以 ("wxpreview", ppm 字节或 None, 提示) 放进 events。ppm 为 None 时提示就是要显示的文字。"""
 
     def __init__(self, cmd: list[str] | None, events: queue.Queue, fetch=None, render_fn=render_weather,
@@ -462,8 +154,17 @@ class WeatherPreviewer:
         self._lock = threading.Lock()
         self._want: tuple | None = None
         self._busy = False
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        """退出时让后台线程尽快结束（正在取网络 / 渲染的那一次会跑完）。"""
+        self._stop.set()
+        with self._lock:
+            self._want = None
 
     def request(self, opts: dict | None, force: bool = False) -> None:
+        if self._stop.is_set():
+            return
         if opts is None or opts.get("lat") is None:
             self.events.put(("wxpreview", None, WX_PREVIEW_NO_CITY))
             return
@@ -479,6 +180,11 @@ class WeatherPreviewer:
 
     def _run(self) -> None:
         while True:
+            if self._stop.is_set():
+                with self._lock:
+                    self._want = None
+                    self._busy = False
+                return
             with self._lock:
                 req, self._want = self._want, None
                 if req is None:
@@ -498,7 +204,7 @@ class WeatherPreviewer:
 
 
 class PreviewRenderer:
-    """后台渲染，不依赖 tkinter。submit() 只记下最新一份输入；同一时间最多一个渲染进程，跑完发现又有
+    """后台渲染，不依赖界面库。submit() 只记下最新一份输入；同一时间最多一个渲染进程，跑完发现又有
     新输入就再跑一次（中间的旧输入直接丢掉）。和上一次相同的输入不重复渲染。
     结果以 ("preview", ppm 字节或 None, 提示) 放进 events。"""
 
@@ -510,9 +216,18 @@ class PreviewRenderer:
         self._want: tuple | None = None
         self._last: tuple | None = None
         self._busy = False
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        """退出时让后台线程尽快结束（正在跑渲染进程的那一次会跑完）。"""
+        self._stop.set()
+        with self._lock:
+            self._want = None
 
     def submit(self, data: bytes, online: bool) -> bool:
         """返回 False = 和上一次一样，没有安排渲染。"""
+        if self._stop.is_set():
+            return False
         req = (data, online)
         with self._lock:
             if req == self._last and self._want is None:
@@ -526,6 +241,11 @@ class PreviewRenderer:
 
     def _run(self) -> None:
         while True:
+            if self._stop.is_set():
+                with self._lock:
+                    self._want = None
+                    self._busy = False
+                return
             with self._lock:
                 req, self._want = self._want, None
                 if req is None:
@@ -608,7 +328,6 @@ def ota_error_text(err: str) -> str:
     return "升级失败：" + OTA_ERR_CN.get(err, f"板子返回错误 {err}，板子仍是旧固件")
 
 
-PAGE_CN = dict(todo_page.PAGES)
 OLD_FW_TEXT = "板子固件太旧，还不支持这个功能（升级到 1.6.0 以上）"
 
 
@@ -618,7 +337,8 @@ def page_error_text(err: str, *, studio_size: int | None = None) -> str:
         return OLD_FW_TEXT
     if "too_big" in err:
         if studio_size is not None:
-            if studio_size > studio_tab.MAX_COMPRESSED:
+            import studio_canvas
+            if studio_size > studio_canvas.MAX_COMPRESSED:
                 return "画布内容压缩后超出固件 32 KB 上限：请精简画面或提高对比度"
             return "画布压缩体积超过 12 KB（旧固件上限）：请通过 Wi-Fi「升级固件…」刷入新版 32 KB 固件后再推送"
         return "待办内容太多，压缩后板子装不下：删掉几条或缩短文字"
@@ -659,26 +379,6 @@ def scale_preview_image(pil_img, tw: int, th: int):
     up = max(2, int((max(tw / float(pw), th / float(ph)) + 0.999999)))
     hi = pil_img.resize((pw * up, ph * up), Image.Resampling.NEAREST)
     return hi.resize((tw, th), Image.Resampling.BOX)
-
-
-def todo_row(it: dict) -> tuple[str, str, str]:
-    return ("☑" if it["done"] else "☐", "★" if it["important"] else "", it["text"])
-
-
-def quota_provider_brief(p: tm_source.QuotaProvider) -> str:
-    """QuotaProvider -> 一小段摘要，供「额度」标签页列表辨认。"""
-    if not p.ok:
-        return "无读数"
-    parts: list[str] = []
-    if p.plan:
-        parts.append(p.plan)
-    if p.items:
-        parts.append(" / ".join(f"{it.l} {'--' if it.left is None else f'{it.left}%'}" for it in p.items))
-    elif p.bal:
-        parts.append(p.bal)
-    if p.txt:
-        parts.append(" ".join(f"{t.name} {t.value}" if t.value is not None else t.name for t in p.txt))
-    return " · ".join(parts) if parts else "已配置"
 
 
 def signal_text(rssi) -> str:
@@ -729,33 +429,6 @@ def fw_outdated(ver: str | None, source_ver: str = SOURCE_FW_VERSION) -> bool:
     return cur is not None and ref is not None and cur < ref
 
 
-# ---------------------------------------------------------------------------
-# 日志：logging.Handler -> 队列（线程安全），由窗口 after() 轮询取走
-# ---------------------------------------------------------------------------
-class QueueLogHandler(logging.Handler):
-    """把日志记录格式化成 (levelno, 文本) 放进队列；任意线程都可以调用。"""
-
-    def __init__(self, q: queue.Queue | None = None):
-        super().__init__(logging.INFO)
-        self.queue: queue.Queue = q or queue.Queue()
-        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self.queue.put_nowait((record.levelno, self.format(record)))
-        except Exception:  # noqa: BLE001 - 日志不能拖垮程序
-            self.handleError(record)
-
-    def drain(self, limit: int = 200) -> list[tuple[int, str]]:
-        out = []
-        while len(out) < limit:
-            try:
-                out.append(self.queue.get_nowait())
-            except queue.Empty:
-                break
-        return out
-
-
 def attach_log_handler(handler: logging.Handler, names=LOG_LOGGERS) -> None:
     for name in names:
         lg = logging.getLogger(name)
@@ -790,7 +463,7 @@ def detach_log_handler(handler: logging.Handler, names=LOG_LOGGERS) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 主题 / 窗口工具
+# 系统 / 主题工具
 # ---------------------------------------------------------------------------
 def system_dark() -> bool:
     """Windows 的「应用」明暗模式（AppsUseLightTheme = 0 为深色）；读不到当浅色。"""
@@ -805,67 +478,12 @@ def system_dark() -> bool:
         return False
 
 
-def enable_dpi_awareness() -> None:
-    """每显示器 DPI 感知（2）。必须在创建 Tk 之前调用；失败（非 Windows / 旧系统）就算了。"""
-    try:
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def apply_tk_scaling(root) -> None:
-    """Tk 的缩放（像素 / 磅）跟着系统 DPI 走。"""
-    try:
-        root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72.0)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def mix_color(root, c1: str, c2: str, t: float) -> str:
-    """c1 和 c2 按 t（0..1，越大越接近 c2）混色 -> #rrggbb。"""
-    r1, g1, b1 = root.winfo_rgb(c1)
-    r2, g2, b2 = root.winfo_rgb(c2)
-    return "#%02x%02x%02x" % tuple(int((a * (1 - t) + b * t) / 257) for a, b in ((r1, r2), (g1, g2), (b1, b2)))
-
-
-def _sv_color(root, theme: str, key: str) -> str:
-    """sv-ttk 的主题色表里取一项（它的 TFrame 底色画在位图里，style.lookup 查不到）。"""
-    try:
-        return str(root.tk.call("set", f"ttk::theme::sv_{theme}::colors({key})"))
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def theme_colors(root, style, theme: str) -> dict:
-    """从当前主题里取底色 / 字色 / 输入框底色，再派生次要文字和边框色；告警 / 错误色按明暗各一套。
-    theme = "light" / "dark"（sv-ttk）或 ""（原生主题）。"""
-    dark = theme == "dark"
-    bg = (_sv_color(root, theme, "-bg") if theme else "") or style.lookup("TFrame", "background") \
-        or root.cget("background")
-    fg = (_sv_color(root, theme, "-fg") if theme else "") or style.lookup("TLabel", "foreground") \
-        or ("white" if dark else "black")
-    try:
-        root.winfo_rgb(bg), root.winfo_rgb(fg)
-    except Exception:  # noqa: BLE001 - 主题给了认不出的颜色名
-        bg, fg = ("#1c1c1c", "#fafafa") if dark else ("#f0f0f0", "#000000")
-    field = bg if theme else (style.lookup("TEntry", "fieldbackground") or "white")
-    return {"bg": bg, "fg": fg, "field": field,
-            "sel": mix_color(root, "#4cc2ff" if dark else "#0078d4", field, 0.80 if dark else 0.85),
-            "muted": mix_color(root, fg, bg, 0.4), "border": mix_color(root, fg, bg, 0.75),
-            "warn": "#e0a040" if dark else "#b36b00", "err": "#ff6b6b" if dark else "#cc2222"}
-
-
-def center_over(top, parent) -> None:
-    """把 top 摆在 parent 正中（parent 藏起来或没有位置时摆在屏幕中央）。"""
-    top.update_idletasks()
-    w, h = top.winfo_reqwidth(), top.winfo_reqheight()
-    if parent.winfo_viewable():
-        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
-    else:
-        x, y = (top.winfo_screenwidth() - w) // 2, (top.winfo_screenheight() - h) // 3
-    top.geometry(f"+{max(0, x)}+{max(0, y)}")
+def state_color(state: str, colors: dict | None = None) -> str:
+    """连接状态 -> 圆点 / 文字颜色：按当前主题取 token（没有 colors 时用浅色值）。"""
+    key = STATE_TOKEN.get(state, "ink_3")
+    if colors and colors.get(key):
+        return colors[key]
+    return STATE_STYLE.get(state, STATE_STYLE["idle"])[0]
 
 
 def list_serial_ports() -> list:

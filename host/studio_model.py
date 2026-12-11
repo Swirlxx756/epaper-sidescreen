@@ -1,12 +1,14 @@
 """画布工坊 V4 数据模型：元素类型、属性 schema、默认值、归一化、配置迁移。
 
-不导入 tkinter，也不导入 studio_render。
+不导入界面库，也不导入 studio_render。
 """
 from __future__ import annotations
 
 import copy
 import importlib
 from typing import Any
+
+import coerce
 
 CANVAS_W = 400
 CANVAS_H = 300
@@ -51,7 +53,6 @@ _CLASSIC_FALLBACK: dict[str, tuple[str, int, int]] = {
     "models": ("模型", 200, 70),
     "full": ("整屏", 400, 300),
 }
-CLASSIC_PANEL_IDS = tuple(_CLASSIC_FALLBACK)
 
 
 def classic_panels() -> dict[str, dict]:
@@ -124,10 +125,6 @@ def _normalize_dither(merged: dict) -> dict:
 # ---------------------------------------------------------------------------
 # 属性 schema
 # ---------------------------------------------------------------------------
-def _opts(*items: str) -> list[tuple[str, str]]:
-    return [(v, v) for v in items]
-
-
 def _colors(auto: bool = False, white: bool = True) -> list[tuple[str, str]]:
     out = []
     if auto:
@@ -227,14 +224,17 @@ PROP_SCHEMA: dict[str, list[dict]] = {
     ],
     "chart": [
         _field("tm.trend_15d", ["series"]),
+        _P("field2", "叠加柱状字段（叠加图用）", "field", "", _G_DATA,
+           when={"key": "kind", "in": ["overlay"]}),
         _P("kind", "图表类型", "choice", "line", _G_STYLE,
-           options=[("line", "折线"), ("area", "面积"), ("bars", "柱状"), ("dots", "点"), ("heat", "热力图")]),
+           options=[("line", "折线"), ("area", "面积"), ("bars", "柱状"), ("dots", "点"), ("heat", "热力图"),
+                    ("overlay", "折线 + 柱状叠加")]),
         _P("color", "颜色", "color", "black", _G_STYLE, options=_colors()),
         _P("alert_color", "强调色", "choice", "red", _G_STYLE,
            options=[("red", "红"), ("black", "黑"), ("none", "不强调")]),
         _P("labels", "x 轴标签", "choice", "ends", _G_STYLE,
            options=[("none", "无"), ("ends", "两端"), ("all", "全部")],
-           when={"key": "kind", "in": ["line", "area", "bars", "dots"]}),
+           when={"key": "kind", "in": ["line", "area", "bars", "dots", "overlay"]}),
         _P("label_size", "标签字号", "choice", 10, _G_STYLE, options=_SIZE_OPTS),
         _P("baseline", "底部基线", "bool", True, _G_STYLE),
         _P("max_marker", "标出最大值", "bool", True, _G_STYLE),
@@ -244,10 +244,11 @@ PROP_SCHEMA: dict[str, list[dict]] = {
     ],
     "icon": [
         _P("name", "图标", "choice", "weather", _G_CONTENT, options=[
-            ("weather", "天气(实时)"), ("sun", "太阳"), ("cloud", "云"), ("rain", "雨"),
+            ("weather", "天气(实时)"), ("sun", "太阳"), ("partly", "局部多云"), ("cloud", "云"), ("rain", "雨"),
             ("snow", "雪"), ("storm", "雷暴"), ("fog", "雾"), ("battery", "电池"),
             ("bolt", "闪电"), ("check", "对勾"), ("box", "方框"), ("star", "星"),
-            ("dot", "圆点"), ("arrow_up", "上箭头"), ("arrow_down", "下箭头"),
+            ("dot", "圆点"), ("drop", "雨滴"), ("tri_down", "下三角"),
+            ("arrow_up", "上箭头"), ("arrow_down", "下箭头"),
             ("clock", "时钟"), ("calendar", "日历"), ("flame", "火焰")]),
         _field("", None, "绑定字段(可选)"),
         _P("color", "颜色", "color", "black", _G_STYLE, options=_colors()),
@@ -280,15 +281,12 @@ PROP_SCHEMA: dict[str, list[dict]] = {
     ],
 }
 
-_COLOR_VALUES = ("auto", "black", "red", "white")
-
-
 def _options_values(item: dict) -> list:
     return [o[0] for o in item.get("options", [])]
 
 
-def _is_num(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf")
+_is_num = coerce.is_num
+_clamp_int = coerce.clamp_int   # bool 视为坏值，default 原样返回（不裁剪）
 
 
 def _norm_value(item: dict, raw: Any) -> Any:
@@ -303,16 +301,7 @@ def _norm_value(item: dict, raw: Any) -> Any:
     if kind == "int":
         if raw is None and item.get("nullable"):
             return None
-        v = raw
-        if isinstance(v, str):
-            try:
-                v = float(v.strip())
-            except ValueError:
-                return default
-        if not _is_num(v):
-            return default
-        i = int(round(v))
-        return max(item["min"], min(item["max"], i))
+        return _clamp_int(raw, item["min"], item["max"], default)
     if kind == "choice":
         for o in _options_values(item):
             if raw == o and type(raw) is type(o):
@@ -358,11 +347,14 @@ def _components_module():
 
 
 def component_min_size(props: dict | None) -> tuple[int, int]:
-    """component 的最小尺寸（来自 studio_components.COMPONENTS[kind]["min_size"]）。"""
+    """component 的最小尺寸（来自 studio_components.COMPONENTS[kind]["min_size"]，
+    个别样式有自己的下限，如 token_total 的经典面板）。"""
     mod = _components_module()
     kind = (props or {}).get("kind")
     try:
-        ms = mod.COMPONENTS[kind]["min_size"]
+        spec = mod.COMPONENTS[kind]
+        variant = (props or {}).get("variant")
+        ms = (spec.get("min_by_variant") or {}).get(variant) or spec["min_size"]
         return max(4, int(ms[0])), max(4, int(ms[1]))
     except Exception:
         return 4, 4
@@ -418,18 +410,44 @@ def new_id(prefix: str, used: set[str]) -> str:
     return nid
 
 
-def _clamp_int(v: Any, lo: int, hi: int, default: int) -> int:
-    if isinstance(v, str):
-        try:
-            v = float(v.strip())
-        except ValueError:
-            return default
-    if not _is_num(v):
-        return default
-    return max(lo, min(hi, int(round(v))))
-
-
 MODELS_DENSE_PROPS = {"kind": "models", "variant": "dense", "rule": False, "max_rows": 0}
+
+
+# ---------------------------------------------------------------------------
+# 旧组件 ID -> 合并后的组件 + 等价选项（加载时自动迁移，幂等）
+# ---------------------------------------------------------------------------
+def _migrate_component_ids(raw: dict) -> dict:
+    """token_panel→token_total(panel)、quota_single→quota_list(provider)、
+    countdown→clock_date、weather_12h / weather_now(rain)→weather_hourly。旧配置只换 ID 与选项，坐标尺寸原样保留。"""
+    if raw.get("type") != "component":
+        return raw
+    pr = raw.get("props")
+    if not isinstance(pr, dict):
+        return raw
+    kind, variant = pr.get("kind"), pr.get("variant")
+    rule = pr.get("rule") if isinstance(pr.get("rule"), bool) else True
+    new: dict[str, Any] | None = None
+    if kind == "token_panel":
+        new = {"kind": "token_total", "variant": "panel", "show_badge": variant != "no_badge",
+               "show_total": True, "rule": rule}
+    elif kind == "quota_single":
+        new = {"kind": "quota_list", "variant": variant if variant in ("rings", "bars") else "bars",
+               "provider": pr.get("provider") if isinstance(pr.get("provider"), str) else "claude",
+               "max_rows": 4, "rule": rule}
+    elif kind == "countdown":
+        new = {"kind": "clock_date", "variant": variant if variant in ("days", "slogan", "both") else "days",
+               "title": pr.get("title") if isinstance(pr.get("title"), str) else "",
+               "text": pr.get("text") if isinstance(pr.get("text"), str) else "", "rule": rule}
+    elif kind == "weather_12h":
+        new = {"kind": "weather_hourly",
+               "variant": variant if variant in ("curve", "rain", "area") else "curve", "rule": rule}
+    elif kind == "weather_now" and variant == "rain":
+        new = {"kind": "weather_hourly", "variant": "overlay", "rule": rule}
+    if new is None:
+        return raw
+    out = dict(raw)
+    out["props"] = new
+    return out
 
 
 def _migrate_classic_models(raw: dict) -> dict:
@@ -458,6 +476,7 @@ def normalize_element(raw: Any, used_ids: set[str]) -> dict | None:
     if type_ not in _TYPE_IDS:
         return None
     raw = _migrate_classic_models(raw)
+    raw = _migrate_component_ids(raw)
     type_ = raw.get("type")
     props = normalize_props(type_, raw.get("props"))
     dw, dh = default_size(type_)
@@ -608,12 +627,15 @@ def normalize_card(raw: Any, used_card_ids: set[str]) -> dict | None:
 UI_LEFT_RANGE = (180, 480)
 UI_RIGHT_RANGE = (240, 520)
 UI_SPLIT_RANGE = (0.2, 0.8)
-UI_DEFAULT = {"left_w": 240, "right_w": 300, "tab": "add", "collapsed": [], "sidebar_split": 0.62}
+UI_DEFAULT = {"left_w": 240, "right_w": 260, "tab": "add", "collapsed": [], "sidebar_split": 0.62,
+              "dock_collapsed": False, "dock_folded": []}
+DOCK_PANELS = ("layers", "props")
 
 
 def normalize_ui(raw: Any) -> dict:
     """界面偏好：left_w 180-480、right_w 240-520（越界夹住，非法回落默认），tab 为非空字符串；
-    collapsed 是收起的组件库分组 id 列表，sidebar_split 是侧栏上下分隔比例（0.2-0.8）。"""
+    collapsed 是收起的组件库分组 id 列表，sidebar_split 是侧栏上下分隔比例（0.2-0.8）；
+    dock_collapsed / dock_folded 是右侧停靠区的收起状态与单独折叠的面板（layers / props，去重）。"""
     src = raw if isinstance(raw, dict) else {}
     tab = src.get("tab")
     col_raw = src.get("collapsed")
@@ -625,15 +647,24 @@ def normalize_ui(raw: Any) -> dict:
     sp = src.get("sidebar_split")
     sp = float(sp) if _is_num(sp) else UI_DEFAULT["sidebar_split"]
     sp = round(max(UI_SPLIT_RANGE[0], min(UI_SPLIT_RANGE[1], sp)), 4)
-    return {
+    fold_raw = src.get("dock_folded")
+    folded_seen = {p for p in fold_raw if isinstance(p, str)} if isinstance(fold_raw, (list, tuple)) else set()
+    folded = [p for p in DOCK_PANELS if p in folded_seen]
+    out = {
         "left_w": _clamp_int(src.get("left_w"), *UI_LEFT_RANGE, UI_DEFAULT["left_w"]),
         "right_w": _clamp_int(src.get("right_w"), *UI_RIGHT_RANGE, UI_DEFAULT["right_w"]),
         "tab": tab.strip()[:20] if isinstance(tab, str) and tab.strip() else UI_DEFAULT["tab"],
         "collapsed": collapsed,
         "sidebar_split": sp,
+        "dock_collapsed": src.get("dock_collapsed") is True,
+        "dock_folded": folded,
         # 用户是否动过分组展开状态：没动过时内置分组默认收起（normalize 会把缺失的 collapsed 补成 []，不能靠它判断）
         "collapsed_set": src.get("collapsed_set") is True or isinstance(col_raw, (list, tuple)) and "collapsed_set" not in src and bool(col_raw),
     }
+    dock_tab = src.get("dock_tab")
+    if isinstance(dock_tab, str) and dock_tab.strip():
+        out["dock_tab"] = dock_tab.strip()[:20]
+    return out
 
 
 def _migrate_models_follow(elements: list[dict]) -> None:
