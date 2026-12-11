@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """上位机后端纯函数：预览渲染、日志、连接状态与系统辅助（无界面依赖）。
 
-原 gui_helpers.py；Tk 界面删除后移到 core，Qt 与测试共用。"""
+原 gui_helpers.py，现放在 core，Qt 界面与测试共用。"""
 from __future__ import annotations
 
 import logging

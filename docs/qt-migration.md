@@ -59,7 +59,7 @@ import `tkinter` / `PySide6` / `pystray`；`qt/` 自身也不会 import `tkinter
 | 托盘、关闭收进托盘、开机自启、单实例 | ✅ | ✅（自启指向 `gui.py`） |
 | 屏幕预览、推送 / 刷新状态 | ✅ | ✅ |
 | 数据明细 7 板块、周期胶囊、TM 配色、展开、趋势图控制、每日明细分页 | ✅ | ✅（复用 `detail_layout` 纯排版） |
-| 画布工坊：组件库 / 属性 / 图层 / 画布拖拽吸附 / 分组 / 撤销 / 缩放 / 独立窗口 | ✅ | ✅ |
+| 画布工坊：组件库 / 属性 / 图层 / 画布拖拽吸附 / 分组 / 撤销 / 缩放 / 独立窗口 | ✅ | 主要功能已迁，细节未逐项核对（见 `tests/test_qt_studio_parity.py` 记录的缺口），不保证没有遗漏 |
 | 天气多城市、天气源、候选浮层、当前城市 | ✅ | ✅ |
 | 待办增删改、完成 / 重要 / 排序、固定行高 | ✅ | ✅ |
 | 显示设置、额度厂商排序、通用、日志 | ✅ | ✅ |
@@ -128,7 +128,8 @@ import `tkinter` / `PySide6` / `pystray`；`qt/` 自身也不会 import `tkinter
 ## 5. 已知差异 / 后续
 
 1. 画布工坊的组件编辑模式、图片元素抖动参数编辑器、停靠区宽度 / 收起成竖条 / 各面板折叠状态
-   与配置持久化均已实现（`ui.dock_collapsed` / `ui.dock_folded` / `ui.right_w`）。
+   与配置持久化已实现（`ui.dock_collapsed` / `ui.dock_folded` / `ui.right_w`），但与 Tk 版的逐项对照
+   没有做完，仍可能有遗漏。推送入口也已调整：工坊不再推送，只在侧栏「画布」页推送（见 `studio-v4.md`）。
 2. Qt 托盘态比 Tk 轻（WS 87.6 vs 99.1 MB，Private 58.8 vs 811.4 MB）；开窗后仍更重
    （210.9 vs 116.8 MB WS），这是一次性的 Qt 样式 / 字体 / 页面控件。关窗回托盘已经能把 WS
    降到 59.6 MB（比托盘启动还低），Private 保留 ~57 MB Qt 堆给下次开窗复用（连续开关不增长）。
@@ -143,7 +144,7 @@ py -3.14 -m unittest discover -s tests -q
 ```
 
 全量测试：`py -3.14 -m unittest discover -s tests -q` → **1162 项通过，0 失败，1 跳过**
-（跳过的是可选的 Tk 截图对比，设置 `EPAPER_WIP_SHOTS` 后才执行；Tk 界面与 283 个 Tk 测试、
+（跳过的是需要外部截图目录的可选对比，设置 `EPAPER_WIP_SHOTS` 后才执行，仓库里没有这份截图；Tk 界面与 283 个 Tk 测试、
 以及 `test_todo` 里 13 个 Tk 窗口用例随界面删除；日志里的 `board: OK` 是 mock 串口回包，不是真机）。
 新增的 4 项：入口环境变量 2 项（`test_gui_entry.py`）、关窗清缓存 / WS 回收 2 项
 （`test_qt_tray_lifecycle.py`）。
