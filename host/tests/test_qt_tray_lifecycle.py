@@ -244,7 +244,7 @@ class TrayLifecycleTests(QtCase):
         # 快捷键不随重建累积（旧对象禁用并 deleteLater，活动快捷键仍只有 7 个）
         from PySide6.QtGui import QShortcut
         active = [s for s in win.findChildren(QShortcut) if s.isEnabled()]
-        self.assertEqual(len(active), 6)
+        self.assertEqual(len(active), 7)
 
     def test_lost_push_result_clears_busy_on_release(self):
         win, ctl, path, _ = self._window(start_hidden=False, release=0)

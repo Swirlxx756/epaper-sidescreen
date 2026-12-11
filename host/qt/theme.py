@@ -311,7 +311,6 @@ class Theme:
         QFrame#HairLine {{ background: {line}; border: none; }}
         QFrame#Card {{ background: {card}; border: 1px solid {line}; border-radius: 0; }}
         QFrame#Toolbar {{ background: {bg}; border-bottom: 1px solid {line}; }}
-        QFrame#Dock {{ background: {bg}; border-left: 1px solid {line}; }}
         QWidget#Sidebar {{ background: {bg}; }}
         QWidget#Rail {{ background: {sunken}; }}
         QScrollArea#Transparent {{ background: transparent; border: none; }}

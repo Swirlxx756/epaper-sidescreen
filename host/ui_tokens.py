@@ -35,7 +35,9 @@ def token_colors(dark: bool) -> dict:
 ICON_NAMES = ("auto", "dash", "weather", "todo", "studio", "general", "log",
               "refresh", "push_refresh", "scan", "search", "copy", "clear", "reset", "up", "down",
               "plus", "close", "more", "check", "save", "wifi", "chip", "menu",
-              "pencil", "grid", "align", "panel", "popout", "star")
+              "pencil", "grid", "align", "panel", "popout", "star",
+              "models", "quota", "tools", "projects", "sessions", "devices", "trend", "layout",
+              "library", "layers", "props", "undo", "redo", "push")
 _ICON_CACHE: dict = {}
 
 
@@ -219,6 +221,69 @@ def line_icon(name: str, px: int, color: str):
                 a = -math.pi / 2 + i * math.pi / 5
                 pts.append((12 + r * math.cos(a), 12 + r * math.sin(a)))
             seg(*pts, pts[0])
+        elif name == "models":           # 模型：三层叠放的板
+            box(4, 4, 20, 8, 1.6)
+            box(4, 10, 20, 14, 1.6)
+            box(4, 16, 20, 20, 1.6)
+            dot(7.5, 6, 0.9)
+            dot(7.5, 12, 0.9)
+            dot(7.5, 18, 0.9)
+        elif name == "quota":            # 额度：仪表盘
+            arc(12, 14, 8.5, 180, 360)
+            seg((3.5, 14), (6, 14))
+            seg((18, 14), (20.5, 14))
+            seg((12, 14), (16, 9))
+            dot(12, 14, 1.6)
+            seg((7, 19), (17, 19))
+        elif name == "tools":            # 工具：扳手
+            seg((4.5, 19.5), (13.5, 10.5))
+            arc(16.5, 7.5, 4.2, 350, 280)
+        elif name == "projects":         # 项目：文件夹
+            seg((3.5, 8), (3.5, 18), (20.5, 18), (20.5, 8), (11, 8), (9.5, 5.5), (3.5, 5.5), (3.5, 8))
+        elif name == "sessions":         # 会话：对话气泡
+            box(3.5, 4.5, 20.5, 16, 3)
+            seg((8, 16), (8, 20.5), (12.5, 16))
+            seg((8, 9), (16, 9))
+            seg((8, 12), (13, 12))
+        elif name == "devices":          # 设备：显示器
+            box(3, 4, 21, 16, 2)
+            seg((12, 16), (12, 20))
+            seg((7.5, 20), (16.5, 20))
+        elif name == "trend":            # 趋势：折线图
+            seg((4, 4), (4, 20), (20, 20))
+            seg((7.5, 15), (11, 10.5), (14, 13), (19, 6.5))
+        elif name == "layout":           # 布局：页面分区
+            box(3.5, 3.5, 20.5, 20.5, 2.2)
+            seg((3.5, 9), (20.5, 9))
+            seg((10, 9), (10, 20.5))
+        elif name == "library":          # 组件库：三本书
+            box(4, 4, 8.5, 20, 1.2)
+            box(10, 4, 14.5, 20, 1.2)
+            seg((16.5, 5.5), (20, 4.6), (21, 8), (17.5, 19.5), (15.5, 18.5))
+        elif name == "layers":           # 图层：叠放的菱形
+            seg((12, 3.5), (21, 8.5), (12, 13.5), (3, 8.5), (12, 3.5))
+            seg((3, 12.5), (12, 17.5), (21, 12.5))
+            seg((3, 16.5), (12, 21.5), (21, 16.5))
+        elif name == "props":            # 属性：滑杆
+            for y, x in ((6.5, 9), (12, 15), (17.5, 8)):
+                seg((4, y), (20, y))
+                d.ellipse([(x - 2.4) * u, (y - 2.4) * u, (x + 2.4) * u, (y + 2.4) * u],
+                          fill=(0, 0, 0, 0))
+                d.ellipse([(x - 2.4) * u, (y - 2.4) * u, (x + 2.4) * u, (y + 2.4) * u],
+                          outline=col, width=lw)
+        elif name in ("undo", "redo"):   # 撤销 / 重做：互为镜像的弯箭头
+            m = -1 if name == "redo" else 1
+
+            def fx(x):
+                return x if m == 1 else 24 - x
+            seg((fx(8.5), 4.5), (fx(4.5), 8.5), (fx(8.5), 12.5))
+            seg((fx(4.5), 8.5), (fx(14), 8.5), (fx(19.5), 12.8), (fx(19.5), 14.5),
+                (fx(15), 19.5), (fx(8), 19.5))
+        elif name == "push":             # 推送：箭头进入屏幕
+            box(3, 4, 21, 16, 2)
+            seg((9, 20), (15, 20))
+            seg((12, 6.5), (12, 13))
+            seg((8.8, 9.7), (12, 6.5), (15.2, 9.7))
         else:
             _ICON_CACHE[key] = None
             return None

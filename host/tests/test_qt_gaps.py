@@ -166,7 +166,7 @@ class StudioGapTests(QtCase):
         page.edit_component(None)
         self.assertTrue(page.controller.editing_component)
         self.assertTrue(page.component_edit_bar.isVisible())
-        self.assertTrue(page.toolbar.isHidden())
+        self.assertTrue(page.tools.isHidden())
         page.controller.insert_card("preset:classic:e1", 10, 10)
         page.comp_name_edit.setText("组件甲")
         page._save_timer.stop()
@@ -178,7 +178,7 @@ class StudioGapTests(QtCase):
         self.app.processEvents()
         self.assertFalse(page.controller.editing_component)
         self.assertFalse(page.component_edit_bar.isVisible())
-        self.assertTrue(page.toolbar.isVisible())
+        self.assertFalse(page.tools.isHidden())
         self.assertTrue(emitted)
         names = [c["name"] for g in page.controller.library_groups() for c in g["cards"]]
         self.assertIn("组件甲", names)

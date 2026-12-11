@@ -138,8 +138,7 @@ class StudioLibraryTests(StudioCase):
 class StudioDockTests(StudioCase):
     def test_dock_panels_and_visibility(self):
         page, _ = self.make_studio()
-        self.assertFalse(page.dock.isHidden())
-        self.assertTrue(page.dock_btn.isChecked())
+        self.assertFalse(page.dock.collapsed)
         self.assertFalse(page.props_panel.isHidden())
         self.assertFalse(page.layers_panel.isHidden())
         # 没有胶囊：只有两个带标题栏的面板
@@ -154,10 +153,9 @@ class StudioDockTests(StudioCase):
         page.toggle_panel("layers")
         self.assertFalse(page.layers_panel.isHidden())
         # 整体收起 / 展开
-        page.dock_btn.setChecked(False)
-        page._toggle_dock()
-        self.assertTrue(page.dock.isHidden())
-        self.assertTrue(page.dock_rail.isVisible())
+        page.toggle_dock()
+        self.assertTrue(page.dock.collapsed)
+        self.assertEqual(page.dock.width(), 44)
         self.assertTrue(page.controller.ui_prefs()["dock_collapsed"])
         emitted = []
         page.config_changed.connect(emitted.append)
@@ -166,17 +164,12 @@ class StudioDockTests(StudioCase):
         self.assertTrue(emitted)
         self.assertTrue(emitted[0]["ui"]["dock_collapsed"])
         # 重新打开
-        page.dock_btn.setChecked(True)
-        page._toggle_dock()
-        self.assertFalse(page.dock.isHidden())
-        self.assertTrue(page.dock_rail.isHidden())
+        page.toggle_dock()
+        self.assertFalse(page.dock.collapsed)
         # 竖条上的图标也能展开
-        page.dock_btn.setChecked(False)
-        page._toggle_dock()
-        page.dock_expand_btn.click()
-        self.assertFalse(page.dock.isHidden())
-        self.assertTrue(page.dock_rail.isHidden())
-        self.assertTrue(page.dock_btn.isChecked())
+        page.toggle_dock()
+        page.dock.expand_btn.click()
+        self.assertFalse(page.dock.collapsed)
 
     def test_dock_collapsed_restored_from_config(self):
         from qt.studio import StudioPage
@@ -194,9 +187,8 @@ class StudioDockTests(StudioCase):
         page.resize(1200, 800)
         page.show()
         self.app.processEvents()
-        self.assertTrue(page.dock.isHidden())
-        self.assertTrue(page.dock_rail.isVisible())
-        self.assertFalse(page.dock_btn.isChecked())
+        self.assertTrue(page.dock.collapsed)
+        self.assertEqual(page.dock.width(), 44)
         page.deleteLater()
 
     def test_layers_show_display_names_not_ids(self):
@@ -459,9 +451,9 @@ class StudioLayoutTests(StudioCase):
         self.assertFalse(page.push_btn.isEnabled() is None)
         # 工具栏图标不再复用（对齐 / 停靠 / 重命名 / 吸附 各不相同）
         icons = [page.rename_btn.icon_name, page.snap_btn.icon_name,
-                 page.align_btn.icon_name, page.dock_btn.icon_name]
+                 page.align_btn.icon_name, page.undo_btn.icon_name, page.redo_btn.icon_name]
         self.assertEqual(len(set(icons)), len(icons))
-        for btn in (page.rename_btn, page.snap_btn, page.align_btn, page.dock_btn,
+        for btn in (page.rename_btn, page.snap_btn, page.align_btn, page.undo_btn,
                     page.more_btn, page.refresh_btn):
             self.assertTrue(btn.toolTip(), btn.icon_name)
         # 刷新按钮走「重读数据后重画」

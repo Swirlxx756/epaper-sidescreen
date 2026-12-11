@@ -1169,6 +1169,85 @@ def build_card(sid: str, section, ctx: Ctx) -> Ops:
     return ops
 
 
+def _content_right(ops: Ops, w: float, S) -> float:
+    """卡片内容真正用到的右边界；贴着内容宽跟着伸缩的东西（右对齐的"部分数据"、分隔线）不算。"""
+    right = 0.0
+    for kind, coords, opts in ops.items:
+        if kind == "rect":
+            r = coords[2]
+        elif kind == "text":
+            x = coords[0]
+            anchor = opts.get("anchor", "w")
+            adv = opts.get("_adv", 0.0)
+            if anchor == "e":
+                if x >= w - 0.5:
+                    continue
+                r = x
+            elif anchor == "center":
+                r = x + adv / 2
+            else:
+                r = x + adv
+        elif kind == "line":
+            xs = coords[0::2]
+            r = max(xs)
+            if r >= w - S(8) - 0.5:
+                continue
+        elif kind == "icon":
+            r = coords[0] + opts["px"] / 2
+        else:
+            continue
+        right = max(right, r)
+    return right
+
+
+def fit_card(sid: str, section, ctx: Ctx, min_w: float = 0) -> tuple[Ops, int]:
+    """按内容自然宽度排卡片：先按最大内容宽 ctx.w 排一遍，量出最右边；更窄就按那个宽度重排。
+    返回 (ops, 内容宽)。趋势图的图表是流式的，直接用满宽。"""
+    from dataclasses import replace
+    full = build_card(sid, section, ctx)
+    if sid == "trend" or ctx.w <= min_w:
+        return full, int(ctx.w)
+    # 文字宽度靠 ctx.measure 重新量（Ops 只存了文本与字体名）
+    for i, (kind, coords, opts) in enumerate(full.items):
+        if kind == "text":
+            opts["_adv"] = ctx.measure(opts["text"], opts["font"])
+    need = math.ceil(_content_right(full, ctx.w, ctx.S))
+    for it in full.items:
+        it[2].pop("_adv", None)
+    need = max(int(min_w), need)
+    if need >= ctx.w - ctx.S(2):
+        return full, int(ctx.w)
+    full_texts = [o["text"] for k, _c, o in full.items if k == "text"]
+
+    def attempt(w: int):
+        ops = build_card(sid, section, replace(ctx, w=w))
+        for kind, coords, opts in ops.items:
+            if kind == "text":
+                opts["_adv"] = ctx.measure(opts["text"], opts["font"])
+        again = math.ceil(_content_right(ops, w, ctx.S))
+        for it in ops.items:
+            it[2].pop("_adv", None)
+        same = [o["text"] for k, _c, o in ops.items if k == "text"] == full_texts
+        return ops, again <= w and same
+
+    ops, ok = attempt(need)
+    if ok:
+        return ops, int(need)
+    # 右对齐列没算进 need，缩窄后左侧标签被多省略了：二分找"文字与满宽完全一致"的最小宽度
+    lo, hi = need, int(ctx.w)
+    best = None
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        o2, ok2 = attempt(mid)
+        if ok2:
+            hi, best = mid, o2
+        else:
+            lo = mid
+    if best is None:
+        return full, int(ctx.w)
+    return best, int(hi)
+
+
 def section_of(data, sid: str):
     """DetailData 上的板块字段名就是板块 id。"""
     return None if data is None else getattr(data, sid, None)

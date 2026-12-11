@@ -19,7 +19,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QIcon, QImage, QKeySequence, QPixmapCache, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QRadioButton, QStackedWidget, QSystemTrayIcon,
+    QProgressBar, QPushButton, QRadioButton, QSplitter, QStackedWidget, QSystemTrayIcon,
     QVBoxLayout, QWidget,
 )
 
@@ -43,7 +43,8 @@ from .preview import PreviewPage
 from .settings import DashSettings, GeneralSettings, LogPanel, TodoPanel, WeatherSettings, _hint
 from .theme import Theme, apply_window_chrome, build_theme, pil_to_pixmap
 from .widgets import (
-    Card, ComboBox, ElideLabel, IconButton, ScrollArea, SegmentedTabs, SidebarShell, TileAccordion,
+    Card, ComboBox, DOCK_SPLIT_QSS, ElideLabel, IconButton, ScrollArea, SegmentedTabs, SidebarShell,
+    TileAccordion,
 )
 
 log = logging.getLogger("epaper_host.qt")
@@ -136,6 +137,8 @@ class MainWindow(QMainWindow):
         self._main_tiles = None
         self._auto_collapsed = False
         self._narrow_hold = False
+        self._dock_auto_collapsed = False
+        self._dock_hold = False
         self._studio_render_pending = False
         self._shortcuts: list[QShortcut] = []
         self._page = self._session.page
@@ -341,6 +344,31 @@ class MainWindow(QMainWindow):
             if self._auto_collapsed:
                 self._auto_collapsed = False
                 self.sidebar.set_collapsed(False)
+        self._apply_narrow_dock()
+
+    CANVAS_MIN_W = 420
+
+    def _apply_narrow_dock(self) -> None:
+        """画布不足 ~420px 时自动收起右侧 dock（不写偏好）；空间够了再恢复。"""
+        page = self._studio_page
+        if page is None or not is_alive(page) or self.data_seg is None or self.data_seg.active != "studio":
+            return
+        need = (self.sidebar.width() + 12 + self.win_split.handleWidth() + self.CANVAS_MIN_W
+                + page.dock_wanted_width())
+        if self.width() < need:
+            if not self._dock_hold and page._dock_visible:
+                self._dock_auto_collapsed = True
+                page.set_dock_collapsed(True, save=False)
+        else:
+            self._dock_hold = False
+            if self._dock_auto_collapsed:
+                self._dock_auto_collapsed = False
+                page.set_dock_collapsed(False, save=False)
+
+    def _on_dock_collapsed_changed(self, collapsed: bool, user: bool) -> None:
+        if user:                              # 手动操作后不再由自动逻辑接管
+            self._dock_auto_collapsed = False
+            self._dock_hold = not collapsed
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -543,7 +571,8 @@ class MainWindow(QMainWindow):
         self._studio_image = self._dash_image = self._firmware_image = self._todo_image = self._weather_image = None
         # 控件树已经 deleteLater；不要再用 MainWindow 的属性持有它们的 Python 包装
         # （包装上还挂着各自的属性字典 / 子控件列表，托盘常驻时白白占内存）。
-        for name in ("sidebar", "data_seg", "stack", "_studio_placeholder", "_conn_card",
+        self._center_col = self._center_layout = None
+        for name in ("sidebar", "win_split", "data_seg", "stack","_studio_placeholder", "_conn_card",
                      "dot", "status_label", "conn_btn", "more_btn", "serial_radio", "wifi_radio",
                      "scan_btn", "search_btn", "port_box", "addr_box", "conn_hint", "info_label",
                      "ota_bar", "refresh_btn", "push_btn", "page_status",
@@ -602,9 +631,16 @@ class MainWindow(QMainWindow):
         self.sidebar.toggle_requested.connect(self._toggle_sidebar)
         self.sidebar.rail_clicked.connect(self._on_rail_click)
         lay.addWidget(self.sidebar)
-        right = QWidget(root)
+        # 窗口级分割器：[ 中央列（标签 + 页） | 右侧 dock（仅画布工坊） ]，dock 整窗高度、与左侧栏对齐
+        self.win_split = QSplitter(Qt.Orientation.Horizontal, root)
+        self.win_split.setObjectName("DockSplit")
+        self.win_split.setChildrenCollapsible(False)
+        self.win_split.setStyleSheet(DOCK_SPLIT_QSS)
+        right = QWidget(self.win_split)
         right.setObjectName("Page")
+        self._center_col = right
         rl = QVBoxLayout(right)
+        self._center_layout = rl
         rl.setContentsMargins(6, 5, 6, 5)
         rl.setSpacing(5)
         self.data_seg = SegmentedTabs(self._theme, [("preview", "屏幕预览"), ("studio", "画布工坊"),
@@ -635,7 +671,9 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._studio_placeholder)
         self.stack.addWidget(self._detail_page)
         rl.addWidget(self.stack, 1)
-        lay.addWidget(right, 1)
+        self.win_split.addWidget(right)
+        self.win_split.setStretchFactor(0, 1)
+        lay.addWidget(self.win_split, 1)
         self.setCentralWidget(root)
         self._build_sidebar()
         self._main_tiles = self._tiles
@@ -670,7 +708,15 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.data_seg.changed.emit("detail")),
             QShortcut(QKeySequence("Ctrl+P"), self, activated=lambda: self.push_page(False)),
             QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_sidebar_hotkey),
+            QShortcut(QKeySequence("Ctrl+Shift+B"), self, activated=self._toggle_studio_dock_hotkey),
         ]
+
+    def _toggle_studio_dock_hotkey(self) -> None:
+        if not self._ui_built or self._left_mode() != "studio":
+            return
+        fn = getattr(self._studio_page, "toggle_dock", None)
+        if callable(fn):
+            fn()
 
     def _toggle_sidebar_hotkey(self) -> None:
         if not self._ui_built:
@@ -727,9 +773,7 @@ class MainWindow(QMainWindow):
         self._tiles.add_tile("general", "通用", "general", selectable=False)
         self._tiles.add_tile("log", "日志", "log", selectable=False)
         panel.vbox.addWidget(self._tiles, 1)
-        for key, icon in (("auto", "auto"), ("dash", "dash"), ("weather", "weather"),
-                          ("todo", "todo"), ("studio", "studio")):
-            self.sidebar.rail_add(key, icon, PAGE_TITLES.get(key, key))
+        self._rebuild_rail("preview")
 
         # 各页设置块
         self._bodies: dict[str, QWidget] = {}
@@ -780,8 +824,66 @@ class MainWindow(QMainWindow):
         if not collapsed and self.width() < 1100:
             self._narrow_hold = True          # 用户在窄窗里主动展开：本次不再自动收起
         self.sidebar.set_collapsed(bool(collapsed))
+        self._apply_narrow_dock()
+
+    _PAGE_RAIL = (("auto", "auto"), ("dash", "dash"), ("weather", "weather"),
+                  ("todo", "todo"), ("studio", "studio"))
+    _STUDIO_RAIL = (("library", "library", "组件库"), ("layout", "layout", "布局"),
+                    ("undo", "undo", "撤销"), ("redo", "redo", "重做"), ("push", "push", "推送"))
+
+    def _left_mode(self) -> str:
+        active = self.data_seg.active
+        if self._studio_page is not None and active == "studio":
+            return "studio"
+        if active == "detail" and self.detail_nav is not None:
+            return "detail"
+        return "preview"
+
+    def _rebuild_rail(self, mode: str | None = None) -> None:
+        """折叠后的图标轨跟随当前模式：预览=页面图标，明细=板块图标，画布工坊=工具图标。"""
+        mode = mode or self._left_mode()
+        self._rail_mode = mode
+        if mode == "detail":
+            items = [(sid, sid, detail_layout.SECTION_TITLES.get(sid, sid))
+                     for sid in self._detail_visible_ids()]
+        elif mode == "studio":
+            items = list(self._STUDIO_RAIL)
+        else:
+            items = [(k, i, PAGE_TITLES.get(k, k)) for k, i in self._PAGE_RAIL]
+        self.sidebar.rail_set(items)
+        self._sync_rail_selection()
+
+    def _sync_rail_selection(self) -> None:
+        mode = getattr(self, "_rail_mode", "preview")
+        if mode == "preview":
+            self.sidebar.rail_select(self._page)
+        elif mode == "detail":
+            self.sidebar.rail_select(getattr(self.detail_nav, "_current", None))
+        else:
+            self.sidebar.rail_select(None)
+
+    def _detail_visible_ids(self) -> list[str]:
+        if self._detail_page is None:
+            return []
+        args = self._detail_page.body
+        return [sid for sid in args.order if sid not in args.hidden]
 
     def _on_rail_click(self, key: str) -> None:
+        mode = getattr(self, "_rail_mode", "preview")
+        if mode == "detail":
+            self._on_detail_nav_click(key)
+            return
+        if mode == "studio":
+            page = self._studio_page
+            if key in ("library", "layout"):
+                self._toggle_sidebar(False)
+            elif page is not None and key == "undo" and hasattr(page, "_undo"):
+                page._undo()
+            elif page is not None and key == "redo" and hasattr(page, "_redo"):
+                page._redo()
+            elif page is not None and key == "push":
+                page.push_requested.emit(False)
+            return
         self._toggle_sidebar(False)
         self._on_page_tile(key)
 
@@ -1243,16 +1345,25 @@ class MainWindow(QMainWindow):
         self.detail_nav.set_sections(visible)
         sid = args.visible_section() or (visible[0] if visible else None)
         self.detail_nav.set_current(sid)
+        if getattr(self, "_rail_mode", "preview") == "detail":
+            if self.sidebar.rail_keys() != visible:
+                self._rebuild_rail("detail")
+            else:
+                self._sync_rail_selection()
 
     def _on_detail_nav_click(self, sid: str) -> None:
         if self._detail_page is None:
             return
         self._detail_page.scroll_to(sid)
         self.detail_nav.set_current(sid)
+        if getattr(self, "_rail_mode", "preview") == "detail":
+            self._sync_rail_selection()
 
     def _on_detail_visible(self, sid) -> None:
         if self.detail_nav is not None and sid:
             self.detail_nav.set_current(sid)
+            if getattr(self, "_rail_mode", "preview") == "detail":
+                self._sync_rail_selection()
 
     def _open_detail_settings(self) -> None:
         if self._detail_page is not None:
@@ -1371,7 +1482,8 @@ class MainWindow(QMainWindow):
         if tiles is None:
             return
         tiles.select(self._page)
-        self.sidebar.rail_select(self._page)
+        if getattr(self, "_rail_mode", "preview") == "preview":
+            self.sidebar.rail_select(self._page)
 
     def _on_page_tile(self, key: str) -> None:
         if key not in todo_page.PAGE_KEYS:
@@ -1437,10 +1549,21 @@ class MainWindow(QMainWindow):
 
     def _apply_left_bar(self) -> None:
         active = self.data_seg.active
+        page = self._studio_page
+        want_dock = page is not None and active == "studio"
+        if page is not None and is_alive(page) and page.dock.isVisibleTo(self.win_split) != want_dock:
+            # 先显示 / 隐藏 dock（它已是窗口级分割器的子控件，不会重设父控件，不会闪成顶层窗口）
+            m = self._center_layout.contentsMargins()
+            self._center_layout.setContentsMargins(m.left(), m.top(), 0 if want_dock else 6, m.bottom())
+            page.dock.setVisible(want_dock)
+            if want_dock:
+                page._apply_dock_sizes()          # 同步套用，免得先按最小宽度画一帧再跳
+                page.schedule_dock_sizes()
         if self._studio_page is not None and active == "studio":
             self.sidebar.set_title("画布工坊")
             self.sidebar.set_content(self._studio_page.sidebar)
             self._tiles = self._main_tiles
+            self._apply_narrow_dock()
         elif active == "detail" and self.detail_nav is not None:
             self.sidebar.set_title("数据明细")
             self._sync_detail_nav()
@@ -1450,6 +1573,7 @@ class MainWindow(QMainWindow):
             self.sidebar.set_title(TRAY_TITLE)
             self.sidebar.set_content(self._left_panel)
             self._tiles = self._main_tiles
+        self._rebuild_rail()
 
     # ---------------------------------------------------------------- 画布工坊
     def _load_studio(self) -> None:
@@ -1466,6 +1590,8 @@ class MainWindow(QMainWindow):
         page.push_requested.connect(lambda refresh, p=page: self._studio_push_requested(p, refresh))
         page.edit_mode_changed.connect(lambda _on: self._sync_page_ui())
         page.popout_requested.connect(self.open_studio_popout)
+        page.dock_collapsed_changed.connect(self._on_dock_collapsed_changed)
+        page.adopt_dock(self.win_split)       # dock 挂到窗口级（整窗高度）；显示 / 隐藏见 _apply_left_bar
         idx = self.stack.indexOf(self._studio_placeholder)
         self.stack.insertWidget(idx, page)
         self.stack.removeWidget(self._studio_placeholder)
@@ -1486,6 +1612,14 @@ class MainWindow(QMainWindow):
             self._studio_render_pending = True
             if not created:
                 self._studio_page.request_render(full=True)
+
+    def _on_popout_config(self, cfg: dict) -> None:
+        """主窗口已有画布工坊时，界面偏好（右侧栏宽度 / 收起 / 折叠）以主窗口为准，独立窗口不覆盖存盘值。"""
+        # 主窗口还没加载画布工坊时，独立窗口是唯一有右侧栏的地方，它的偏好照常保存
+        if isinstance(cfg, dict) and self._studio_page is not None and is_alive(self._studio_page):
+            cfg = dict(cfg)
+            cfg["ui"] = self._studio_page.controller.ui_prefs()
+        self._on_studio_config(cfg)
 
     def _on_studio_config(self, cfg: dict) -> None:
         old = self._session.studio_cfg or {}
@@ -1522,7 +1656,7 @@ class MainWindow(QMainWindow):
         pop = StudioPopout(self._theme, self._ctl, studio_cfg=self._session.studio_cfg,
                            app_cfg=self._session.cfg, last_msgs=self._session.msgs, parent=None)
         pop.page.set_context(self._session.msgs, self._session.cfg)
-        pop.page.config_changed.connect(self._on_studio_config)
+        pop.page.config_changed.connect(self._on_popout_config)
         pop.page.preview_ready.connect(self._on_studio_preview)
         pop.page.push_ready.connect(self._on_studio_push_ready)
         pop.page.push_requested.connect(lambda refresh, p=pop.page: self._studio_push_requested(p, refresh))

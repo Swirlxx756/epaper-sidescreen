@@ -423,12 +423,12 @@ class MediumRegressionTests(QtCase):
 
     def test_m8_shortcuts_do_not_accumulate(self):
         win, ctl, path, _ = self.make_window()
-        self.assertEqual(len(win.findChildren(QShortcut)), 6)
+        self.assertEqual(len(win.findChildren(QShortcut)), 7)
         win._discard_ui()
         _flush_deferred(self.app)
         win.build_ui()
         self.app.processEvents()
-        self.assertEqual(len(win.findChildren(QShortcut)), 6)
+        self.assertEqual(len(win.findChildren(QShortcut)), 7)
 
     def test_m9_left_panel_is_released_when_detached(self):
         from qt.studio import StudioPage

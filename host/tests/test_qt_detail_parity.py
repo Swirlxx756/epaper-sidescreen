@@ -93,15 +93,14 @@ class DetailPageTests(QtCase):
         body = page.body
         body._relayout()
         self.app.processEvents()
-        cap = body._S(body.MAX_CARD_W)
-        self.assertLessEqual(body._width, cap)
         vpw = page.scroll.viewport().width()
-        self.assertGreater(body._ox, body._margin)
-        self.assertLessEqual(abs((body._ox - 0) - (vpw - body._ox - body._width)), 2)   # 左右留白相等
+        self.assertLessEqual(body._width, vpw - 2 * body._margin)
+        self.assertGreaterEqual(body._ox, body._margin)
+        self.assertLessEqual(abs(body._ox - (vpw - body._ox - body._width)), 2)   # 整块左右留白相等
         # 命中坐标跟着居中偏移
         card = body.cards["models"]
         h = next(h for h in card.ops.hits if h.action and h.action[0] == "expand")
-        pos = QPoint(int(body._ox + body._S(16) + h.x0 + 2), int(card.y + (h.y0 + h.y1) / 2))
+        pos = QPoint(int(card.x + body._S(16) + h.x0 + 2), int(card.y + (h.y0 + h.y1) / 2))
         got = body._hit_test(pos)
         self.assertIsNotNone(got)
         self.assertEqual(got[2].action, h.action)

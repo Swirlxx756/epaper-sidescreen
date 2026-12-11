@@ -8,7 +8,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QColor, QDrag, QFontMetrics, QImage, QKeyEvent, QPainter, QPen, QPixmap,
+    QColor, QDrag, QFontMetrics, QImage, QKeyEvent, QPainter, QPen, QPixmap, QTransform,
 )
 from PySide6.QtWidgets import (
     QApplication, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -22,7 +22,7 @@ import todo_page
 from .controller import Task
 from .lifecycle import Lifecycle, is_alive
 from .theme import Theme, pil_to_qimage
-from .widgets import ComboBox, HairLine, IconButton, ScrollArea
+from .widgets import ComboBox, DOCK_SPLIT_QSS, HairLine, IconButton, ScrollArea, SidebarShell
 
 log = logging.getLogger("epaper_host.qt.studio")
 
@@ -165,22 +165,24 @@ class StudioCanvas(QWidget):
     # -- 绘制 ---------------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(self._theme.color("stage")))
+        # 与「屏幕预览」页一致：画在页面底色上，纸面只有细边 + 很淡的影子
+        p.fillRect(self.rect(), QColor(self._theme.color("bg")))
         cw, ch = self._canvas_size
         o = self._origin()
         z = self.zoom
         paper = QRectF(o.x(), o.y(), cw * z, ch * z)
-        # 阴影 + 纸底 + 细边
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 70))
-        p.drawRect(paper.translated(3, 3))
+        p.setBrush(QColor(0, 0, 0, 36 if self._theme.dark else 22))
+        p.drawRect(paper.translated(2, 2))
         p.setBrush(QColor(self._theme.color("paper")))
         p.drawRect(paper)
         if self._pm is not None:
             pm = self._pm
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, z < 1.0)
             p.drawPixmap(paper, pm, QRectF(pm.rect()))
-        p.setPen(QPen(QColor("#111111"), 1))
+        border = QPen(QColor(self._theme.color("line_strong", "#8b8478")), 1)
+        border.setCosmetic(True)
+        p.setPen(border)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(paper)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -990,6 +992,7 @@ class StudioPage(QWidget):
     push_ready = Signal(object, bool)
     preview_ready = Signal(object, str)
     popout_requested = Signal()
+    dock_collapsed_changed = Signal(bool, bool)   # (收起?, 是否用户操作；自动收起为 False)
 
     def __init__(self, theme: Theme, controller, *, studio_cfg: dict | None = None,
                  app_cfg: dict | None = None, last_msgs: dict | None = None, parent=None) -> None:
@@ -1022,68 +1025,94 @@ class StudioPage(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        self.toolbar = QFrame(self)
-        self.toolbar.setObjectName("Toolbar")
-        tl = QHBoxLayout(self.toolbar)
-        tl.setContentsMargins(8, 5, 8, 5)
-        tl.setSpacing(5)
-        self.layout_box = ComboBox(self.toolbar)
-        self.layout_box.setMinimumWidth(150)
+
+        # 左侧栏（主窗口 / 独立窗口放进 SidebarShell）：布局 / 编辑 / 推送 三组控件 + 组件库。
+        self.sidebar = QWidget()
+        sl = QVBoxLayout(self.sidebar)
+        sl.setContentsMargins(10, 2, 7, 8)
+        sl.setSpacing(8)
+        self.tools = QWidget(self.sidebar)          # 组件编辑模式下整体隐藏
+        tl = QVBoxLayout(self.tools)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(8)
+
+        def section(text: str):
+            lab = QLabel(text, self.tools)
+            lab.setFont(theme.font(theme.base_pt, True))
+            tl.addWidget(lab)
+
+        def row(*, spacing: int = 5):
+            w = QWidget(self.tools)
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(spacing)
+            tl.addWidget(w)
+            return h
+
+        def ib(icon, slot, tip, **kw):
+            return IconButton(self.tools, theme, icon, slot, size=26, icon_size=15, tooltip=tip, **kw)
+
+        section("布局")
+        r = row()
+        self.layout_box = ComboBox(self.tools)
+        self.layout_box.setMinimumWidth(60)
+        self.layout_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.layout_box.currentIndexChanged.connect(self._on_layout)
-        tl.addWidget(QLabel("布局", self.toolbar))
-        tl.addWidget(self.layout_box)
-        self.rename_btn = IconButton(self.toolbar, theme, "pencil", self._rename_layout, size=26, icon_size=15,
-                                     tooltip="重命名布局")
-        self.new_btn = IconButton(self.toolbar, theme, "plus", self._new_layout, size=26, icon_size=15, tooltip="新建布局")
-        self.dup_btn = IconButton(self.toolbar, theme, "copy", self._dup_layout, size=26, icon_size=15, tooltip="复制布局")
-        self.del_btn = IconButton(self.toolbar, theme, "clear", self._del_layout, size=26, icon_size=15, tooltip="删除布局")
-        for b in (self.rename_btn, self.new_btn, self.dup_btn, self.del_btn):
-            tl.addWidget(b)
-        tl.addWidget(HairLine(theme, vertical=True))
-        self.undo_btn = IconButton(self.toolbar, theme, "reset", lambda: self._undo(), size=26, icon_size=15, tooltip="撤销 Ctrl+Z")
-        self.redo_btn = IconButton(self.toolbar, theme, "refresh", lambda: self._redo(), size=26, icon_size=15, tooltip="重做 Ctrl+Y")
-        tl.addWidget(self.undo_btn)
-        tl.addWidget(self.redo_btn)
-        self.snap_btn = IconButton(self.toolbar, theme, "grid", self._toggle_snap, size=26, icon_size=15,
-                                   tooltip="吸附对齐（拖动时按住 Alt 临时关闭）", checkable=True)
+        r.addWidget(self.layout_box, 1)
+        self.rename_btn = ib("pencil", self._rename_layout, "重命名布局")
+        self.new_btn = ib("plus", self._new_layout, "新建布局")
+        self.dup_btn = ib("copy", self._dup_layout, "复制布局")
+        self.del_btn = ib("clear", self._del_layout, "删除布局")
+        for b_ in (self.rename_btn, self.new_btn, self.dup_btn, self.del_btn):
+            r.addWidget(b_)
+
+        section("编辑")
+        r = row()
+        self.undo_btn = ib("undo", lambda: self._undo(), "撤销 Ctrl+Z")
+        self.redo_btn = ib("redo", lambda: self._redo(), "重做 Ctrl+Y")
+        self.snap_btn = ib("grid", self._toggle_snap, "吸附对齐（拖动时按住 Alt 临时关闭）", checkable=True)
         self.snap_btn.setChecked(self.controller.snap_enabled)
-        tl.addWidget(self.snap_btn)
-        self.grid_box = ComboBox(self.toolbar)
+        self.align_btn = ib("align", self._show_align_menu, "对齐 / 分布")
+        for b_ in (self.undo_btn, self.redo_btn, self.snap_btn, self.align_btn):
+            r.addWidget(b_)
+        r.addStretch(1)
+        r = row()
+        self.grid_box = ComboBox(self.tools)
         for step in (1, 2, 4, 8):
             self.grid_box.addItem(f"{step} px", step)
         idx = self.grid_box.findData(getattr(self.controller, "grid_step", 2))
         self.grid_box.setCurrentIndex(max(0, idx))
-        self.grid_box.setFixedWidth(78)
+        self.grid_box.setMinimumWidth(60)
         self.grid_box.setToolTip("吸附网格档位")
         self.grid_box.currentIndexChanged.connect(self._on_grid_step)
-        tl.addWidget(self.grid_box)
-        self.zoom_box = ComboBox(self.toolbar)
+        self.zoom_box = ComboBox(self.tools)
         for label, value in (("适应", 0), ("50%", 0.5), ("75%", 0.75), ("100%", 1.0),
                              ("150%", 1.5), ("200%", 2.0), ("300%", 3.0)):
             self.zoom_box.addItem(label, value)
-        self.zoom_box.setFixedWidth(78)
+        self.zoom_box.setMinimumWidth(60)
         self.zoom_box.setToolTip("画布缩放")
         self.zoom_box.currentIndexChanged.connect(self._on_zoom)
-        tl.addWidget(self.zoom_box)
-        self.align_btn = IconButton(self.toolbar, theme, "align", self._show_align_menu, size=26, icon_size=15,
-                                    tooltip="对齐 / 分布")
-        tl.addWidget(self.align_btn)
-        self.dock_btn = IconButton(self.toolbar, theme, "panel", self._toggle_dock, size=26, icon_size=15,
-                                   tooltip="显示 / 隐藏右侧面板", checkable=True)
-        self.dock_btn.setChecked(True)
-        tl.addWidget(self.dock_btn)
-        tl.addStretch(1)
-        self.refresh_btn = IconButton(self.toolbar, theme, "refresh", self._refresh_data,
-                                      size=26, icon_size=15, tooltip="刷新数据 · F5")
-        self.push_btn = QPushButton("推送", self.toolbar)
+        r.addWidget(self.grid_box, 1)
+        r.addWidget(self.zoom_box, 1)
+
+        section("推送")
+        r = row()
+        self.refresh_btn = ib("refresh", self._refresh_data, "刷新数据 · F5")
+        self.push_btn = QPushButton("推送", self.tools)
         self.push_btn.setObjectName("Primary")
         self.push_btn.setToolTip("推送画布 · Ctrl+P")
         self.push_btn.clicked.connect(lambda: self.push_requested.emit(False))
-        self.more_btn = IconButton(self.toolbar, theme, "more", self._show_more_menu, size=26, icon_size=15,
-                                   tooltip="更多")
-        for w in (self.refresh_btn, self.push_btn, self.more_btn):
-            tl.addWidget(w)
-        outer.addWidget(self.toolbar)
+        self.more_btn = ib("more", self._show_more_menu, "更多")
+        r.addWidget(self.refresh_btn)
+        r.addWidget(self.push_btn, 1)
+        r.addWidget(self.more_btn)
+        sl.addWidget(self.tools)
+        sl.addWidget(HairLine(theme))
+        self.library = LibraryPanel(theme, self, self.sidebar)
+        self.library.card_picked.connect(self._insert_card)
+        self.library.card_edit_requested.connect(self.edit_component)
+        self.library.new_component_requested.connect(lambda: self.edit_component(None))
+        sl.addWidget(self.library, 1)
 
         self.component_edit_bar = QFrame(self)
         self.component_edit_bar.setObjectName("Toolbar")
@@ -1134,28 +1163,31 @@ class StudioPage(QWidget):
         self.split.setChildrenCollapsible(False)
         self.canvas = StudioCanvas(theme, self.controller, self.split)
         self.split.addWidget(self.canvas)
-        self.dock = QFrame(self.split)
-        self.dock.setObjectName("Dock")
-        self.dock.setMinimumWidth(240)
-        dl = QVBoxLayout(self.dock)
-        dl.setContentsMargins(8, 6, 8, 6)
+        prefs = self.controller.ui_prefs() or {}
+        self._dock_w = int(prefs.get("right_w") or 260) * theme.scale
+        self._dock_w = max(240 * theme.scale, min(520 * theme.scale, self._dock_w))
+        self._dock_size_pending = False
+        self.dock = SidebarShell(theme, self.split, title="图层 / 属性", width=int(self._dock_w),
+                                 side="right", shortcut_hint="Ctrl+Shift+B", side_name="右侧面板")
+        body = QWidget()
+        dl = QVBoxLayout(body)
+        dl.setContentsMargins(8, 2, 8, 6)
         dl.setSpacing(4)
         self._dock_layout = dl
         self._dock_heads: dict[str, QToolButton] = {}
-        self.layers_panel = LayersPanel(theme, self, self.dock)
-        self.props_panel = PropsPanel(theme, self, self.dock)
+        self.layers_panel = LayersPanel(theme, self, body)
+        self.props_panel = PropsPanel(theme, self, body)
         for i, (pid, title, panel) in enumerate(
                 (("layers", "图层", self.layers_panel), ("props", "属性", self.props_panel))):
             if i:
                 dl.addWidget(HairLine(theme))
-            head = QToolButton(self.dock)
+            head = QToolButton(body)
             head.setCheckable(True)
             head.setChecked(True)
             head.setCursor(Qt.CursorShape.PointingHandCursor)
             head.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            head.setArrowType(Qt.ArrowType.DownArrow)
             head.setText(title)
-            head.setFont(theme.font(theme.base_pt - 0.5, True))
+            head.setFont(theme.font(theme.base_pt, True))
             head.setStyleSheet(
                 "QToolButton{border:none;padding:4px 4px;text-align:left;}"
                 f"QToolButton:hover{{background:{theme.hover};border-radius:4px;}}")
@@ -1164,32 +1196,24 @@ class StudioPage(QWidget):
             self._dock_heads[pid] = head
             dl.addWidget(head)
             dl.addWidget(panel, 1)
+        dl.addStretch(0)                     # 两个面板都折叠时才占位，表头始终贴顶
+        self.dock.set_content(body)
+        self.dock.rail_set([("layers", "layers", "图层"), ("props", "props", "属性")])
+        self.dock.rail_clicked.connect(self._on_dock_rail)
+        self.dock.toggle_requested.connect(lambda collapsed: self.set_dock_collapsed(collapsed))
         self.split.addWidget(self.dock)
-        # 停靠区收起后的竖条（点击展开）
-        self.dock_rail = QWidget(self.split)
-        self.dock_rail.setObjectName("Rail")
-        self.dock_rail.setFixedWidth(44)
-        rail_l = QVBoxLayout(self.dock_rail)
-        rail_l.setContentsMargins(4, 8, 4, 8)
-        rail_l.setSpacing(4)
-        self.dock_expand_btn = IconButton(self.dock_rail, theme, "panel", self._expand_dock,
-                                          size=34, icon_size=19, tooltip="展开右侧面板")
-        self.dock_expand_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        rail_l.addWidget(self.dock_expand_btn, 0, Qt.AlignmentFlag.AlignHCenter)
-        rail_l.addStretch(1)
-        self.split.addWidget(self.dock_rail)
-        self._dock_w = int((self.controller.ui_prefs() or {}).get("right_w") or 260) * theme.scale
-        self._dock_w = max(240 * theme.scale, min(520 * theme.scale, self._dock_w))
-        self._dock_size_pending = False
-        self.split.setSizes([800, int(self._dock_w), 0])
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 0)
+        self._dock_split = self.split         # 当前承载 dock 的分割器；adopt_dock() 后换成窗口级分割器
         self.split.splitterMoved.connect(self._on_split_moved)
         outer.addWidget(self.split, 1)
-        self._dock_visible = not bool((self.controller.ui_prefs() or {}).get("dock_collapsed"))
-        self.dock_btn.setChecked(self._dock_visible)
-        self.dock.setVisible(self._dock_visible)
-        self.dock_rail.setVisible(not self._dock_visible)
-        folded = list((self.controller.ui_prefs() or {}).get("dock_folded") or [])
+        self._dock_visible = not bool(prefs.get("dock_collapsed"))
+        self._apply_dock_state()
+        folded = list(prefs.get("dock_folded") or [])
+        if self._dock_visible and len({f for f in folded if f in ("layers", "props")}) >= 2:
+            folded = []                       # 旧配置里展开却两块都折叠：不显示空面板
         self._apply_dock_folded(folded, save=False)
+        self.split.setSizes([800, int(self._dock_w)])
 
         bottom = QWidget(self)
         bl = QHBoxLayout(bottom)
@@ -1208,17 +1232,6 @@ class StudioPage(QWidget):
         self.canvas.selection_changed.connect(self._on_selection)
         self.canvas.edit_requested.connect(self._focus_props)
         self.canvas.context_requested.connect(self._show_context)
-
-        # 左侧栏只放组件库；图层 / 属性都在右侧停靠区。
-        self.sidebar = QWidget()
-        sl = QVBoxLayout(self.sidebar)
-        sl.setContentsMargins(3, 2, 5, 8)
-        sl.setSpacing(6)
-        self.library = LibraryPanel(theme, self, self.sidebar)
-        self.library.card_picked.connect(self._insert_card)
-        self.library.card_edit_requested.connect(self.edit_component)
-        self.library.new_component_requested.connect(lambda: self.edit_component(None))
-        sl.addWidget(self.library, 1)
 
         self._sync_layouts()
         self._on_selection()
@@ -1240,7 +1253,29 @@ class StudioPage(QWidget):
         content = {k: v for k, v in studio_cfg.items() if k != "ui"}
         mine = {k: v for k, v in self.controller.to_config().items() if k != "ui"}
         if content != mine:
-            self.controller.load_config(studio_cfg)
+            ctl = self.controller
+            # 只同步内容：保留本页自己的界面偏好（停靠区宽度 / 收起 / 折叠）和进行中的组件编辑
+            ui = copy.deepcopy(getattr(ctl, "_ui", None))
+            editing = None
+            if ctl.editing_component:
+                # 组件编辑状态整套留下（含退出时要恢复的 _comp_saved），否则保存 / 取消会因 _comp_saved=None 报错
+                editing = {k: getattr(ctl, k) for k in
+                           ("_comp", "_comp_els", "_comp_saved", "selection", "_last_key")}
+                # load_config 会就地 clear() 撤销栈，必须拷贝
+                editing["_undo"], editing["_redo"] = list(ctl._undo), list(ctl._redo)
+            ctl.load_config(studio_cfg)
+            if isinstance(ui, dict):
+                ctl._ui = ui
+            if editing is not None:
+                for k, v in editing.items():
+                    setattr(ctl, k, v)
+                saved = ctl._comp_saved
+                if isinstance(saved, dict):
+                    # 整屏撤销栈是同步前的内容，留着会让一次 Ctrl+Z 把别处的改动撤掉
+                    saved["undo"], saved["redo"] = [], []
+                    saved["selection"] = []
+                ctl.version += 1
+            self._sync_edit_mode()
             self._sync_layouts()
             self._last_cfg = copy.deepcopy(self.controller.to_config())
             self.request_render(full=True)
@@ -1394,10 +1429,10 @@ class StudioPage(QWidget):
 
     def _focus_props(self) -> None:
         """双击画布 / 选中元素时确保属性面板可见（但不收起图层）。"""
-        if not self._dock_visible:
-            self._expand_dock()
         folded = [p for p in self._dock_folded() if p != "props"]
-        self._apply_dock_folded(folded)
+        self._apply_dock_folded(folded, auto_collapse=False)
+        if not self._dock_visible:
+            self.set_dock_collapsed(False)
 
     def _dock_folded(self) -> list[str]:
         return list((self.controller.ui_prefs() or {}).get("dock_folded") or [])
@@ -1421,7 +1456,7 @@ class StudioPage(QWidget):
             folded.append(pid)
         self._apply_dock_folded(folded)
 
-    def _apply_dock_folded(self, folded, *, save: bool = True) -> None:
+    def _apply_dock_folded(self, folded, *, save: bool = True, auto_collapse: bool = True) -> None:
         folded = [p for p in ("layers", "props") if p in set(folded)]
         for pid, panel in (("layers", self.layers_panel), ("props", self.props_panel)):
             on = pid not in folded
@@ -1430,7 +1465,7 @@ class StudioPage(QWidget):
             if head is not None:
                 head.blockSignals(True)
                 head.setChecked(on)
-                head.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)
+                head.setArrowType(Qt.ArrowType.DownArrow if on else Qt.ArrowType.RightArrow)  # 与组件库分组表头一致
                 head.setToolTip(("折叠" if on else "展开") + head.text())
                 head.blockSignals(False)
         if save:
@@ -1439,20 +1474,113 @@ class StudioPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
             self._schedule_save()
+        if save and auto_collapse and len(folded) >= 2 and self._dock_visible:
+            self.set_dock_collapsed(True)
+
+    def _on_dock_rail(self, key: str) -> None:
+        """点收起轨上的图标：展开右侧面板并展开对应的那个面板。"""
+        if key not in ("layers", "props"):
+            return
+        folded = [p for p in self._dock_folded() if p != key]
+        self._apply_dock_folded(folded, auto_collapse=False)
+        self.set_dock_collapsed(False)
+        target = self.layers_panel.list if key == "layers" else self.props_panel
+        try:
+            target.setFocus()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _apply_dock_state(self) -> None:
+        """按 _dock_visible 套用 SidebarShell 的展开 / 收起（收起固定 44px，展开可拖宽）。"""
+        scale = self._theme.scale
+        self.dock.set_width(int(self._dock_w))
+        self.dock.set_collapsed(not self._dock_visible)
+        if self._dock_visible:
+            self.dock.setMinimumWidth(int(240 * scale))
+            self.dock.setMaximumWidth(int(520 * scale))
+        sp = self._dock_split
+        di = sp.indexOf(self.dock)
+        handle = sp.handle(di) if di > 0 else None
+        if handle is not None:
+            handle.setEnabled(self._dock_visible)
+
+    def adopt_dock(self, splitter) -> None:
+        """把右侧 dock 挪到窗口级分割器 splitter 的最后一格（整窗高度、与左侧栏对齐）。
+
+        dock 的折叠 / 折起 / 记宽逻辑仍由本页负责；调用方负责 dock 的显示 / 隐藏。
+        先隐藏再摘出，避免可见控件在重设父控件时闪成独立顶层窗口。
+        """
+        dock = self.dock
+        dock.hide()
+        try:
+            self._dock_split.splitterMoved.disconnect(self._on_split_moved)
+        except (RuntimeError, TypeError):
+            pass
+        dock.setParent(None)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(dock)
+        self._dock_split = splitter
+        di = splitter.indexOf(dock)
+        for i in range(splitter.count()):
+            splitter.setStretchFactor(i, 1 if i == di - 1 else 0)
+        splitter.splitterMoved.connect(self._on_split_moved)
+        self._apply_dock_state()
+        self._schedule_dock_sizes()
+
+    def schedule_dock_sizes(self) -> None:
+        self._schedule_dock_sizes()
+
+    def dock_wanted_width(self) -> int:
+        """dock 展开时想要的宽度（供窄窗自动收起估算）。"""
+        return int(max(240 * self._theme.scale, min(520 * self._theme.scale, self._dock_w)))
+
+    def set_dock_collapsed(self, collapsed: bool, *, save: bool = True) -> None:
+        collapsed = bool(collapsed)
+        if not collapsed and len(self._dock_folded()) >= 2:
+            self._apply_dock_folded([], save=save)  # 两块都折叠时展开，不能露出空面板
+        if collapsed == (not self._dock_visible):
+            return
+        self._dock_visible = not collapsed
+        self._apply_dock_state()
+        self._apply_dock_sizes()
+        self.dock_collapsed_changed.emit(collapsed, bool(save))
+        if save:
+            try:
+                self.controller.set_ui_prefs(dock_collapsed=collapsed)
+            except Exception:  # noqa: BLE001
+                pass
+            self._schedule_save()
+
+    def toggle_dock(self) -> None:
+        self.set_dock_collapsed(self._dock_visible)
+
+    _toggle_dock = toggle_dock
+
+    def _expand_dock(self) -> None:
+        self.set_dock_collapsed(False)
 
     def _apply_dock_sizes(self) -> None:
         self._dock_size_pending = False
         if not is_alive(self) or not is_alive(getattr(self, "dock", None)):
             return
-        total = self.split.width()
+        sp = self._dock_split
+        di = sp.indexOf(self.dock)
+        if di < 1 or self.dock.isHidden():
+            return
+        sizes = sp.sizes()
+        total = sp.width() - sp.handleWidth() * max(0, sp.count() - 1)
         if total < 320:
             return
-        if not self._dock_visible or self.dock.isHidden():
-            self.split.setSizes([max(1, total - 44), 0, 44])
-            return
-        target = max(240 * self._theme.scale, min(520 * self._theme.scale, self._dock_w))
-        target = min(target, max(1, total - 320))
-        self.split.setSizes([max(1, total - target), int(target), 0])
+        fixed = sum(sizes[:di - 1])           # dock 前面除紧邻的那一格外保持原宽
+        if not self._dock_visible:
+            target = 44
+        else:
+            target = max(240 * self._theme.scale, min(520 * self._theme.scale, self._dock_w))
+            target = min(target, max(1, total - fixed - 320))
+        new = list(sizes)
+        new[di] = int(target)
+        new[di - 1] = max(1, total - fixed - int(target))
+        sp.setSizes(new)
 
     def _schedule_dock_sizes(self) -> None:
         if self._dock_size_pending:
@@ -1471,30 +1599,17 @@ class StudioPage(QWidget):
     def _on_split_moved(self, _pos: int, _index: int) -> None:
         if not self._dock_visible:
             return
-        sizes = self.split.sizes()
-        if sizes[1] <= 0:
+        sizes = self._dock_split.sizes()
+        di = self._dock_split.indexOf(self.dock)
+        if di < 1 or di >= len(sizes) or sizes[di] <= 0:
             return
-        self._dock_w = sizes[1]
+        self._dock_w = sizes[di]
+        self.dock.remember_width(int(sizes[di]))   # 不能 setFixedWidth：拖一次后就再也拖不动
         try:
-            self.controller.set_ui_prefs(right_w=int(sizes[1] / max(1, self._theme.scale)))
+            self.controller.set_ui_prefs(right_w=int(sizes[di] / max(1, self._theme.scale)))
         except Exception:  # noqa: BLE001
             pass
         self._schedule_save()
-
-    def _toggle_dock(self) -> None:
-        self._dock_visible = bool(self.dock_btn.isChecked())
-        self.dock.setVisible(self._dock_visible)
-        self.dock_rail.setVisible(not self._dock_visible)
-        self._apply_dock_sizes()
-        try:
-            self.controller.set_ui_prefs(dock_collapsed=not self._dock_visible)
-        except Exception:  # noqa: BLE001
-            pass
-        self._schedule_save()
-
-    def _expand_dock(self) -> None:
-        self.dock_btn.setChecked(True)
-        self._toggle_dock()
 
     # -- 组件 ---------------------------------------------------------------
     def on_save_card(self, *_args):
@@ -1581,7 +1696,7 @@ class StudioPage(QWidget):
     def _sync_edit_mode(self) -> None:
         ed = self.controller.editing_component
         on = bool(ed)
-        self.toolbar.setVisible(not on)
+        self.tools.setVisible(not on)
         self.component_edit_bar.setVisible(on)
         if on:
             self.comp_name_edit.setText(str(ed.get("name", "")))
@@ -1840,14 +1955,21 @@ class StudioPopout(QMainWindow):
         self.page = StudioPage(theme, controller, studio_cfg=studio_cfg, app_cfg=app_cfg,
                                last_msgs=last_msgs, parent=wrap)
         split = QSplitter(Qt.Orientation.Horizontal, wrap)
+        split.setObjectName("DockSplit")
         split.setChildrenCollapsible(False)
+        split.setStyleSheet(DOCK_SPLIT_QSS)
         split.addWidget(self.page.sidebar)
         split.addWidget(self.page)
-        split.setSizes([320, 1100])
+        self.page.adopt_dock(split)         # [组件库 | 画布 | 图层/属性]，右 dock 整窗高度
+        self.page.dock.show()
+        split.setSizes([320, 1100 - self.page.dock_wanted_width(), self.page.dock_wanted_width()])
+        self.split = split
         lay.addWidget(split)
         self.setCentralWidget(wrap)
         self.page.sidebar.setMinimumWidth(260)
         self.page.more_btn.hide()          # 已经在独立窗口里，不再提供「独立窗口」
+        from PySide6.QtGui import QKeySequence, QShortcut
+        self._dock_shortcut = QShortcut(QKeySequence("Ctrl+Shift+B"), self, activated=self.page.toggle_dock)
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)

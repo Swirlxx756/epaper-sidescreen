@@ -16,11 +16,13 @@ from .widgets import IconButton, ScrollArea, SegmentedTabs, attach_overlay_scrol
 
 
 class _Card:
-    __slots__ = ("sid", "ops", "y", "h", "pixmap", "sig")
+    __slots__ = ("sid", "ops", "x", "y", "w", "h", "pixmap", "sig")
 
     def __init__(self, sid: str) -> None:
         self.sid = sid
         self.ops = None
+        self.x = 0
+        self.w = 0
         self.y = 0
         self.h = 0
         self.pixmap: QPixmap | None = None
@@ -29,9 +31,9 @@ class _Card:
 
 class DetailBody(QWidget):
     """滚动内容：卡片按当前宽度排版，每张卡缓存成 QPixmap，滚动只贴图。
-    卡片宽度封顶 MAX_CARD_W（逻辑 px），窗口更宽时在滚动区里水平居中。"""
+    瀑布流分栏（最多 3 栏、栏内同宽），趋势通栏；整块在滚动区里水平居中。"""
 
-    MAX_CARD_W = 880
+    _SPAN = frozenset({"trend"})        # 通栏卡片
 
     visible_section_changed = Signal(object)
     trend_changed = Signal(dict)
@@ -54,11 +56,16 @@ class DetailBody(QWidget):
         self.ledger_page = 0
         self.cards: dict[str, _Card] = {}
         self._ids: list[str] = []
-        self._width = 0
+        self._width = 0                  # 整块（最宽一行）的宽度
+        self._vpw = 0
+        self._focus_scroll = -1
+        self._focus: str | None = None   # 最近一次 scroll_to 的板块（同一行多张卡时用来消歧）
         self._margin = self._S(16)
         self._gap = self._S(16)
         self._ox = self._margin          # 卡片左边 x（居中后可能大于 margin）
         self._hover: tuple[str, int] | None = None
+        self._layout_sig: tuple = ()
+        self._nat: dict[str, tuple] = {}   # sid -> (sig, ops, 自然卡宽)
         self._pointer: QPoint | None = None
         self._visible: str | None = None
         self._measure_cache: dict[tuple[str, str], float] = {}
@@ -92,6 +99,7 @@ class DetailBody(QWidget):
         self.period = period
         self.ledger_page = 0
         self.expanded.clear()
+        self._focus = None
         self._relayout()
 
     def set_layout(self, order, hidden=None) -> None:
@@ -114,14 +122,26 @@ class DetailBody(QWidget):
         if not self._ids:
             return None
         top = self._scroll_top() + self._margin
-        y = self._margin
         last = self._ids[0]
+        best = None
+        best_x = 0
+        cover = None                        # 分栏排版：优先取盖住视口顶边的卡（多张时取最靠左）
         for sid in self._ids:
             card = self.cards[sid]
-            if top >= card.y:
-                last = sid
-            else:
-                break
+            if card.y <= top < card.y + card.h and (cover is None or card.x < self.cards[cover].x):
+                cover = sid
+            if top >= card.y and (best is None or card.y > best or (card.y == best and card.x < best_x)):
+                best, best_x, last = card.y, card.x, sid
+        if cover is not None:
+            last = cover
+            best = self.cards[cover].y
+        focus = self.cards.get(self._focus) if self._focus else None
+        if focus is not None and best is not None and self._scroll_top() == self._focus_scroll:
+            area = self._area()
+            clamped = area is not None and self._scroll_top() >= area.verticalScrollBar().maximum()
+            covers = focus.y <= top < focus.y + focus.h
+            if covers or focus.y == best or (clamped and focus.y >= top):   # 盖住顶边 / 滚到底够不着顶时以它为准
+                return self._focus
         return last
 
     def _scroll_top(self) -> int:
@@ -164,40 +184,94 @@ class DetailBody(QWidget):
         area = self._area()
         return area.viewport().width() if area is not None else self.width()
 
-    def _card_width_for(self, vpw: int) -> int:
-        return max(self._S(320), min(self._S(self.MAX_CARD_W), vpw - 2 * self._margin))
-
-    def _width_for_card(self) -> int:
-        return self._card_width_for(self._viewport_width())
+    def _avail_width(self, vpw: int | None = None) -> int:
+        """单张卡最宽可用宽度（视口减两侧边距，至少 S(320)）。"""
+        vpw = self._viewport_width() if vpw is None else vpw
+        return max(self._S(320), vpw - 2 * self._margin)
 
     def _relayout(self) -> None:
-        width = self._width_for_card()
-        self._width = width
+        """瀑布流分栏：栏数 n 由最宽的自然卡宽 colW 决定（<=3），所有栏内卡片同宽 colW；
+        按阅读顺序把每张卡放进当前最短的一栏（并列取最左）。trend 是通栏卡：
+        遇到它就先到最高一栏的下面，占满整块宽度，其后的栏卡接着在它下面继续（尊重用户排序）。"""
+        vpw = self._viewport_width()
+        avail = self._avail_width(vpw)
+        self._vpw = vpw
+        pad = self._S(32)
+        gap = self._gap
         ids = [sid for sid in self.order if sid not in self.hidden]
         for sid in list(self.cards):
             if sid not in ids:
                 self.cards.pop(sid, None)
-        y = self._margin
+        for sid in list(self._nat):
+            if sid not in ids:
+                self._nat.pop(sid, None)
+        sections = {sid: detail_layout.section_of(self.data, sid) for sid in ids}
+        # 1) 栏卡的自然宽度（按最宽可用宽度排一遍再贴合内容）
+        nat_w = 0
+        col_ids = [sid for sid in ids if sid not in self._SPAN]
+        for sid in col_ids:
+            nsig = self._sig(sid, sections[sid], avail)
+            nat = self._nat.get(sid)
+            if nat is None or nat[0] != nsig:
+                ops, cw = detail_layout.fit_card(sid, sections[sid], self._ctx(sid, avail - pad),
+                                                 min_w=self._S(320) - pad)
+                nat = self._nat[sid] = (nsig, ops, min(avail, cw + pad))
+            nat_w = max(nat_w, nat[2])
+        col_w = min(avail, max(self._S(320), nat_w)) if col_ids else avail
+        n = max(1, min(3, (avail + gap) // (col_w + gap)))
+        n = max(1, min(n, len(col_ids)))
+        block_w = n * col_w + (n - 1) * gap
+        # 2) 按最终宽度建卡（宽度正好等于自然宽度时复用）
+        refit = False
         for sid in ids:
             card = self.cards.get(sid)
             if card is None:
                 card = self.cards[sid] = _Card(sid)
-            section = detail_layout.section_of(self.data, sid)
-            sig = self._sig(sid, section, width)
+            bw = block_w if sid in self._SPAN else col_w
+            sig = self._sig(sid, sections[sid], bw)
             if card.ops is None or card.sig != sig:
-                card.ops = detail_layout.build_card(sid, section, self._ctx(sid, width - self._S(32)))
+                nat = self._nat.get(sid)
+                if nat is not None and nat[2] == bw:
+                    ops = nat[1]
+                elif sid in self._SPAN:
+                    ops, _cw = detail_layout.fit_card(sid, sections[sid], self._ctx(sid, bw - pad),
+                                                      min_w=self._S(320) - pad)
+                else:
+                    ops = detail_layout.build_card(sid, sections[sid], self._ctx(sid, bw - pad))
+                card.ops = ops
+                card.w = bw
                 card.sig = sig
-                card.h = int(card.ops.h)
+                card.h = int(ops.h)
                 card.pixmap = None
-            card.y = y
-            y += card.h + self._gap
+                refit = True
+        # 3) 摆放
+        x0 = self._margin + max(0, (vpw - 2 * self._margin - block_w) // 2)
+        nxt = [self._margin] * n
+        for sid in ids:
+            c = self.cards[sid]
+            if sid in self._SPAN:
+                c.x, c.y = x0, max(nxt)
+                nxt = [c.y + c.h + gap] * n
+            else:
+                col = nxt.index(min(nxt))
+                c.x, c.y = x0 + col * (col_w + gap), nxt[col]
+                nxt[col] = c.y + c.h + gap
+        y = max(nxt)
         self._ids = ids
-        content_h = (y - self._gap + self._margin) if ids else 2 * self._margin
+        sig = tuple((sid, self.cards[sid].x, self.cards[sid].y, self.cards[sid].w, self.cards[sid].h)
+                    for sid in ids)
+        if sig != self._layout_sig:
+            self._layout_sig = sig
+            refit = True
+        if refit and self._hover is not None:
+            self._hover = None            # hits 下标可能已指向别的卡
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self._ox = x0
+        self._width = block_w if ids else 0
+        content_h = (y - gap + self._margin) if ids else 2 * self._margin
         self.setMinimumHeight(content_h)
         self.setMaximumHeight(content_h)
-        vpw = self._viewport_width()
-        self._ox = self._margin + max(0, (vpw - 2 * self._margin - width) // 2)
-        self.resize(max(1, width + 2 * self._margin, vpw), max(1, content_h))
+        self.resize(max(1, block_w + 2 * self._margin, vpw), max(1, content_h))
         self.update()
         self._check_visible()
 
@@ -217,7 +291,7 @@ class DetailBody(QWidget):
         if card.pixmap is not None:
             return card.pixmap
         dpr = self._theme.scale if self._theme.scale > 1.2 else 1.0
-        pm = QPixmap(int(self._width * dpr), int(max(1, card.h) * dpr))
+        pm = QPixmap(int(card.w * dpr), int(max(1, card.h) * dpr))
         pm.setDevicePixelRatio(dpr)
         pm.fill(QColor(self._pal["card"]))
         p = QPainter(pm)
@@ -234,7 +308,7 @@ class DetailBody(QWidget):
     def _paint_ops(self, p: QPainter, card: _Card) -> None:
         p.setPen(QPen(QColor(self._pal["line"]), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRect(QRectF(0.5, 0.5, self._width - 1, card.h - 1))
+        p.drawRect(QRectF(0.5, 0.5, card.w - 1, card.h - 1))
         ox, oy = self._S(16), 0
         for kind, coords, opts in card.ops.items:
             if kind == "rect":
@@ -286,7 +360,7 @@ class DetailBody(QWidget):
             if card.y > event.rect().bottom() + 200 or card.y + card.h < event.rect().top() - 200:
                 continue
             pm = self._ensure_pixmap(card)
-            p.drawPixmap(QPointF(self._ox, card.y), pm)
+            p.drawPixmap(QPointF(card.x, card.y), pm)
             if self._hover is not None and self._hover[0] == sid:
                 self._paint_hover(p, card, self._hover[1])
         p.end()
@@ -297,7 +371,7 @@ class DetailBody(QWidget):
         h = card.ops.hits[idx]
         if not h.action:
             return
-        ox, oy = self._ox + self._S(16), card.y
+        ox, oy = card.x + self._S(16), card.y
         p.setPen(Qt.PenStyle.NoPen)
         c = QColor(self._pal["hover"])
         c.setAlpha(150)
@@ -309,8 +383,8 @@ class DetailBody(QWidget):
         y = pos.y()
         for sid in self._ids:
             card = self.cards[sid]
-            if card.y <= y < card.y + card.h:
-                lx = pos.x() - self._ox - self._S(16)
+            if card.y <= y < card.y + card.h and card.x <= pos.x() < card.x + card.w:
+                lx = pos.x() - card.x - self._S(16)
                 ly = y - card.y
                 for i in range(len(card.ops.hits) - 1, -1, -1):
                     h = card.ops.hits[i]
@@ -342,6 +416,14 @@ class DetailBody(QWidget):
         got = self._hit_test(event.position().toPoint())
         if got is not None and got[2].action:
             self.activate(got[2].action)
+
+    def section_at(self, pos: QPoint) -> str | None:
+        """body 坐标 -> 点到的卡片 sid（落在卡片之间返回 None）。"""
+        for sid in self._ids:
+            c = self.cards[sid]
+            if c.x <= pos.x() < c.x + c.w and c.y <= pos.y() < c.y + c.h:
+                return sid
+        return None
 
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         self.context_requested.emit(event.globalPos())
@@ -377,7 +459,11 @@ class DetailBody(QWidget):
         area = self._area()
         if card is None or area is None:
             return False
-        area.verticalScrollBar().setValue(max(0, card.y - self._margin))
+        self._focus = sid
+        bar = area.verticalScrollBar()
+        bar.setValue(max(0, card.y - self._margin))
+        self._focus_scroll = bar.value()
+        self._check_visible()             # 滚动值没变时不会有滚动事件，主动通知一次
         return True
 
     def _check_visible(self) -> None:
@@ -391,14 +477,8 @@ class DetailBody(QWidget):
         # 宽度变了才重排（高度变化由 setMinimumHeight 引起）
         area = self._area()
         if area is not None:
-            vpw = area.viewport().width()
-            want = self._card_width_for(vpw)
-            ox = self._margin + max(0, (vpw - 2 * self._margin - want) // 2)
-            if abs(want - self._width) > 1:
+            if self._width <= 0 or abs(area.viewport().width() - self._vpw) > 1:
                 self._relayout_timer.start()
-            elif ox != self._ox:                # 宽度封顶后只需重新居中
-                self._ox = ox
-                self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -702,13 +782,17 @@ class DetailPage(QWidget):
         self.period_changed.emit(key)
 
     # -- 布局菜单 -----------------------------------------------------------
-    def _show_context_menu_at(self, pos: QPoint) -> None:
-        self._popup_layout(pos)
+    def _context_target(self, pos: QPoint) -> str | None:
+        """全局坐标 -> 右键点中的板块；点在卡片之间则退回当前可见板块。"""
+        return self.body.section_at(self.body.mapFromGlobal(pos)) or self.body.visible_section()
 
-    def _popup_layout(self, pos: QPoint) -> None:
+    def _show_context_menu_at(self, pos: QPoint) -> None:
+        self._popup_layout(pos, self._context_target(pos))
+
+    def _popup_layout(self, pos: QPoint, target: str | None = None) -> None:
         menu = QMenu(self)
         menu.setFont(self._theme.font())
-        current = self.body.visible_section()
+        current = target if target is not None else self.body.visible_section()
         order = list(self.body.order)
         for sid in order:
             act = menu.addAction(detail_layout.SECTION_TITLES[sid])
@@ -719,10 +803,10 @@ class DetailPage(QWidget):
         can_down = current in order and order.index(current) < len(order) - 1
         up = menu.addAction("上移当前板块")
         up.setEnabled(bool(can_up))
-        up.triggered.connect(lambda: self._move_visible_section(-1))
+        up.triggered.connect(lambda: self._move_visible_section(-1, current))
         down = menu.addAction("下移当前板块")
         down.setEnabled(bool(can_down))
-        down.triggered.connect(lambda: self._move_visible_section(1))
+        down.triggered.connect(lambda: self._move_visible_section(1, current))
         menu.addSeparator()
         reset = menu.addAction("恢复默认布局")
         reset.triggered.connect(self.reset_layout_requested.emit)
@@ -731,8 +815,9 @@ class DetailPage(QWidget):
         finally:
             menu.deleteLater()
 
-    def _move_visible_section(self, delta: int) -> None:
-        sid = self.body.visible_section()
+    def _move_visible_section(self, delta: int, sid: str | None = None) -> None:
+        if sid is None:
+            sid = self.body.visible_section()
         order = list(self.body.order)
         if sid not in order:
             return

@@ -372,12 +372,10 @@ class ScreenshotTests(QtCase):
         studio.library.rebuild()
         self.app.processEvents()
         self._capture(win, f"studio_{suffix}.png")
-        studio.dock_btn.setChecked(False)
-        studio._toggle_dock()
+        studio.set_dock_collapsed(True)
         self.app.processEvents()
         self._capture(win, f"studio_dock_collapsed_{suffix}.png")
-        studio.dock_btn.setChecked(True)
-        studio._toggle_dock()
+        studio.set_dock_collapsed(False)
 
         # 右键菜单（真实产品菜单）
         ShotMenu.shot_dir = SHOTS

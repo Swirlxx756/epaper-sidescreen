@@ -727,19 +727,29 @@ class TileAccordion(QWidget):
             self._ensure_visible(tile)
 
 
+# 窗口级分割器（中央列 | 右侧 dock）的把手：无边线（左侧栏旁没有线），仅悬停时淡淡高亮。
+DOCK_SPLIT_QSS = (
+    "QSplitter#DockSplit::handle:horizontal{background:transparent;border:none;width:6px;}"
+    "QSplitter#DockSplit::handle:horizontal:hover{background:rgba(128,128,128,0.18);}")
+
+
 class SidebarShell(QWidget):
-    """左侧栏外壳：标题行 + 折叠按钮 + 内容区 + 折叠后的图标轨。"""
+    """侧栏外壳：标题行 + 折叠按钮 + 内容区 + 折叠后的图标轨。左右两侧通用（side="left" / "right"）。"""
 
     COLLAPSED_W = 44
     toggle_requested = Signal(bool)
     rail_clicked = Signal(str)
 
-    def __init__(self, theme: Theme, parent=None, *, title: str = "墨水屏副屏", width: int = 320) -> None:
+    def __init__(self, theme: Theme, parent=None, *, title: str = "墨水屏副屏", width: int = 320,
+                 side: str = "left", shortcut_hint: str = "Ctrl+B", side_name: str | None = None) -> None:
         super().__init__(parent)
         self._theme = theme
         self._title = title
         self._width = int(width)
         self._collapsed = False
+        self._side = "right" if side == "right" else "left"
+        self._hint = shortcut_hint
+        self._side_name = side_name or ("右侧栏" if self._side == "right" else "侧栏")
         self.setObjectName("Sidebar")
         self.setFixedWidth(self._width)
         self._outer = QVBoxLayout(self)
@@ -747,16 +757,20 @@ class SidebarShell(QWidget):
         self._outer.setSpacing(0)
         self._head = QWidget(self)
         hl = QHBoxLayout(self._head)
-        hl.setContentsMargins(14, 10, 8, 4)
+        hl.setContentsMargins(8, 10, 14, 4) if self._side == "right" else hl.setContentsMargins(14, 10, 8, 4)
         hl.setSpacing(6)
+        self._head_layout = hl
         self.title_label = ElideLabel(title, self._head)
         self.title_label.setObjectName("H2")
         self.title_label.setFont(theme.font(theme.base_pt + 1.5, True))
-        hl.addWidget(self.title_label, 1)
-        self.collapse_btn = IconButton(self._head, theme, "menu", self._toggle, tooltip="收起侧栏 · Ctrl+B",
-                                       size=26, icon_size=17)
+        self.collapse_btn = IconButton(self._head, theme, "menu", self._toggle, size=26, icon_size=17)
         self.collapse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        hl.addWidget(self.collapse_btn)
+        if self._side == "right":
+            hl.addWidget(self.collapse_btn)
+            hl.addWidget(self.title_label, 1)
+        else:
+            hl.addWidget(self.title_label, 1)
+            hl.addWidget(self.collapse_btn)
         self._outer.addWidget(self._head)
 
         self._body = QWidget(self)
@@ -771,14 +785,24 @@ class SidebarShell(QWidget):
         self._rail_layout = QVBoxLayout(self._rail)
         self._rail_layout.setContentsMargins(4, 6, 4, 8)
         self._rail_layout.setSpacing(4)
-        self.expand_btn = IconButton(self._rail, theme, "menu", self._toggle, tooltip="展开侧栏 · Ctrl+B",
-                                     size=30, icon_size=18)
+        self.expand_btn = IconButton(self._rail, theme, "menu", self._toggle, size=30, icon_size=18)
         self.expand_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._rail_layout.addWidget(self.expand_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         self._rail_layout.addStretch(1)
         self._rail_buttons: dict[str, IconButton] = {}
+        self._rail_selected: str | None = None
         self._outer.addWidget(self._rail, 1)
         self._rail.hide()
+        self.sync_collapse_tip()
+
+    @property
+    def side(self) -> str:
+        return self._side
+
+    def add_head_widget(self, widget: QWidget) -> None:
+        """在标题行放额外小控件：紧挨折叠按钮（左侧栏在其左边，右侧栏在其右边）。"""
+        idx = self._head_layout.indexOf(self.collapse_btn)
+        self._head_layout.insertWidget(idx + 1 if self._side == "right" else idx, widget)
 
     def set_content(self, widget: QWidget) -> None:
         if widget is self._content:
@@ -801,6 +825,10 @@ class SidebarShell(QWidget):
         if not self._collapsed:
             self.setFixedWidth(self._width)
 
+    def remember_width(self, width: int) -> None:
+        """只记下展开宽度、不锁死（放在 QSplitter 里由分隔条拖宽时用）。"""
+        self._width = int(width)
+
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
         self._head.setVisible(not self._collapsed)
@@ -822,17 +850,41 @@ class SidebarShell(QWidget):
         self._rail_buttons[key] = btn
         self._rail_layout.insertWidget(self._rail_layout.count() - 1, btn, 0,
                                        Qt.AlignmentFlag.AlignHCenter)
+        if key == self._rail_selected:
+            self._style_rail_button(key, btn)
+
+    def rail_set(self, items) -> None:
+        """整体替换图标轨：items = [(key, icon, tooltip), ...]；展开按钮保留在最上面。"""
+        for btn in self._rail_buttons.values():
+            self._rail_layout.removeWidget(btn)
+            btn.hide()
+            btn.setParent(None)
+            btn.deleteLater()
+        self._rail_buttons = {}
+        self._rail_selected = None
+        for item in items:
+            key, icon = item[0], item[1]
+            self.rail_add(key, icon, item[2] if len(item) > 2 else "")
+
+    def rail_keys(self) -> list[str]:
+        return list(self._rail_buttons)
+
+    def _style_rail_button(self, k: str, btn: IconButton) -> None:
+        sel = k == self._rail_selected
+        btn.setProperty("selected", sel)
+        btn.setStyleSheet(
+            f"QToolButton{{background:{self._theme.select if sel else 'transparent'};border-radius:4px;}}"
+            f"QToolButton:hover{{background:{self._theme.hover};}}")
 
     def rail_select(self, key: str | None) -> None:
+        self._rail_selected = key
         for k, btn in self._rail_buttons.items():
-            btn.setProperty("selected", k == key)
-            btn.setStyleSheet(
-                f"QToolButton{{background:{self._theme.select if k == key else 'transparent'};border-radius:4px;}}"
-                f"QToolButton:hover{{background:{self._theme.hover};}}")
+            self._style_rail_button(k, btn)
 
     def sync_collapse_tip(self) -> None:
-        self.collapse_btn.setToolTip(("展开侧栏" if self._collapsed else "收起侧栏") + " · Ctrl+B")
-        self.expand_btn.setToolTip("展开侧栏 · Ctrl+B")
+        tail = f" · {self._hint}" if self._hint else ""
+        self.collapse_btn.setToolTip(("展开" if self._collapsed else "收起") + self._side_name + tail)
+        self.expand_btn.setToolTip("展开" + self._side_name + tail)
 
 
 class Card(QFrame):
