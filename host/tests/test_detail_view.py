@@ -139,10 +139,25 @@ class AttributionTests(unittest.TestCase):
         self.assertIn(row.name, texts)
         from tm_format import format_compact_tokens
         self.assertIn(format_compact_tokens(row.tokens), texts)
-        self.assertIn(f"{row.share * 100:.1f}%", texts)
-        self.assertFalse(any("$" in t for t in texts))          # 行内不显示费用（TM 同）
+        self.assertIn(dv.attr_cost_text(row), texts)            # 行内显示价格，不再显示占比
+        self.assertNotIn(f"{row.share * 100:.1f}%", texts)
+        self.assertFalse(any(t.endswith("%") for t in texts))
         expands = [h.action for h in ops.hits if h.action and h.action[0] == "expand"]
         self.assertEqual(len(expands), min(len(d.models.rows), dv.ATTR_ROWS))
+
+    def test_attr_cost_text_unpriced(self):
+        from types import SimpleNamespace as NS
+        from tm_format import format_cost
+        self.assertEqual(dv.attr_cost_text(NS(cost=12.5, unpriced_tokens=0)), format_cost(12.5))
+        self.assertTrue(dv.attr_cost_text(NS(cost=12.5, unpriced_tokens=0)).startswith("$"))
+        self.assertEqual(dv.attr_cost_text(NS(cost=0.0, unpriced_tokens=500)), "—")      # 全部未计价
+        self.assertEqual(dv.attr_cost_text(NS(cost=2.0, unpriced_tokens=500)), format_cost(2.0) + "+")  # 部分未计价
+
+    def test_attribution_fits_narrow_column(self):
+        d = data("7d")
+        for sid in ("models", "tools"):
+            ops = dv.build_card(sid, dv.section_of(d, sid), ctx(w=288))
+            self.assertLessEqual(_max_x(ops), 288, sid)
 
     def test_expanded_model_row_lists_three_numbers(self):
         d = data("7d")

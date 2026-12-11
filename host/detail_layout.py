@@ -293,12 +293,21 @@ def _row_sep(ops: Ops, y: float, ctx: Ctx) -> None:
 
 # ---------------------------------------------------------------- 板块：模型 / 工具（TM Attribution）
 
-def _attr_columns(ctx: Ctx, vals: list[str], names: list[str] = ()) -> tuple[float, float, float, float, float]:
+def attr_cost_text(row) -> str:
+    """模型 / 工具行右侧的价格：没有已知价格（全部未计价）为 —；部分 token 未计价时在已知价格后加 +。"""
+    unpriced = int(getattr(row, "unpriced_tokens", 0) or 0)
+    text = tm_format.format_cost(row.cost, unpriced_tokens=unpriced)
+    return text + "+" if unpriced > 0 and text != "—" else text
+
+
+def _attr_columns(ctx: Ctx, vals: list[str], names: list[str] = (),
+                  costs: list[str] = ()) -> tuple[float, float, float, float, float]:
     """TM grid-template-columns: minmax(110px,1.35fr) minmax(56px,.9fr) minmax(48px,auto) 42px；gap 10px。
-    这里列宽固定上限：名称列按最长名字（≤ ATTR_NAME_MAX），相对条 ≤ ATTR_BAR_MAX，数值 / 占比紧跟在条后，
-    卡片再宽也不拉长。窄时条先缩。"""
+    列宽按栏宽收缩：名称列 ≤ ATTR_NAME_MAX（超出省略号）、相对条 ≤ ATTR_BAR_MAX，数值 / 价格紧跟在条后。
+    窄时条先缩。第四列是价格（原来是占比）。"""
     S, w = ctx.S, ctx.w
-    gap, pct_w = S(10), S(44)
+    gap = S(10)
+    pct_w = max([S(40)] + [ctx.measure(c, "num_s") for c in costs])
     val_w = max([S(48)] + [ctx.measure(v, "num") for v in vals])
     rest = max(0.0, w - pct_w - val_w - 3 * gap)
     longest = max([0.0] + [ctx.measure(n, "text") for n in names]) + S(15) + S(8) if names else S(ATTR_NAME_MAX)
@@ -308,9 +317,9 @@ def _attr_columns(ctx: Ctx, vals: list[str], names: list[str] = ()) -> tuple[flo
     return name_w, bar_w, val_w, pct_w, gap
 
 
-def attr_right(ctx: Ctx, vals: list[str], names: list[str] = ()) -> float:
-    """归因行内容的右边界（占比列右边）。"""
-    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, names)
+def attr_right(ctx: Ctx, vals: list[str], names: list[str] = (), costs: list[str] = ()) -> float:
+    """归因行内容的右边界（价格列右边）。"""
+    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, names, costs)
     return min(ctx.w, name_w + gap + bar_w + gap + val_w + gap + pct_w)
 
 
@@ -323,12 +332,13 @@ def build_attribution(sid: str, section, ctx: Ctx, ops: Ops, y: float) -> float:
     kind = "client" if sid == "tools" else "model"
     vals = [tm_format.format_compact_tokens(r.tokens) for r in rows]
     names = [r.name for r in rows]
-    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, names)
-    right = attr_right(ctx, vals, names)
+    costs = [attr_cost_text(r) for r in rows]
+    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, names, costs)
+    right = attr_right(ctx, vals, names, costs)
     rh = max(ctx.ls["text"], ctx.ls["num"]) + 2 * S(5)
     sw = S(8)
     pad = S(7)
-    for r, val in zip(rows, vals):
+    for r, val, cost in zip(rows, vals, costs):
         key = getattr(r, "key", None) or r.name
         color = ctx.color(kind, key)
         cy = y + rh / 2
@@ -344,7 +354,7 @@ def build_attribution(sid: str, section, ctx: Ctx, ops: Ops, y: float) -> float:
             ops.rect(bx, cy - bh / 2, bx + fw, cy + bh / 2, color)
         vx = bx + bar_w + gap + val_w
         ops.text(vx, cy, val, "num", p["ink"], anchor="e")
-        ops.text(right, cy, pct1(r.share), "num_s", p["ink2"], anchor="e")
+        ops.text(right, cy, cost, "num_s", p["ink2"], anchor="e")
         y += rh
         if ctx.expanded == key:
             y = _accordion(ops, y, tx, ctx, _token_rows(r.parts), right=right)
@@ -385,14 +395,14 @@ def quota_columns(rows, ctx: Ctx) -> dict:
     col_gap = S(8)
     mark_w = S(10)
     all_w = [w for _a, ws in rows for w in ws]
-    label_w = min(ctx.w * 0.40, S(180), max([0.0] + [m(lb, "small") for lb, _r, _v, _w in all_w]))
-    reset_w = min(ctx.w * 0.26, S(140), max([0.0] + [m(rs, "small") for _l, rs, _v, _w in all_w]))
+    label_w = min(ctx.w * 0.36, S(180), max([0.0] + [m(lb, "small") for lb, _r, _v, _w in all_w]))
+    reset_w = min(ctx.w * 0.24, S(140), max([0.0] + [m(rs, "small") for _l, rs, _v, _w in all_w]))
     value_w = max([m("剩余", "small")] + [m(v, "num_s") for _l, _r, v, _w in all_w])
     track_x = mark_w + col_gap + label_w + col_gap + reset_w + col_gap
     track_w = max(S(28), min(S(QUOTA_TRACK_MAX), ctx.w - track_x - col_gap - value_w))
     value_x = track_x + track_w + col_gap
     right = min(ctx.w, value_x + value_w)
-    right = max(right, min(ctx.w, S(360)))              # 账户名 / 套餐行不要挤得太窄
+    right = max(right, min(ctx.w, S(260)))              # 账户名 / 套餐行不要挤得太窄（栏窄时随栏宽收缩）
     return {"gap": col_gap, "mark_w": mark_w, "label_w": label_w, "reset_w": reset_w, "value_w": value_w,
             "track_x": track_x, "track_w": track_w, "value_x": value_x, "right": right}
 

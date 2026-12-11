@@ -190,7 +190,7 @@ class DetailBody(QWidget):
         return max(self._S(320), vpw - 2 * self._margin)
 
     def _relayout(self) -> None:
-        """瀑布流分栏：栏数 n 由最宽的自然卡宽 colW 决定（<=3），所有栏内卡片同宽 colW；
+        """瀑布流分栏：栏数 n 由可用宽度决定（<=3），栏宽 = 可用宽度平分，所有栏内卡片同宽；
         按阅读顺序把每张卡放进当前最短的一栏（并列取最左）。trend 是通栏卡：
         遇到它就先到最高一栏的下面，占满整块宽度，其后的栏卡接着在它下面继续（尊重用户排序）。"""
         vpw = self._viewport_width()
@@ -206,20 +206,25 @@ class DetailBody(QWidget):
             if sid not in ids:
                 self._nat.pop(sid, None)
         sections = {sid: detail_layout.section_of(self.data, sid) for sid in ids}
-        # 1) 栏卡的自然宽度（按最宽可用宽度排一遍再贴合内容）
-        nat_w = 0
+        # 1) 栏数只看可用宽度：每栏至少 S(320)（三栏要每栏 S(400)），栏宽 = 可用宽度平分；
+        #    卡片内容随栏宽收缩（名称省略号、条变短）。单栏时按内容自然宽度排（贴合内容、居中）。
         col_ids = [sid for sid in ids if sid not in self._SPAN]
-        for sid in col_ids:
-            nsig = self._sig(sid, sections[sid], avail)
-            nat = self._nat.get(sid)
-            if nat is None or nat[0] != nsig:
-                ops, cw = detail_layout.fit_card(sid, sections[sid], self._ctx(sid, avail - pad),
-                                                 min_w=self._S(320) - pad)
-                nat = self._nat[sid] = (nsig, ops, min(avail, cw + pad))
-            nat_w = max(nat_w, nat[2])
-        col_w = min(avail, max(self._S(320), nat_w)) if col_ids else avail
-        n = max(1, min(3, (avail + gap) // (col_w + gap)))
+        n = 3 if avail >= 3 * self._S(400) + 2 * gap else 2 if avail >= 2 * self._S(320) + gap else 1
         n = max(1, min(n, len(col_ids)))
+        if n > 1:
+            col_w = (avail - (n - 1) * gap) // n
+            self._nat.clear()              # 自然宽度缓存只在单栏用，免得多栏时误复用旧排版
+        else:
+            nat_w = 0
+            for sid in col_ids:
+                nsig = self._sig(sid, sections[sid], avail)
+                nat = self._nat.get(sid)
+                if nat is None or nat[0] != nsig:
+                    ops, cw = detail_layout.fit_card(sid, sections[sid], self._ctx(sid, avail - pad),
+                                                     min_w=self._S(320) - pad)
+                    nat = self._nat[sid] = (nsig, ops, min(avail, cw + pad))
+                nat_w = max(nat_w, nat[2])
+            col_w = min(avail, max(self._S(320), nat_w)) if col_ids else avail
         block_w = n * col_w + (n - 1) * gap
         # 2) 按最终宽度建卡（宽度正好等于自然宽度时复用）
         refit = False
