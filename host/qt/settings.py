@@ -68,12 +68,68 @@ def _hint(theme: Theme, text: str = "") -> QLabel:
     return lbl
 
 
+class StudioSettings(Section):
+    """侧栏「画布」页：选「推送的画布」（决定屏幕上显示哪个布局，与画布工坊里正在编辑哪个无关）。
+    push_box 下面是 data_body：按所选画布的组件显示数据设置（DashSettings 放这里），没有内容时整块隐藏。"""
+
+    push_layout_changed = Signal(str)       # 用户在下拉框里选了另一个画布（布局 id）
+
+    def __init__(self, theme: Theme, open_studio, parent=None) -> None:
+        super().__init__(theme, "", parent)
+        self.push_box = ComboBox(self.body)
+        self.push_box.setToolTip("屏幕上推送的画布；在画布工坊里改别的画布不会影响它")
+        self.push_box.currentIndexChanged.connect(self._on_push_changed)
+        self.row("推送的画布", self.push_box)
+        self.push_hint = _hint(theme, "画布工坊只负责设计，这里选中的画布才会推送到屏幕。")
+        self.add(self.push_hint)
+        self.data_body = QWidget(self.body)           # 步骤 3：所选画布的数据设置放这里
+        self.data_layout = QVBoxLayout(self.data_body)
+        self.data_layout.setContentsMargins(0, 0, 0, 0)
+        self.data_layout.setSpacing(5)
+        self.data_body.hide()
+        self.add(self.data_body)
+        self.open_btn = QPushButton("打开画布工坊", self.body)
+        self.open_btn.clicked.connect(open_studio)
+        self.add(self.open_btn)
+
+    def set_data_widget(self, widget: QWidget) -> None:
+        """放进 data_body 的数据设置控件（DashSettings）。"""
+        self.data_layout.addWidget(widget)
+
+    def set_data_visible(self, show: bool) -> None:
+        """没有要显示的数据设置时整块隐藏。"""
+        self.data_body.setVisible(bool(show))
+
+    def set_layouts(self, choices: list[tuple[str, str]], current: str | None) -> None:
+        """刷新下拉框（不触发 push_layout_changed）。choices = [(布局 id, 名字)]。"""
+        self.push_box.blockSignals(True)
+        self.push_box.clear()
+        for lid, name in choices:
+            self.push_box.addItem(name, lid)
+        self.push_box.setCurrentIndex(max(0, self.push_box.findData(current)))
+        self.push_box.blockSignals(False)
+
+    def current_layout(self) -> str | None:
+        data = self.push_box.currentData()
+        return data if isinstance(data, str) else None
+
+    def _on_push_changed(self, _i: int) -> None:
+        lid = self.current_layout()
+        if lid:
+            self.push_layout_changed.emit(lid)
+
+
 class DashSettings(Section):
-    def __init__(self, theme: Theme, controller, apply_option, parent=None) -> None:
-        super().__init__(theme, "显示", parent)
+    """数据显示设置（v2.*）。title 为空时不画标题（嵌在侧栏「画布」页里用）；
+    set_visible_keys 按设置键（primary / calendar / models_view / speed_window / quota_providers）显示或隐藏行。"""
+
+    def __init__(self, theme: Theme, controller, apply_option, parent=None, title: str = "显示") -> None:
+        super().__init__(theme, title, parent)
         self._theme = theme
         self._ctl = controller
         self._apply = apply_option
+        self._rows: dict[str, list[QWidget]] = {}
+        self._quota_sig: tuple = ()
         self.primary_group = QWidget(self.body)
         pr = QHBoxLayout(self.primary_group)
         pr.setContentsMargins(0, 0, 0, 0)
@@ -84,21 +140,23 @@ class DashSettings(Section):
             rb.toggled.connect(lambda on, k=key: self._on_primary(k) if on else None)
             pr.addWidget(rb)
             self._primary_buttons[key] = rb
-        self.row("主显示", self.primary_group)
+        self._rows["primary"] = [self.row("主显示", self.primary_group)]
         self.calendar = QCheckBox("活动显示为日历", self.body)
         self.calendar.toggled.connect(self._on_calendar)
         self.add(self.calendar)
+        self._rows["calendar"] = [self.calendar]
         self.models_view = ComboBox(self.body)
         self.models_view.addItem("占比", "share")
         self.models_view.addItem("生成速率", "speed")
         self.models_view.currentIndexChanged.connect(self._on_models)
-        self.row("模型面板", self.models_view)
+        self._rows["models_view"] = [self.row("模型面板", self.models_view)]
         self.speed_window = ComboBox(self.body)
         for key, label in (("today", "今日"), ("week", "近 7 天"), ("month", "本月"), ("all", "全部")):
             self.speed_window.addItem(label, key)
         self.speed_window.currentIndexChanged.connect(self._on_models)
-        self.row("速率窗口", self.speed_window)
-        self.add(HairLine(theme))
+        self._rows["speed_window"] = [self.row("速率窗口", self.speed_window)]
+        self._quota_rule = HairLine(theme)
+        self.add(self._quota_rule)
         self.quota_title = QLabel("额度厂商", self.body)
         self.quota_title.setFont(theme.font(theme.base_pt - 0.5, True))
         self.add(self.quota_title)
@@ -129,6 +187,7 @@ class DashSettings(Section):
         self.add(bar)
         self.quota_status = _hint(theme)
         self.add(self.quota_status)
+        self._rows["quota_providers"] = [self._quota_rule, self.quota_title, self.quota_list, bar, self.quota_status]
         self.quota_list.model().rowsMoved.connect(lambda *_a: self._commit_quota())
         self.refresh(initial=True)
 
@@ -150,14 +209,23 @@ class DashSettings(Section):
         self.speed_window.setCurrentIndex(max(0, idx))
         self.speed_window.blockSignals(False)
         self.speed_window.setEnabled(opts.get("models_view") == "speed")
-        if initial:
+        sig = tuple(opts.get("quota_providers") or ())
+        if initial or sig != self._quota_sig:      # 另一处（仪表页 / 侧栏画布页）改了额度厂商：这里跟着重建
             self._rebuild_quota()
+
+    def set_visible_keys(self, keys) -> None:
+        """只显示 keys 里的设置行（None = 全部）；其余隐藏。"""
+        for key, widgets in self._rows.items():
+            show = keys is None or key in keys
+            for w in widgets:
+                w.setVisible(show)
 
     def _rebuild_quota(self) -> None:
         enabled = set(self._ctl.opts.get("quota_providers") or [])
         order = list(self._ctl.opts.get("quota_providers") or [])
         all_keys = list(dict.fromkeys([*order, *tm_source.PROVIDERS.keys(),
                                        *(self._ctl.session.cfg.get("_quota_known") or [])]))
+        self._quota_sig = tuple(order)
         self.quota_list.blockSignals(True)
         self.quota_list.clear()
         for key in all_keys:
@@ -176,6 +244,7 @@ class DashSettings(Section):
             item = self.quota_list.item(i)
             if item.checkState() == Qt.CheckState.Checked:
                 keys.append(item.data(Qt.ItemDataRole.UserRole))
+        self._quota_sig = tuple(keys)               # 先记下，免得 _apply 里刷新时把正在操作的列表重建掉
         self._apply(quota_providers=keys or None)
 
     def _on_primary(self, key: str) -> None:
@@ -541,7 +610,7 @@ class CityPopup(QFrame):
 
 
 class _TodoDelegate(QStyledItemDelegate):
-    """待办行右侧画一个 × 删除（和 Tk 每行 × 一致）。"""
+    """待办行右侧画一个 × 删除。"""
 
     def __init__(self, theme: Theme, parent=None) -> None:
         super().__init__(parent)

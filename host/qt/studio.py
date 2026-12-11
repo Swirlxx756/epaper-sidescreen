@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
 
 import studio_editor
 import studio_model
-import todo_page
 from .controller import Task
 from .lifecycle import Lifecycle, is_alive
 from .theme import Theme, pil_to_qimage
@@ -1158,9 +1157,7 @@ class StudioPage(QWidget):
     """画布工坊页。左侧只有组件库；右侧停靠区放图层 / 属性两个可折叠面板。"""
 
     config_changed = Signal(dict)
-    push_requested = Signal(bool)     # 由主窗口统一走 push_page()；参数保留兼容
     edit_mode_changed = Signal(bool)
-    push_ready = Signal(object, bool)
     preview_ready = Signal(object, str)
     popout_requested = Signal()
     dock_collapsed_changed = Signal(bool, bool)   # (收起?, 是否用户操作；自动收起为 False)
@@ -1177,11 +1174,9 @@ class StudioPage(QWidget):
             studio_cfg, app_cfg=app_cfg or {}, last_msgs=self._last_msgs)
         self._app_cfg = app_cfg or {}
         self._preview_token = 0
-        self._push_token = 0
         self._last_selection: tuple = ()
         self._props_ready = False
         self._last_cfg = copy.deepcopy(self.controller.to_config())
-        self._push_allowed = True
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(350)
@@ -1199,7 +1194,7 @@ class StudioPage(QWidget):
 
         # 左侧栏（主窗口 / 独立窗口放进 SidebarShell），从上到下：
         #   编辑工具（无标题）→ 布局 → 组件（新建 / 搜索、基础元素、组件库，占满剩余高度）。
-        # 推送 / 刷新 / 更多在画布底部状态栏。组件编辑模式下隐藏「布局」。
+        # 刷新 / 更多在画布底部状态栏。组件编辑模式下隐藏「布局」。
         self.sidebar = QWidget()
         sl = QVBoxLayout(self.sidebar)
         sl.setContentsMargins(10, 2, 7, 8)
@@ -1406,14 +1401,9 @@ class StudioPage(QWidget):
         bl.addWidget(self.size_label)
         self.refresh_btn = IconButton(bottom, theme, "refresh", self._refresh_data,
                                       size=26, icon_size=15, tooltip="刷新数据 · F5")
-        self.push_btn = QPushButton("推送", bottom)
-        self.push_btn.setObjectName("Primary")
-        self.push_btn.setToolTip("推送画布 · Ctrl+P")
-        self.push_btn.clicked.connect(lambda: self.push_requested.emit(False))
         self.more_btn = IconButton(bottom, theme, "more", self._show_more_menu,
                                    size=26, icon_size=15, tooltip="更多")
         bl.addWidget(self.refresh_btn)
-        bl.addWidget(self.push_btn)
         bl.addWidget(self.more_btn)
         self.status_bar = bottom
         outer.addWidget(bottom)
@@ -1894,13 +1884,7 @@ class StudioPage(QWidget):
             self.comp_h_spin.setValue(int(ed.get("h", 90)))
             self.comp_w_spin.blockSignals(False)
             self.comp_h_spin.blockSignals(False)
-        self._apply_push_state()
         self.edit_mode_changed.emit(on)
-
-    def _apply_push_state(self) -> None:
-        editing = bool(self.controller.editing_component)
-        on = bool(getattr(self, "_push_allowed", True) and not editing)
-        self.push_btn.setEnabled(on)
 
     # -- 工具栏动作 ---------------------------------------------------------
     def _show_more_menu(self) -> None:
@@ -2106,58 +2090,8 @@ class StudioPage(QWidget):
         else:
             self.canvas.update()
 
-    def set_push_enabled(self, on: bool) -> None:
-        self._push_allowed = bool(on)
-        self._apply_push_state()
-
     def set_status(self, text: str) -> None:
         self.status_label.setText(text)
-
-    def render_for_push(self, refresh: bool, gen: int = 0) -> None:
-        if self.controller.editing_component:
-            self.set_status("正在编辑组件，先保存或取消")
-            self.push_ready.emit({"error": "正在编辑组件，先保存或取消", "_gen": gen}, refresh)
-            return
-        token = self._push_token = self._push_token + 1
-        life_gen = self._life.token()
-        cfg = copy.deepcopy(self.controller.to_config())
-        app_cfg = copy.deepcopy(self._app_cfg)
-        msgs = copy.deepcopy(self._last_msgs)
-
-        def work():
-            ctl = studio_editor.EditorController(cfg, app_cfg=app_cfg, last_msgs=msgs)
-            ctl.set_data_context(last_msgs=msgs, app_cfg=app_cfg)
-            res = dict(ctl.render(refresh_data=True))
-            if res.get("fits_32k") and res.get("payload"):
-                res["frames"] = todo_page.build_frames(res["payload"], img_id=todo_page.IMG_ID)
-            preview = res.get("preview")
-            image = pil_to_qimage(preview) if preview is not None else None
-            if image is not None:
-                res["image"] = image
-            return res, image
-
-        task = Task("studio_push", work)
-        task.signals.finished.connect(
-            lambda _t, r: self._on_push_render(r, token, life_gen, refresh, gen))
-        task.signals.failed.connect(
-            lambda _t, e: self._on_push_error(e, token, life_gen, refresh, gen))
-        self._ctl.start_task(task)
-
-    def _on_push_render(self, result, token: int, life_gen: int, refresh: bool, gen: int) -> None:
-        if self._stale(life_gen) or token != self._push_token:
-            return
-        res, image = result
-        if isinstance(res, dict):
-            res = dict(res)
-            res["_gen"] = gen
-        self.canvas.set_image(image, self.controller.canvas_size)
-        self.push_ready.emit(res, refresh)
-
-    def _on_push_error(self, err: str, token: int, life_gen: int, refresh: bool, gen: int) -> None:
-        if self._stale(life_gen) or token != self._push_token:
-            return
-        self.set_status(f"画布渲染失败：{err}")
-        self.push_ready.emit({"error": f"画布渲染失败：{err}", "_gen": gen}, refresh)
 
 
 class StudioPopout(QMainWindow):

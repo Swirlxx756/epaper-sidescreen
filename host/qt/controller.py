@@ -111,6 +111,7 @@ class AppController(QObject):
     todo_preview = Signal(object, str)
     dash_push_ready = Signal(object, str)      # (dict, token)
     todo_push_ready = Signal(object, str)
+    studio_push_ready = Signal(object, bool)   # (结果 dict, 是否立即刷新)；结果 = 推送布局的整图或 {"error": ...}
     save_error = Signal(str)
     options_changed = Signal()
 
@@ -377,7 +378,7 @@ class AppController(QObject):
 
         def work():
             res = dash_image.render_image(cfg, "dash", last_msgs=msgs, now=now, live_opts=opts,
-                                          wx_opts=wx, studio_cfg=studio, dash_layout=None)
+                                          wx_opts=wx, studio_cfg=studio)
             pil = res.canvas.to_preview_image()
             from .theme import pil_to_qimage
             return pil_to_qimage(pil), f"{helpers._hhmm_ts()} 电脑渲染"
@@ -392,6 +393,31 @@ class AppController(QObject):
             return
         img, note = result
         self.dash_ready.emit(img, note, token)
+
+    def render_studio(self, token: str = "studio-preview") -> None:
+        """后台渲染画布的推送布局（侧栏屏幕预览用，与工坊里正在编辑哪个布局无关）。"""
+        gen = self._next_img_gen("studio")
+        cfg = copy.deepcopy(self.session.cfg)
+        msgs = copy.deepcopy(self.session.msgs)
+        opts = dict(self.opts)
+        wx = weather.weather_options(self.session.cfg)
+        studio = self.session.studio_cfg
+        now = datetime.now().astimezone()
+
+        def work():
+            res = dash_image.render_image(cfg, "studio", last_msgs=msgs, now=now, live_opts=opts,
+                                          wx_opts=wx, studio_cfg=studio)
+            from .theme import pil_to_qimage
+            return pil_to_qimage(res.canvas.to_preview_image()), f"{helpers._hhmm_ts()} 电脑渲染 · 推送的画布"
+
+        def done(_t, r):
+            if gen == self._img_gens.get("studio") and not self._closed:
+                self.studio_preview.emit(r[0], r[1])
+
+        task = Task(token, work)
+        task.signals.finished.connect(done)
+        task.signals.failed.connect(lambda _t, e: log.warning("画布预览渲染失败：%s", e))
+        self.start_task(task)
 
     def render_todo(self, items: list[dict], token: str = "todo") -> None:
         items = copy.deepcopy(items)
@@ -436,7 +462,7 @@ class AppController(QObject):
 
         def work():
             res = dash_image.render_image(cfg, "dash", last_msgs=msgs, now=now, live_opts=opts,
-                                          wx_opts=wx, studio_cfg=studio, dash_layout=None)
+                                          wx_opts=wx, studio_cfg=studio)
             frames = todo_page.build_frames(res.payload, img_id=todo_page.IMG_ID)
             pil = res.canvas.to_preview_image()
             from .theme import pil_to_qimage
@@ -447,6 +473,31 @@ class AppController(QObject):
         task.signals.finished.connect(lambda t, r: self.dash_push_ready.emit(r, token))
         task.signals.failed.connect(lambda t, e: self.dash_push_ready.emit(
             {"ok": False, "err": f"仪表盘整图渲染失败：{e}", "_gen": gen}, token))
+        self.start_task(task)
+
+    def prepare_studio_push(self, refresh: bool, token: str = "studio_push", gen: int = 0) -> None:
+        """后台渲染画布的推送布局（读已存配置）并切帧，完成后发 studio_push_ready。"""
+        cfg = copy.deepcopy(self.session.cfg)
+        msgs = copy.deepcopy(self.session.msgs)
+        opts = dict(self.opts)
+        wx = weather.weather_options(self.session.cfg)
+        studio = self.session.studio_cfg
+        now = datetime.now().astimezone()
+
+        def work():
+            res = dash_image.render_image(cfg, "studio", last_msgs=msgs, now=now, live_opts=opts,
+                                          wx_opts=wx, studio_cfg=studio)
+            size = len(res.payload)
+            from .theme import pil_to_qimage
+            out = {"payload": res.payload, "size_bytes": size, "fits_32k": True, "_gen": gen,
+                   "image": pil_to_qimage(res.canvas.to_preview_image()), "status_text": ""}
+            out["frames"] = todo_page.build_frames(res.payload, img_id=todo_page.IMG_ID)
+            return out
+
+        task = Task(token, work)
+        task.signals.finished.connect(lambda t, r: self.studio_push_ready.emit(r, bool(refresh)))
+        task.signals.failed.connect(lambda t, e: self.studio_push_ready.emit(
+            {"error": f"渲染失败：{e}", "_gen": gen}, bool(refresh)))
         self.start_task(task)
 
     def prepare_todo_push(self, items: list[dict], token: str = "todo_push", gen: int = 0) -> None:

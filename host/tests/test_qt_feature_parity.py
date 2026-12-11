@@ -491,9 +491,9 @@ class PushAndPreviewTests(QtCase):
         self.assertIn("Ctrl+1", shortcuts)
         self.assertIn("Ctrl+2", shortcuts)
         self.assertIn("Ctrl+3", shortcuts)
-        # 设计规范：Ctrl+P / Ctrl+B；"刷新数据后推送" 已删除
+        # 设计规范：Ctrl+P / Ctrl+Shift+P（立即推送）/ Ctrl+B
         self.assertIn("Ctrl+P", shortcuts)
-        self.assertNotIn("Ctrl+Shift+P", shortcuts)
+        self.assertIn("Ctrl+Shift+P", shortcuts)
         self.assertIn("Ctrl+B", shortcuts)
 
 

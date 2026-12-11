@@ -53,6 +53,7 @@ class EditorController:
         self._library = n["library"]
         self._groups = n["library_groups"]
         self._active = n["active"]
+        self._push_layout = n["push_layout"]
         self._ui = n["ui"]
         if not self._ui.get("collapsed_set"):
             # 从没存过展开状态：内置分组（预设 / 组件类型 / 示例）默认收起，只展开用户分组
@@ -79,6 +80,7 @@ class EditorController:
             "version": sm.STUDIO_VERSION,
             "refresh_min": self._refresh_min,
             "active": self._active,
+            "push_layout": self._push_layout,
             "layouts": copy.deepcopy(self._layouts),
             "library": copy.deepcopy(self._library),
             "library_groups": copy.deepcopy(self._groups),
@@ -91,7 +93,7 @@ class EditorController:
     # ------------------------------------------------------------------ 撤销基础
     def _snapshot(self) -> dict:
         return {"layouts": copy.deepcopy(self._layouts), "library": copy.deepcopy(self._library),
-                "groups": copy.deepcopy(self._groups), "active": self._active, "selection": list(self.selection),
+                "groups": copy.deepcopy(self._groups), "active": self._active, "push": self._push_layout, "selection": list(self.selection),
                 "comp": (copy.deepcopy(self._comp), copy.deepcopy(self._comp_els)) if self._comp else None}
 
     def _restore(self, snap: dict) -> None:
@@ -99,6 +101,7 @@ class EditorController:
         self._library = copy.deepcopy(snap["library"])
         self._groups = copy.deepcopy(snap["groups"])
         self._active = snap["active"]
+        self._push_layout = snap.get("push") if snap.get("push") in self._layouts else self._active
         if snap.get("comp") is not None and self._comp is not None:
             self._comp = copy.deepcopy(snap["comp"][0])
             self._comp_els = copy.deepcopy(snap["comp"][1])
@@ -220,6 +223,8 @@ class EditorController:
 
         def run():
             del self._layouts[lid]
+            if self._push_layout == lid:
+                self._push_layout = next(iter(self._layouts))      # 推送中的布局被删：回落到剩下的第一个
             if self._active == lid:
                 self._active = next(iter(self._layouts))
                 self.selection = []

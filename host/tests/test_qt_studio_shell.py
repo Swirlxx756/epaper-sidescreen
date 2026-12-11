@@ -114,7 +114,7 @@ class StudioShellTests(StudioCase):
                      "snap_btn", "grid_box", "zoom_box", "align_btn", "sample"):
             self.assertTrue(_is_inside(getattr(page, name), page.sidebar), name)
         self.assertTrue(_is_inside(page.library, page.sidebar))
-        for name in ("refresh_btn", "push_btn", "more_btn"):   # 推送一组在画布底部状态栏
+        for name in ("refresh_btn", "more_btn"):   # 刷新 / 更多在画布底部状态栏
             self.assertTrue(_is_inside(getattr(page, name), page.status_bar), name)
         self.assertEqual(page.undo_btn.icon_name, "undo")
         self.assertEqual(page.redo_btn.icon_name, "redo")

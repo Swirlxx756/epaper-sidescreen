@@ -8,6 +8,7 @@ import os
 for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_name, "1")
 
+import copy
 import gc
 import logging
 import queue
@@ -23,12 +24,14 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+import dash_image
 import detail_data
 import detail_layout
 import discovery
 import epaper_host as host
 import core.helpers as helpers
 import image_dither
+import studio_components
 import studio_model
 import todo_page
 import ui_tokens
@@ -40,7 +43,7 @@ from .detail import DetailNav, DetailPage
 from .dialogs import WifiDialog, ask_ota_file
 from .lifecycle import is_alive, trim_working_set
 from .preview import PreviewPage
-from .settings import DashSettings, GeneralSettings, LogPanel, TodoPanel, WeatherSettings, _hint
+from .settings import DashSettings, GeneralSettings, LogPanel, StudioSettings, TodoPanel, WeatherSettings, _hint
 from .theme import Theme, apply_window_chrome, build_theme, pil_to_pixmap
 from .widgets import (
     Card, ComboBox, DOCK_SPLIT_QSS, ElideLabel, IconButton, ScrollArea, SegmentedTabs, SidebarShell,
@@ -249,6 +252,7 @@ class MainWindow(QMainWindow):
         c.todo_preview.connect(self._on_todo_preview)
         c.dash_push_ready.connect(self._on_dash_push_ready)
         c.todo_push_ready.connect(self._on_todo_push_ready)
+        c.studio_push_ready.connect(self._on_studio_push_ready)
         c.save_error.connect(lambda e: self._show_save_error(e))
         c.options_changed.connect(self._on_options_changed)
 
@@ -262,6 +266,8 @@ class MainWindow(QMainWindow):
         menu.setFont(self._theme.font())
         act_show = menu.addAction("显示窗口")
         act_show.triggered.connect(self.show_window)
+        act_push = menu.addAction("立即推送当前页")
+        act_push.triggered.connect(self._tray_push_now)
         menu.addSeparator()
         act_quit = menu.addAction("退出")
         act_quit.triggered.connect(self.request_quit)
@@ -270,6 +276,13 @@ class MainWindow(QMainWindow):
         tray.show()
         self._tray = tray
         self._tray_menu = menu
+
+    def _tray_push_now(self) -> None:
+        """托盘菜单「立即推送当前页」：窗口界面已释放就先恢复，再按「立即推送」处理。"""
+        if not self._ui_built:
+            self.show_window()
+        if self._ui_built:
+            self.push_page(True)
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -392,6 +405,7 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self._sync_studio_editing()
         self._log_handler.set_live(True)
         if was_hidden:
             if self._log_panel is not None and is_alive(self._log_panel):
@@ -438,6 +452,7 @@ class MainWindow(QMainWindow):
                 self._studio_popout.page._emit_config()
             except Exception:  # noqa: BLE001
                 pass
+        self._sync_studio_editing()
         self.hide()
         self._log_handler.set_live(False)
         if not self._tray_hint_shown and not self._session.cfg.get("tray_note_off"):
@@ -531,6 +546,7 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 pass
             self._studio_popout = None
+        self._session.request_studio_editing(())       # 界面释放：工坊不再编辑任何布局
         if studio_page is not None:
             try:
                 studio_page._save_timer.stop()
@@ -575,8 +591,8 @@ class MainWindow(QMainWindow):
         for name in ("sidebar", "win_split", "data_seg", "stack","_studio_placeholder", "_conn_card",
                      "dot", "status_label", "conn_btn", "more_btn", "serial_radio", "wifi_radio",
                      "scan_btn", "search_btn", "port_box", "addr_box", "conn_hint", "info_label",
-                     "ota_bar", "refresh_btn", "push_btn", "page_status",
-                     "dash_settings", "weather_settings", "todo_panel", "general_settings"):
+                     "ota_bar", "refresh_btn", "push_btn", "push_now_btn", "page_status", "studio_settings",
+                     "dash_settings", "studio_data_settings", "weather_settings", "todo_panel", "general_settings"):
             setattr(self, name, None)
         self._release_caches()
 
@@ -707,6 +723,7 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self.data_seg.changed.emit("studio")),
             QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self.data_seg.changed.emit("detail")),
             QShortcut(QKeySequence("Ctrl+P"), self, activated=lambda: self.push_page(False)),
+            QShortcut(QKeySequence("Ctrl+Shift+P"), self, activated=lambda: self.push_page(True)),
             QShortcut(QKeySequence("Ctrl+B"), self, activated=self._toggle_sidebar_hotkey),
             QShortcut(QKeySequence("Ctrl+Shift+B"), self, activated=self._toggle_studio_dock_hotkey),
         ]
@@ -754,7 +771,11 @@ class MainWindow(QMainWindow):
         self.push_btn = QPushButton("推送", head)
         self.push_btn.setToolTip("推送 · Ctrl+P")
         self.push_btn.clicked.connect(lambda: self.push_page(False))
+        self.push_now_btn = QPushButton("立即推送", head)
+        self.push_now_btn.setToolTip("推送并让屏幕马上全刷 · Ctrl+Shift+P")
+        self.push_now_btn.clicked.connect(lambda: self.push_page(True))
         hl.addWidget(self.refresh_btn)
+        hl.addWidget(self.push_now_btn)
         hl.addWidget(self.push_btn)
         panel.vbox.addWidget(head)
 
@@ -766,7 +787,6 @@ class MainWindow(QMainWindow):
 
         self._tiles = TileAccordion(theme, panel.body, scroll=False)
         self._tiles.selected_changed.connect(self._on_page_tile)
-        self._tiles.expanded_changed.connect(lambda _k: None)
         for key, title in todo_page.PAGES:
             self._tiles.add_tile(key, title, key if key else "auto", " ", expandable=(key != "auto"))
         self._tiles.add_separator()
@@ -788,14 +808,13 @@ class MainWindow(QMainWindow):
         self.todo_panel.changed.connect(self._on_todo_items)
         self._add_body("todo", self.todo_panel)
 
-        studio_body = QWidget(self._tiles.tiles["studio"].body)
-        sl = QVBoxLayout(studio_body)
-        sl.setContentsMargins(0, 0, 0, 0)
-        sl.setSpacing(5)
-        open_btn = QPushButton("打开画布工坊", studio_body)
-        open_btn.clicked.connect(lambda: self._on_data_tab("studio"))
-        sl.addWidget(open_btn)
-        self._add_body("studio", studio_body)
+        self.studio_settings = StudioSettings(theme, lambda: self._on_data_tab("studio"), self)
+        self.studio_settings.push_layout_changed.connect(self._on_push_layout_chosen)
+        # 画布页的数据设置：和仪表页同一份 v2.* 值，只显示推送画布用到的行
+        self.studio_data_settings = DashSettings(theme, self._ctl, self._apply_option, self, title="")
+        self.studio_settings.set_data_widget(self.studio_data_settings)
+        self._add_body("studio", self.studio_settings)
+        self._sync_push_layout_box()
 
         self.general_settings = GeneralSettings(theme, self._ctl, autostart=self._autostart,
                                                 open_wifi=self.open_wifi_dialog,
@@ -829,7 +848,7 @@ class MainWindow(QMainWindow):
     _PAGE_RAIL = (("auto", "auto"), ("dash", "dash"), ("weather", "weather"),
                   ("todo", "todo"), ("studio", "studio"))
     _STUDIO_RAIL = (("undo", "undo", "撤销"), ("redo", "redo", "重做"), ("layout", "layout", "布局"),
-                    ("library", "library", "组件"), ("push", "push", "推送"))
+                    ("library", "library", "组件"))
 
     def _left_mode(self) -> str:
         active = self.data_seg.active
@@ -881,8 +900,6 @@ class MainWindow(QMainWindow):
                 page._undo()
             elif page is not None and key == "redo" and hasattr(page, "_redo"):
                 page._redo()
-            elif page is not None and key == "push":
-                page.push_requested.emit(False)
             return
         self._toggle_sidebar(False)
         self._on_page_tile(key)
@@ -1396,8 +1413,7 @@ class MainWindow(QMainWindow):
         self._update_tile_subtitles()
         if self._detail_page is not None and self.data_seg.active == "detail":
             self._refresh_detail()
-        if hasattr(self, "dash_settings") and self.dash_settings is not None:
-            self.dash_settings.refresh()
+        self._refresh_dash_settings()
         self._update_studio_context(data_changed=True)
         self._schedule_preview(50)
 
@@ -1409,11 +1425,28 @@ class MainWindow(QMainWindow):
     def _apply_option(self, **values) -> None:
         self._ctl.set_option(**values)
         self._ctl.refresh_data()
-        if hasattr(self, "dash_settings") and self.dash_settings is not None:
-            self.dash_settings.refresh()
+        self._refresh_dash_settings()
         self._update_tile_subtitles()
         self._schedule_preview(80)
         self._update_studio_context(data_changed=True)
+
+    def _refresh_dash_settings(self) -> None:
+        """仪表页和侧栏画布页共用同一份 v2.* 值：任何一边改了，两边都按最新值刷新显示。"""
+        for name in ("dash_settings", "studio_data_settings"):
+            panel = getattr(self, name, None)
+            if panel is not None and is_alive(panel):
+                panel.refresh()
+
+    def _sync_studio_data_rows(self) -> None:
+        """按推送画布用到的组件 / 字段，显示侧栏「画布」页对应的数据设置行；一行都没有就整块隐藏。"""
+        box = getattr(self, "studio_settings", None)
+        panel = getattr(self, "studio_data_settings", None)
+        if box is None or panel is None or not is_alive(box) or not is_alive(panel):
+            return
+        elements, _lid = studio_model.push_elements(self._studio_cfg_norm())
+        keys = studio_components.needed_settings(elements)
+        panel.set_visible_keys(keys)
+        box.set_data_visible(bool(keys))
 
     def _on_options_changed(self) -> None:
         self._update_tile_subtitles()
@@ -1428,7 +1461,7 @@ class MainWindow(QMainWindow):
         self._todo_dirty = True
         self._ctl.set_todo(items)
         self._update_tile_subtitles()
-        # Tk 改完待办会切到待办预览（只切预览，不落盘 page）
+        # 改完待办会切到待办预览（只切预览，不落盘 page）
         self._page = self._view_page = "todo"
         self._sync_tiles()
         self.data_seg.set_active("preview")
@@ -1463,11 +1496,52 @@ class MainWindow(QMainWindow):
         return f"{left} 项未完成" if left else "全部完成"
 
     def _studio_subtitle(self) -> str:
-        cfg = self._session.studio_cfg or {}
-        layouts = cfg.get("layouts") if isinstance(cfg.get("layouts"), dict) else {}
-        lay = layouts.get(cfg.get("active"))
-        name = lay.get("name") if isinstance(lay, dict) else None
-        return name.strip() if isinstance(name, str) and name.strip() else "画布"
+        """tile 副标题：推送的画布名（不是工坊里正在编辑的）。"""
+        cfg = self._studio_cfg_norm()
+        names = dict(dash_image.layout_choices(cfg))
+        return names.get(studio_model.push_layout_id(cfg), "") or "画布"
+
+    def _studio_cfg_norm(self) -> dict:
+        """已存的画布配置（归一化；还没存过 = 默认布局）。"""
+        return self._session.studio_cfg or studio_model.normalize_studio_config(None)
+
+    def _sync_push_layout_box(self) -> None:
+        """侧栏「画布」页的「推送的画布」下拉框：跟随已存配置里的布局和 push_layout。"""
+        box = getattr(self, "studio_settings", None)
+        if box is None or not is_alive(box):
+            return
+        cfg = self._studio_cfg_norm()
+        box.set_layouts(dash_image.layout_choices(cfg), studio_model.push_layout_id(cfg))
+        self._sync_studio_data_rows()
+
+    def _on_push_layout_chosen(self, lid: str) -> None:
+        """在侧栏选了推送哪个画布：写 v2.studio.push_layout，其余照常走 _on_studio_config。"""
+        cur = self._studio_cfg_norm()
+        if studio_model.push_layout_id(cur) == lid:
+            return
+        self._flush_studio_pages()       # 工坊里 350ms 内还没落盘的改动先存下，免得按旧配置回写把它丢掉
+        raw = self._session.cfg.get("v2", {}).get("studio") if isinstance(self._session.cfg.get("v2"), dict) else None
+        base = raw if isinstance(raw, dict) and raw.get("version") == studio_model.STUDIO_VERSION else cur
+        cfg = copy.deepcopy(base)
+        cfg["push_layout"] = lid
+        self._on_studio_config(cfg)
+
+    def _sync_studio_editing(self) -> None:
+        """告诉 worker 工坊正在编辑哪些布局：编辑的是推送布局时它暂停后台自动重推，离开工坊后恢复。"""
+        ids: set[str] = set()
+        if self._ui_built and not self._in_tray:
+            page = self._studio_page
+            if page is not None and is_alive(page) and self.data_seg.active == "studio":
+                ids.add(page.controller.active_layout_id)
+        pop = self._studio_popout
+        if pop is not None and is_alive(pop):
+            try:
+                if pop.isVisible():
+                    ids.add(pop.page.controller.active_layout_id)
+            except RuntimeError:
+                pass
+        if frozenset(ids) != self._session.studio_editing:
+            self._session.request_studio_editing(ids)
 
     def _show_save_error(self, err: str) -> None:
         if not self._ui_built:
@@ -1498,29 +1572,13 @@ class MainWindow(QMainWindow):
             self._ensure_studio_preview()
         self._schedule_preview(20)
 
-    def _studio_editing(self) -> bool:
-        for page in (self._studio_page, getattr(self._studio_popout, "page", None)):
-            if page is not None and is_alive(page):
-                try:
-                    if page.controller.editing_component:
-                        return True
-                except RuntimeError:
-                    pass
-        return False
-
     def _sync_page_ui(self) -> None:
         if not self._ui_built:
             return
         free = self._controls_free()
-        enabled = free and not self._todo_busy and not self._studio_editing()
+        enabled = free and not self._todo_busy
         self.push_btn.setEnabled(enabled)
-        if self._studio_page is not None:
-            self._studio_page.set_push_enabled(enabled)
-        if self._studio_popout is not None and is_alive(self._studio_popout):
-            try:
-                self._studio_popout.page.set_push_enabled(enabled)
-            except RuntimeError:
-                self._studio_popout = None
+        self.push_now_btn.setEnabled(enabled)
         if self._wifi_dialog is not None and is_alive(self._wifi_dialog):
             self._wifi_dialog.set_connected(self.can_provision())
         elif self._wifi_dialog is not None:
@@ -1535,6 +1593,9 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(idx)
         self.data_seg.set_active(key)
         self._apply_left_bar()
+        if key != "studio":
+            self._flush_studio_pages()         # 离开工坊：改动立刻落盘，worker 恢复自动重推
+        self._sync_studio_editing()
         if key == "detail":
             self._sync_detail_nav()
             self._refresh_detail()
@@ -1585,9 +1646,6 @@ class MainWindow(QMainWindow):
         page.set_context(self._session.msgs, self._session.cfg)
         self._studio_ctx_dirty = False
         page.config_changed.connect(self._on_studio_config)
-        page.preview_ready.connect(self._on_studio_preview)
-        page.push_ready.connect(self._on_studio_push_ready)
-        page.push_requested.connect(lambda refresh, p=page: self._studio_push_requested(p, refresh))
         page.edit_mode_changed.connect(lambda _on: self._sync_page_ui())
         page.popout_requested.connect(self.open_studio_popout)
         page.dock_collapsed_changed.connect(self._on_dock_collapsed_changed)
@@ -1602,16 +1660,9 @@ class MainWindow(QMainWindow):
 
     def _ensure_studio_preview(self) -> None:
         """预览页选中「画布」时按需加载并渲染一次，不要停在「正在渲染…」（L10）。"""
-        created = False
-        if self._studio_page is None:
-            self._load_studio()
-            created = True
-        if self._studio_page is None or not is_alive(self._studio_page):
-            return
         if self._studio_image is None and not self._studio_render_pending:
             self._studio_render_pending = True
-            if not created:
-                self._studio_page.request_render(full=True)
+            self._ctl.render_studio()
 
     def _on_popout_config(self, cfg: dict) -> None:
         """主窗口已有画布工坊时，界面偏好（右侧栏宽度 / 收起 / 折叠）以主窗口为准，独立窗口不覆盖存盘值。"""
@@ -1629,6 +1680,9 @@ class MainWindow(QMainWindow):
         content_old = {k: v for k, v in old_norm.items() if k != "ui"}
         content_new = {k: v for k, v in new_norm.items() if k != "ui"}
         ui_only = content_old == content_new
+        # 屏幕上的内容只取决于推送布局：编辑别的画布不算「画布有改动」
+        push_changed = (dash_image.settings_key("studio", old, None, None)
+                        != dash_image.settings_key("studio", cfg, None, None))
         self._session.remember_v2(studio=cfg)
         if ui_only:
             # 只改分隔条 / 收起组件库：只存盘，不让 worker 后台重渲染（L8）
@@ -1641,8 +1695,12 @@ class MainWindow(QMainWindow):
             self._studio_popout.page.sync_config(cfg)
         if ui_only:
             return
-        self._studio_dirty = True
+        self._sync_push_layout_box()
+        self._sync_studio_editing()
         self._update_tile_subtitles()
+        if not push_changed:
+            return
+        self._studio_dirty = True
         self._schedule_preview(80)
 
     def open_studio_popout(self) -> None:
@@ -1657,32 +1715,18 @@ class MainWindow(QMainWindow):
                            app_cfg=self._session.cfg, last_msgs=self._session.msgs, parent=None)
         pop.page.set_context(self._session.msgs, self._session.cfg)
         pop.page.config_changed.connect(self._on_popout_config)
-        pop.page.preview_ready.connect(self._on_studio_preview)
-        pop.page.push_ready.connect(self._on_studio_push_ready)
-        pop.page.push_requested.connect(lambda refresh, p=pop.page: self._studio_push_requested(p, refresh))
         pop.page.edit_mode_changed.connect(lambda _on: self._sync_page_ui())
         pop.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        pop.destroyed.connect(lambda *_a: setattr(self, "_studio_popout", None))
+        pop.destroyed.connect(lambda *_a: self._on_popout_destroyed())
         self._studio_popout = pop
         pop.show()
         self._sync_page_ui()
+        self._sync_studio_editing()
 
-    def _studio_push_requested(self, source, refresh: bool) -> None:
-        """画布工坊 / 独立工作台的推送按钮：统一从 MainWindow.push_page() 走（H1）。"""
-        if not self._ui_built:
-            return
-        if source.controller.editing_component:
-            self.page_status.setText("正在编辑组件，先保存或取消")
-            return
-        if source is not self._studio_page and is_alive(source):
-            try:
-                source._save_timer.stop()
-                source._emit_config()        # 先把独立工作台的改动同步回主画布
-            except Exception:  # noqa: BLE001
-                pass
-        self._page = self._view_page = "studio"
-        self._sync_tiles()
-        self.push_page(refresh)
+    def _on_popout_destroyed(self) -> None:
+        self._studio_popout = None
+        if self._ui_built:
+            self._sync_studio_editing()
 
     def _on_studio_preview(self, image, note: str) -> None:
         if not self._ui_built:
@@ -1699,48 +1743,31 @@ class MainWindow(QMainWindow):
         req = self._push_ctx("studio", refresh, res, "studio")
         if req is None:
             return
-        pages = [self._studio_page]
-        if self._studio_popout is not None and is_alive(self._studio_popout):
-            pages.append(self._studio_popout.page)
-        for page in pages:
-            if page is not None and is_alive(page):
-                try:
-                    page._save_timer.stop()
-                    page._emit_config()
-                except Exception:  # noqa: BLE001
-                    pass
         if not isinstance(res, dict):
-            self._push_failed("画布渲染失败", req=req, studio=True)
+            self._push_failed("画布渲染失败", req=req)
             return
         if res.get("error"):
-            self._push_failed(f"画布：{res['error']}", req=req, studio=True)
+            self._push_failed(f"画布：{res['error']}", req=req)
             return
-        # render() 的契约没有 "ok"：以 error / fits_32k / payload 为准（H1）
+        # 结果的契约没有 "ok"：以 error / fits_32k / payload 为准（H1）
         if not res.get("fits_32k"):
             msg = helpers.page_error_text("too_big", studio_size=int(res.get("size_bytes") or 0))
-            self._push_failed(msg, req=req, studio=True)
+            self._push_failed(msg, req=req)
             return
         try:
             frames = res.get("frames") or todo_page.build_frames(res["payload"], img_id=todo_page.IMG_ID)
         except Exception as exc:  # noqa: BLE001
-            self._push_failed(f"画布分块失败：{exc}", req=req, studio=True)
+            self._push_failed(f"画布分块失败：{exc}", req=req)
             return
         self._studio_image = res.get("image")
-        self._studio_note = f"{datetime.now().strftime('%H:%M:%S')} 画布工坊 · {res.get('status_text', '')}"
+        self._studio_note = f"{datetime.now().strftime('%H:%M:%S')} 推送的画布 · {res.get('status_text', '')}".rstrip(" ·")
         self._page = self._view_page = "studio"
         self._sync_tiles()
         page = req.get("page") or "studio"
-        refresh = bool(req.get("refresh"))
-        tail = [todo_page.page_msg(page, self._session.fw_version)]
-        if refresh:
-            tail.append(todo_page.refresh_now_msg())
-        doing = f"推送画布（{res.get('size_bytes', 0) / 1024:.1f} KB）…"
-        self.page_status.setText(doing)
-        if self._studio_page is not None and is_alive(self._studio_page):
-            self._studio_page.set_status(doing)
+        self.page_status.setText(f"推送画布（{res.get('size_bytes', 0) / 1024:.1f} KB）…")
         self._set_push_busy(True)
-        if not self._send_push("studio", [*frames, *tail], 12.0):
-            self._push_failed("还没连上板子", req=req, studio=True)
+        if not self._send_push("studio", [*frames, *self._page_tail(page, req.get("refresh"))], 12.0):
+            self._push_failed("还没连上板子", req=req)
             return
         self._track_push_cmd("studio", req)
         self._sync_page_ui()
@@ -1760,8 +1787,7 @@ class MainWindow(QMainWindow):
         self._preview_page.set_page(page)
         self._preview_page.set_badge(self._preview_badge(page))
         if page == "studio":
-            if self._studio_image is None:
-                self._ensure_studio_preview()
+            self._ctl.render_studio()          # 渲染推送布局（与工坊里正在编辑哪个无关）
             self._show_preview_for_page()
             return
         if page == "todo":
@@ -1955,7 +1981,7 @@ class MainWindow(QMainWindow):
             self._push_req = req
         return req
 
-    def _push_failed(self, msg: str, *, req: dict | None = None, studio: bool = False) -> None:
+    def _push_failed(self, msg: str, *, req: dict | None = None) -> None:
         if req is not None:
             for pending in self._push_cmds.values():
                 if req in pending:
@@ -1964,15 +1990,31 @@ class MainWindow(QMainWindow):
             self._push_req = None
         self._set_push_busy(False)
         self.page_status.setText(msg)
-        if studio and self._studio_page is not None and is_alive(self._studio_page):
-            self._studio_page.set_status(msg)
+
+    def _page_tail(self, page: str, refresh) -> list:
+        """推送末尾的切页消息；「立即推送」（refresh）再附一条 refresh_now，让屏幕马上全刷。"""
+        tail = [todo_page.page_msg(page, self._session.fw_version)]
+        if refresh:
+            tail.append(todo_page.refresh_now_msg())
+        return tail
+
+    def _flush_studio_pages(self) -> None:
+        """把工坊里还没落盘的改动同步进已存配置（推送读的是已存配置）。"""
+        pages = [self._studio_page]
+        if self._studio_popout is not None and is_alive(self._studio_popout):
+            pages.append(self._studio_popout.page)
+        for page in pages:
+            if page is not None and is_alive(page):
+                try:
+                    page._save_timer.stop()
+                    page._emit_config()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def push_page(self, refresh: bool = False) -> None:
+        """推送当前页；refresh=True 是「立即推送」（推送后屏幕马上全刷）。画布页推的是 push_layout 指定的画布。"""
         page = self._page
         if page not in todo_page.PAGE_KEYS:
-            return
-        if page == "studio" and self._studio_editing():
-            self.page_status.setText("正在编辑组件，先保存或取消")
             return
         if not self._controls_free():
             self.page_status.setText("没连接板子，不能推送" if not self._session.can_send_page else "屏幕刷新中，稍等…")
@@ -1991,11 +2033,10 @@ class MainWindow(QMainWindow):
             tag = "page"
         req = self._push_request(page, refresh, tag)
         if page == "studio":
-            if self._studio_page is None:
-                self._load_studio()
+            self._flush_studio_pages()
             self._page_status("正在渲染画布…")
             self._set_push_busy(True)
-            self._studio_page.render_for_push(refresh, gen=req["gen"])
+            self._ctl.prepare_studio_push(refresh, gen=req["gen"])
             return
         if page in ("auto", "dash") and self._session.image_mode():
             self._page_status("正在渲染仪表盘整图…")
@@ -2007,11 +2048,8 @@ class MainWindow(QMainWindow):
             self._page_status("推送待办图和页面…")
             self._ctl.prepare_todo_push(self.todo_panel.items, gen=req["gen"])
             return
-        tail = [todo_page.page_msg(page, self._session.fw_version)]
-        if refresh:
-            tail.append(todo_page.refresh_now_msg())
         self._page_status(f"推送「{PAGE_TITLES.get(page, page)}」…")
-        if not self._send_push("page", tail, 8.0):
+        if not self._send_push("page", self._page_tail(page, refresh), 8.0):
             self._push_failed("还没连上板子", req=req)
             return
         self._track_push_cmd("page", req)
@@ -2036,13 +2074,9 @@ class MainWindow(QMainWindow):
             if self._view_page in ("auto", "dash"):
                 self._preview_page.show_image(image, self._compose_note(self._dash_note, self._view_page))
         page = req.get("page") or self._page
-        refresh = bool(req.get("refresh"))
-        tail = [todo_page.page_msg(page, self._session.fw_version)]
-        if refresh:
-            tail.append(todo_page.refresh_now_msg())
         self._page_status(f"推送仪表盘整图（{result.get('size', 0) / 1024:.1f} KB）…")
         self._set_push_busy(True)
-        if not self._send_push("dashimg", [*result["frames"], *tail], 12.0):
+        if not self._send_push("dashimg", [*result["frames"], *self._page_tail(page, req.get("refresh"))], 12.0):
             self._push_failed("还没连上板子", req=req)
             return
         self._track_push_cmd("dashimg", req)
@@ -2060,12 +2094,8 @@ class MainWindow(QMainWindow):
         image = result.get("image")
         if image is not None:
             self._todo_image = image
-        refresh = bool(req.get("refresh"))
-        tail = [todo_page.page_msg("todo", self._session.fw_version)]
-        if refresh:
-            tail.append(todo_page.refresh_now_msg())
         self._set_push_busy(True)
-        if not self._send_push("todo", [*result["frames"], *tail], 8.0):
+        if not self._send_push("todo", [*result["frames"], *self._page_tail("todo", req.get("refresh"))], 8.0):
             self._push_failed("还没连上板子", req=req)
             return
         self._track_push_cmd("todo", req)

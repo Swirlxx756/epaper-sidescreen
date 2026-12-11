@@ -587,10 +587,37 @@ class WorkerDashImageTests(unittest.TestCase):
         self.w._repush_image_if_due(self.link, 650.0)
         self.assertEqual(len(self.begins()), n + 2)
 
+    def test_studio_editing_push_layout_pauses_auto_repush(self):
+        studio = {"version": 4, "active": "a", "push_layout": "a",
+                  "layouts": {"a": {"name": "A", "elements": []}, "b": {"name": "B", "elements": []}}}
+        self.w._active_page = "studio"
+        self.w._studio_cfg = studio
+        self.w._repush_image_if_due(self.link, 100.0)
+        n = len(self.begins())
+        self.w.request_studio_editing({"a"})                  # 工坊正在编辑推送布局
+        self.state["crc"] = 222
+        self.w._studio_cfg = {**studio, "layouts": {**studio["layouts"],
+                                                     "a": {"name": "A", "elements": [{"id": "x"}]}}}
+        self.w._repush_image_if_due(self.link, 300.0)         # 到点也不推
+        self.assertEqual(len(self.begins()), n)
+        self.w.request_studio_editing(())                     # 离开工坊：指纹变了，稳定后推一次
+        self.w._repush_image_if_due(self.link, 310.0)
+        self.w._repush_image_if_due(self.link, 314.0)
+        self.assertEqual(len(self.begins()), n + 1)
+
+    def test_studio_editing_other_layout_does_not_pause(self):
+        studio = {"version": 4, "active": "b", "push_layout": "a",
+                  "layouts": {"a": {"name": "A", "elements": []}, "b": {"name": "B", "elements": []}}}
+        self.w._active_page = "studio"
+        self.w._studio_cfg = studio
+        self.w.request_studio_editing({"b"})
+        self.w._repush_image_if_due(self.link, 100.0)
+        self.assertEqual(len(self.begins()), 1)
+
     def test_settings_change_pushes_after_settle_and_min_gap(self):
         self.w._repush_image_if_due(self.link, 100.0)
         n = len(self.begins())
-        self.w._dash_layout = "lay1"                          # 设置变了：指纹变化
+        self.w.opts["speed_window"] = "week"                  # 设置变了：指纹变化
         self.state["crc"] = 222
         self.w._repush_image_if_due(self.link, 110.0)         # 离上次不到 30s：只记下等待时间
         self.assertEqual(len(self.begins()), n)

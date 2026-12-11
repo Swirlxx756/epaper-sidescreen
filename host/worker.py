@@ -185,7 +185,7 @@ class HostWorker(threading.Thread):
         self._studio_cfg: dict | None = v2cfg.get("studio") if isinstance(v2cfg.get("studio"), dict) else None
         self._studio_last_push: float = 0.0
         self._studio_last_crc: int | None = None     # 板子图片槽里最近一张整图的 CRC（画布 / 仪表盘 / 待办共用同一个槽）
-        self._dash_layout = None                     # 仪表盘固定用内置经典仪表盘
+        self._studio_editing: frozenset = frozenset()   # 工坊正在编辑的布局 id（见 request_studio_editing）
         self._img_key: str | None = None             # 当前整图设置的指纹（dash_image.settings_key）
         self._img_key_at = 0.0
         self._img_force = False                      # 设置变了：稳定后不等 refresh_min 立即推一次
@@ -239,8 +239,12 @@ class HostWorker(threading.Thread):
                 self._studio_last_push = time.monotonic()
         self._wake.set()
 
-    def request_dash_layout(self, layout_id) -> None:
-        """已弃用：仪表盘整图固定用内置经典仪表盘，忽略。"""
+    def request_studio_editing(self, layout_ids) -> None:
+        """画布工坊正在编辑哪些布局（空 = 没有在编辑）。正在编辑的布局就是推送布局时，后台暂停自动重推，
+        离开工坊后恢复：指纹变了照常推一次。"""
+        with self._lock:
+            self._studio_editing = frozenset(layout_ids or ())
+        self._wake.set()
 
     def request_ota(self, image, token: str) -> None:
         """让工作线程在两次推送之间升级固件（image 是固件 bytes 或 .bin 路径）；进度和结果以 ("ota", ...) 回来。"""
@@ -433,10 +437,6 @@ class HostWorker(threading.Thread):
             self.events.put(("img_mode", ok))
         return dash_image.IMAGE_MODE_FW_STR if probe[1] else fw
 
-    def _repush_studio_if_due(self, link, mono: float) -> None:
-        """旧名字，保留给调用方：现在是 _repush_image_if_due（画布 / 仪表盘整图共用）。"""
-        self._repush_image_if_due(link, mono)
-
     def _repush_image_if_due(self, link, mono: float) -> None:
         """当前页需要电脑渲染的整图时（画布页；固件 >= 1.9.0 的自动 / 仪表盘页）在后台重渲染并推送：
         按 refresh_min（>= 180s）节流、CRC 没变不推，不发 refresh_now（屏幕遵循固件正常刷屏节奏）；
@@ -452,14 +452,18 @@ class HostWorker(threading.Thread):
             wx_opts = self._wx_opts
             live_opts = dict(self.opts)
             fw = self._fw
-            dash_layout = self._dash_layout
+            editing = self._studio_editing
         fw = self._effective_fw(link, fw, active_page)
         source = dash_image.image_source(active_page, fw)
         if source is None:
             self._img_key = None
             self._img_force = False
             return
-        key = dash_image.settings_key(source, studio_cfg, dash_layout, live_opts)
+        if source == "studio" and editing:
+            import studio_model
+            if studio_model.push_layout_id(studio_cfg) in editing:
+                return       # 工坊正在编辑推送布局：不让半成品上屏；指纹留着不更新，离开后变了就推一次
+        key = dash_image.settings_key(source, studio_cfg, None, live_opts)
         if key != self._img_key:
             if self._img_key is not None:
                 self._img_force = True
@@ -483,7 +487,7 @@ class HostWorker(threading.Thread):
         try:
             rendered = dash_image.render_image(
                 self.cfg, source, last_msgs=self._last_msgs or None, now=self._now(), live_opts=live_opts,
-                wx_opts=wx_opts, studio_cfg=studio_cfg, dash_layout=dash_layout)
+                wx_opts=wx_opts, studio_cfg=studio_cfg)
         except dash_image.RenderUnavailable as e:
             log.warning("仪表盘整图没有推送：%s", e)
             with self._lock:

@@ -100,6 +100,22 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(di.settings_key("studio", studio, None, base),
                          di.settings_key("studio", studio, "b", {**base}))     # 画布来源不看布局 id
 
+    def test_studio_settings_key_only_follows_push_layout(self):
+        def cfg(push, a_els, b_els):
+            return {"version": 4, "active": "b", "push_layout": push,
+                    "layouts": {"a": {"name": "A", "elements": a_els}, "b": {"name": "B", "elements": b_els}}}
+        base = {"primary": "today"}
+        k = di.settings_key("studio", cfg("a", [], []), None, base)
+        self.assertEqual(k, di.settings_key("studio", cfg("a", [], [{"id": "x"}]), None, base))   # 改别的画布：不变
+        self.assertNotEqual(k, di.settings_key("studio", cfg("a", [{"id": "x"}], []), None, base))  # 改推送画布
+        self.assertNotEqual(k, di.settings_key("studio", cfg("b", [], []), None, base))           # 换推送画布
+
+    def test_studio_render_uses_push_layout_not_active(self):
+        studio = {"version": 4, "active": "b", "push_layout": "a",
+                  "layouts": {"a": {"name": "A", "elements": []}, "b": {"name": "B", "elements": []}}}
+        res = di.render_image({}, "studio", studio_cfg=studio)
+        self.assertEqual(res.layout, "a")
+
 
 if __name__ == "__main__":
     unittest.main()

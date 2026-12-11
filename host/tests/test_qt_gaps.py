@@ -293,13 +293,13 @@ class MainWindowGapTests(QtCase):
     def test_shortcuts_and_tooltips(self):
         win, ctl, path, _ = self.make_window()
         shortcuts = {s.key().toString(): s for s in win.findChildren(QShortcut) if s.isEnabled()}
-        for key in ("Ctrl+P", "Ctrl+B", "F5"):
+        for key in ("Ctrl+P", "Ctrl+Shift+P", "Ctrl+B", "F5"):
             self.assertIn(key, shortcuts)
-        self.assertNotIn("Ctrl+Shift+P", shortcuts)
         calls = []
         win.push_page = lambda refresh=True: calls.append(refresh)
         shortcuts["Ctrl+P"].activated.emit()
-        self.assertEqual(calls, [False])
+        shortcuts["Ctrl+Shift+P"].activated.emit()      # 立即推送 = push_page(True)
+        self.assertEqual(calls, [False, True])
         self.assertIn("Ctrl+P", win.push_btn.toolTip())
         self.assertIn("刷新数据", win.refresh_btn.toolTip())
         before = win.sidebar.collapsed

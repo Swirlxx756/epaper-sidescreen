@@ -447,8 +447,7 @@ class StudioLayoutTests(StudioCase):
         # 「推送并立即刷屏」已删除；推送旁只保留刷新图标
         self.assertFalse(hasattr(page, "push_now_btn"))
         self.assertFalse(hasattr(page, "popout_btn"))
-        self.assertEqual(page.push_btn.text(), "推送")
-        self.assertFalse(page.push_btn.isEnabled() is None)
+        self.assertFalse(hasattr(page, "push_btn"))       # 工坊没有推送入口
         # 工具栏图标不再复用（对齐 / 停靠 / 重命名 / 吸附 各不相同）
         icons = [page.layout_menu_btn.icon_name, page.snap_btn.icon_name,
                  page.align_btn.icon_name, page.undo_btn.icon_name, page.redo_btn.icon_name]
@@ -461,11 +460,6 @@ class StudioLayoutTests(StudioCase):
         page.request_render = lambda **kw: calls.append(kw)
         page.refresh_btn.click()
         self.assertEqual(calls[-1].get("refresh_data"), True)
-        # 推送按钮只发信号，由主窗口统一 push_page()
-        requested = []
-        page.push_requested.connect(requested.append)
-        page.push_btn.click()
-        self.assertEqual(requested, [False])
 
     def test_more_menu_has_popout(self):
         page, _ = self.make_studio()
@@ -478,19 +472,6 @@ class StudioLayoutTests(StudioCase):
         page.popout_requested.connect(lambda: got.append(True))
         page._open_popout()
         self.assertEqual(got, [True])
-
-    def test_push_renders_in_background_and_emits_result(self):
-        page, _ = self.make_studio()
-        from qt.studio import Task
-        calls = []
-        before = time.perf_counter()
-        with mock.patch("qt.studio.studio_editor.EditorController.render",
-                        side_effect=lambda **kw: (time.sleep(0.3) or {"ok": False, "error": "x"})):
-            page.render_for_push(False)
-            elapsed = time.perf_counter() - before
-        self.assertLess(elapsed, 0.12, "渲染不能在界面线程同步执行")
-        # 任务被交给控制器（FakeCtl 不执行），且没有同步调用 render
-        self.assertTrue(page._ctl.tasks)
 
     def test_context_menu_actions(self):
         page, _ = self.make_studio()
@@ -600,7 +581,6 @@ class StudioMainWindowTests(QtCase):
         self.assertIsNotNone(win._studio_page)
         self.assertEqual(win.sidebar.title_label.text(), "画布工坊")
         self.assertIs(win.sidebar._content, win._studio_page.sidebar)
-        self.assertFalse(win._studio_page.push_btn.isEnabled())
         # 回预览恢复
         win._on_data_tab("preview")
         self.assertEqual(win.sidebar.title_label.text(), "墨水屏副屏")

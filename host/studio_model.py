@@ -728,6 +728,8 @@ def normalize_studio_config(raw: Any) -> dict:
         "models_follow": True,
         "refresh_min": _normalize_refresh(src.get("refresh_min")),
         "active": active,
+        "push_layout": push_layout_id({"push_layout": src.get("push_layout") if is_v4 else None,
+                                       "active": active, "layouts": layouts}),
         "layouts": layouts,
         "library": library,
         "library_groups": groups,
@@ -736,6 +738,30 @@ def normalize_studio_config(raw: Any) -> dict:
     if legacy:
         cfg["legacy"] = legacy
     return cfg
+
+
+def push_layout_id(cfg: Any) -> str | None:
+    """推送到屏幕的布局 id（与工坊里正在编辑哪个布局无关）。
+    取 cfg["push_layout"]；缺省 / 失效（布局已删）回落到 cfg["active"]，再不行取第一个布局；没有布局 = None。
+    cfg 可以是原始配置也可以是归一化后的，不归一化元素，调用很便宜。"""
+    if not isinstance(cfg, dict):
+        return None
+    layouts = cfg.get("layouts")
+    if not isinstance(layouts, dict):
+        return None
+    for key in ("push_layout", "active"):
+        lid = cfg.get(key)
+        if isinstance(lid, str) and isinstance(layouts.get(lid), dict):
+            return lid
+    return next((k for k, v in layouts.items() if isinstance(v, dict)), None)
+
+
+def push_elements(cfg: Any) -> tuple[list[dict], str | None]:
+    """-> (推送布局的元素列表, 布局 id)，元素已归一化；没有布局 -> ([], None)。侧栏 / 渲染共用。"""
+    norm = normalize_studio_config(cfg)
+    lid = push_layout_id(norm)
+    lay = norm["layouts"].get(lid) if lid else None
+    return (lay["elements"] if lay else []), lid
 
 
 def active_elements(cfg: dict) -> list[dict]:

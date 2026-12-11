@@ -570,6 +570,20 @@ class LayoutTests(unittest.TestCase):
         self.assertNotEqual(c.active_layout_id, dup)
         self.assertFalse(c.set_active_layout("nope"))
 
+    def test_push_layout_is_independent_of_active_and_survives_delete(self):
+        c = make([_el("a", 0, 0, 10, 10)])
+        self.assertEqual(c.to_config()["push_layout"], "main")
+        lid = c.new_layout("新的")
+        c.set_active_layout(lid)                              # 工坊切到别的画布：推送目标不变
+        self.assertEqual(c.to_config()["push_layout"], "main")
+        self.assertEqual(se.EditorController(c.to_config()).to_config()["push_layout"], "main")
+        c.set_active_layout("main")
+        c.set_active_layout(lid)
+        self.assertTrue(c.delete_layout("main"))               # 删掉推送中的布局：回落到剩下的第一个
+        self.assertEqual(c.to_config()["push_layout"], lid)
+        c.undo()
+        self.assertEqual(c.to_config()["push_layout"], "main")
+
     def test_apply_preset_undoable(self):
         c = make([_el("a", 0, 0, 10, 10)])
         pid = [p for p, _ in c.preset_choices() if p != "blank"][0]

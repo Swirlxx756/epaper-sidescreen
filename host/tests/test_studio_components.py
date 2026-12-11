@@ -703,6 +703,60 @@ class WeatherComponentTests(unittest.TestCase):
         self.assertIn("SHANGHAI", texts)
 
 
+class NeededSettingsTests(unittest.TestCase):
+    """侧栏「画布」页按推送布局内容显示哪些全局数据设置。"""
+
+    def _el(self, typ, **props):
+        return {"id": "e", "type": typ, "x": 0, "y": 0, "w": 50, "h": 50, "props": props}
+
+    def test_empty_and_plain_elements_need_nothing(self):
+        self.assertEqual(comp.needed_settings([]), frozenset())
+        self.assertEqual(comp.needed_settings(None), frozenset())
+        self.assertEqual(comp.needed_settings([self._el("rect"), self._el("text", text="你好 {time.clock}")]),
+                         frozenset())
+        self.assertEqual(comp.needed_settings([comp_el("clock_date", "full", 190, 60)]), frozenset())
+
+    def test_components(self):
+        n = comp.needed_settings
+        self.assertEqual(n([comp_el("models", "list", 188, 100)]), {"models_view", "speed_window"})
+        self.assertEqual(n([comp_el("models", "list", 188, 100, metric="share")]), frozenset())
+        self.assertEqual(n([comp_el("models", "list", 188, 100, metric="speed")]), frozenset())
+        self.assertEqual(n([comp_el("token_total", "panel", 190, 80)]), {"primary"})
+        self.assertEqual(n([comp_el("quota_list", "list", 190, 80)]), {"quota_providers"})
+        self.assertEqual(n([comp_el("activity", "heat", 190, 90)]), {"calendar"})
+
+    def test_classic_panels(self):
+        n = comp.needed_settings
+        self.assertEqual(n([self._el("classic", panel="tokens")]), {"primary"})
+        self.assertEqual(n([self._el("classic", panel="quota")]), {"quota_providers"})
+        self.assertEqual(n([self._el("classic", panel="activity")]), {"calendar"})
+        self.assertEqual(n([self._el("classic", panel="status")]), frozenset())
+        self.assertEqual(n([self._el("classic", panel="full")]), set(comp.SETTING_KEYS))
+
+    def test_field_bindings(self):
+        n = comp.needed_settings
+        self.assertEqual(n([comp_el("metric", "number", 150, 72, field="tm.primary_cost")]), {"primary"})
+        self.assertEqual(n([comp_el("metric", "number", 150, 72, field="cache.hit_pct")]), {"primary"})
+        self.assertEqual(n([comp_el("metric", "number", 150, 72, field="quota.Claude.5h_left")]), frozenset())
+        self.assertEqual(n([self._el("bar", field="roi.multiplier")]), {"primary"})
+        self.assertEqual(n([self._el("chart", field="tm.heat")]), {"calendar"})
+        self.assertEqual(n([self._el("text", text="{tm.primary_label} {tm.primary_full|sub}")]), {"primary"})
+        self.assertEqual(n([self._el("text", text="{{tm.primary_label}}")]), frozenset())   # 转义的花括号是字面文字
+
+    def test_union_and_garbage(self):
+        els = [comp_el("models", "list", 188, 100), comp_el("token_total", "panel", 190, 80),
+               "垃圾", None, {"type": "component", "props": "x"}]
+        self.assertEqual(comp.needed_settings(els), {"models_view", "speed_window", "primary"})
+
+    def test_all_declared_keys_are_valid(self):
+        known = set(comp.SETTING_KEYS)
+        for need in [*comp.CLASSIC_SETTINGS.values(), *comp.FIELD_SETTINGS.values()]:
+            self.assertLessEqual(set(need), known)
+        for kind, need in comp.COMPONENT_SETTINGS.items():
+            self.assertIn(kind, comp.COMPONENTS)
+            self.assertLessEqual(set(need(comp.component_default_props(kind)) if callable(need) else need), known)
+
+
 if __name__ == "__main__":
     unittest.main()
 

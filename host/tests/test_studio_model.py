@@ -339,6 +339,37 @@ class ModelsFollowMigrationTests(unittest.TestCase):
         self.assertEqual(cfg["layouts"]["main"]["elements"][0]["props"]["metric"], "speed")
 
 
+
+class PushLayoutTests(unittest.TestCase):
+    def _raw(self, **extra):
+        return {"version": sm.STUDIO_VERSION, "active": "b",
+                "layouts": {"a": {"name": "A", "elements": []}, "b": {"name": "B", "elements": []}}, **extra}
+
+    def test_missing_falls_back_to_active(self):
+        self.assertEqual(sm.normalize_studio_config(self._raw())["push_layout"], "b")
+        self.assertEqual(sm.push_layout_id(self._raw()), "b")
+
+    def test_valid_is_kept_and_decoupled_from_active(self):
+        cfg = sm.normalize_studio_config(self._raw(push_layout="a"))
+        self.assertEqual((cfg["push_layout"], cfg["active"]), ("a", "b"))
+        self.assertEqual(sm.normalize_studio_config(cfg)["push_layout"], "a")
+
+    def test_invalid_falls_back(self):
+        self.assertEqual(sm.normalize_studio_config(self._raw(push_layout="gone"))["push_layout"], "b")
+        self.assertEqual(sm.normalize_studio_config(self._raw(push_layout=3))["push_layout"], "b")
+        self.assertEqual(sm.push_layout_id({"push_layout": "x", "layouts": {"z": {"elements": []}}}), "z")
+        self.assertIsNone(sm.push_layout_id({"layouts": {}}))
+        self.assertIsNone(sm.push_layout_id(None))
+
+    def test_push_elements(self):
+        raw = self._raw(push_layout="a")
+        raw["layouts"]["a"]["elements"] = [{"id": "t1", "type": "text", "x": 0, "y": 0, "w": 40, "h": 20,
+                                            "props": {"text": "hi"}}]
+        els, lid = sm.push_elements(raw)
+        self.assertEqual(lid, "a")
+        self.assertEqual([e["id"] for e in els], ["t1"])
+        self.assertEqual(sm.push_elements(None)[1], sm.normalize_studio_config(None)["push_layout"])
+
 if __name__ == "__main__":
     unittest.main()
 

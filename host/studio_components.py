@@ -1880,3 +1880,93 @@ def expand_component(el: dict, ctx: dict) -> list[dict]:
     b = _B(el, ctx if isinstance(ctx, dict) else {})
     _IMPL[kind](b, props, b.ctx)
     return b.out
+
+
+# ===========================================================================
+# 全局数据设置映射（侧栏「画布」页按所选画布的内容显示哪些设置行）
+# ===========================================================================
+# 设置键 = 仪表页 / 侧栏共用的 v2.* 选项：primary 主显示、models_view 模型面板、speed_window 速率窗口、
+# quota_providers 额度厂商、calendar 活动显示为日历。以后新组件 / 新字段在这里声明自己用到哪些即可，UI 不用改。
+SETTING_KEYS: tuple[str, ...] = ("primary", "models_view", "speed_window", "quota_providers", "calendar")
+
+
+def _models_settings(p: dict) -> frozenset[str]:
+    # metric 缺省 / "follow" 才跟随全局；写死 share / speed 的用组件自己的窗口，不需要全局项
+    return frozenset({"models_view", "speed_window"}) if (p.get("metric") or "follow") == "follow" else frozenset()
+
+
+# 组件 kind -> 设置键集合，或 (props -> 集合) 的函数
+COMPONENT_SETTINGS: dict[str, Any] = {
+    "models": _models_settings,
+    "token_total": frozenset({"primary"}),
+    "quota_list": frozenset({"quota_providers"}),
+    "activity": frozenset({"calendar"}),
+}
+
+# 经典面板 panel -> 设置键集合
+CLASSIC_SETTINGS: dict[str, frozenset[str]] = {
+    "tokens": frozenset({"primary"}),
+    "quota": frozenset({"quota_providers"}),
+    "activity": frozenset({"calendar"}),
+    "models": frozenset({"models_view", "speed_window"}),
+    "full": frozenset({"primary", "calendar", "quota_providers", "models_view", "speed_window"}),
+}
+
+# 数据字段（精确 id 或以 "." 结尾的前缀）-> 设置键集合；字段出现在 text 模板 {field|修饰}、
+# bar/ring/chart 的 field / field2、metric 组件的 field 里都算
+FIELD_SETTINGS: dict[str, frozenset[str]] = {
+    "tm.primary_full": frozenset({"primary"}),
+    "tm.primary_cost": frozenset({"primary"}),
+    "tm.primary_label": frozenset({"primary"}),
+    "tm.today_full": frozenset({"primary"}),
+    "tm.total_short": frozenset({"primary"}),
+    "tm.alt_short": frozenset({"primary"}),
+    "tm.alt_label": frozenset({"primary"}),
+    "cache.": frozenset({"primary"}),
+    "roi.multiplier": frozenset({"primary"}),
+    "tm.heat": frozenset({"calendar"}),
+}
+
+_TPL_FIELD_RE = re.compile(r"\{([^{}|]+)(?:\|[^{}]*)?\}")
+
+
+def field_settings(fid: Any) -> frozenset[str]:
+    """单个数据字段 id 需要的全局设置键。"""
+    if not isinstance(fid, str) or not fid:
+        return frozenset()
+    out: set[str] = set()
+    for key, need in FIELD_SETTINGS.items():
+        if fid == key or (key.endswith(".") and fid.startswith(key)):
+            out |= need
+    return frozenset(out)
+
+
+def element_settings(el: Any) -> frozenset[str]:
+    """一个（未展开的）元素需要的全局设置键：component 看 kind，classic 看 panel，其余看绑定的字段。"""
+    if not isinstance(el, dict):
+        return frozenset()
+    props = el.get("props") if isinstance(el.get("props"), dict) else {}
+    typ = el.get("type")
+    out: set[str] = set()
+    if typ == "component":
+        need = COMPONENT_SETTINGS.get(props.get("kind"))
+        if callable(need):
+            need = need(props)
+        out |= set(need or ())
+    elif typ == "classic":
+        out |= CLASSIC_SETTINGS.get(props.get("panel"), frozenset())
+    for key in ("field", "field2"):
+        out |= field_settings(props.get(key))
+    tpl = props.get("text")
+    if typ == "text" and isinstance(tpl, str):
+        for m in _TPL_FIELD_RE.finditer(tpl.replace("{{", "").replace("}}", "")):
+            out |= field_settings(m.group(1).strip())
+    return frozenset(out)
+
+
+def needed_settings(elements: Any) -> frozenset[str]:
+    """推送布局的元素列表 -> 需要显示的全局设置键集合（SETTING_KEYS 的子集）。"""
+    out: set[str] = set()
+    for el in elements if isinstance(elements, (list, tuple)) else ():
+        out |= element_settings(el)
+    return frozenset(k for k in out if k in SETTING_KEYS)

@@ -79,6 +79,7 @@ class HostSession:
         self.user_stop = False
         self.conn_error = False
         self.img_mode_probe: bool | None = None
+        self.studio_editing: frozenset = frozenset()   # 画布工坊正在编辑的布局 id（新 worker 起来后补发）
         self.searching = False
         self.found: list[dict] = []
         self.page: str = self.opts.get("page") if self.opts.get("page") in todo_page.PAGE_KEYS else "auto"
@@ -131,6 +132,8 @@ class HostSession:
             self.set_status("error", f"连接失败：{type(exc).__name__}: {exc}")
             return False
         self.worker = worker
+        if self.studio_editing and hasattr(worker, "request_studio_editing"):
+            worker.request_studio_editing(self.studio_editing)
         worker.start()
         self.set_status("connecting", "连接中…")
         return True
@@ -177,6 +180,12 @@ class HostSession:
     def request_studio(self, **values) -> None:
         if self.worker is not None and hasattr(self.worker, "request_studio"):
             self.worker.request_studio(**values)
+
+    def request_studio_editing(self, layout_ids) -> None:
+        """工坊正在编辑的布局变了：正在编辑推送布局时 worker 暂停后台自动重推。"""
+        self.studio_editing = frozenset(layout_ids or ())
+        if self.worker is not None and hasattr(self.worker, "request_studio_editing"):
+            self.worker.request_studio_editing(self.studio_editing)
 
     def request_ota(self, image, token: str) -> None:
         if self.worker is not None:

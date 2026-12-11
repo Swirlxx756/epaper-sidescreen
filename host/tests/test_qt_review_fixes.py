@@ -159,7 +159,7 @@ class HighSeverityRegressionTests(QtCase):
 
     def test_h3_studio_callbacks_after_page_destroyed_are_ignored(self):
         page = _studio_page(self)
-        preview_token, push_token = page._preview_token, page._push_token
+        preview_token = page._preview_token
         gen = page._life.token()
         page.deleteLater()
         _flush_deferred(self.app)
@@ -167,7 +167,6 @@ class HighSeverityRegressionTests(QtCase):
         with redirect_stderr(io.StringIO()):
             page._on_render(({"preview": None, "status_text": "x"}, None), preview_token, gen)
             page._on_render_error("boom", preview_token, gen)
-            page._on_push_render(({"status_text": "x"}, None), push_token, gen, False, 0)
         self.assertEqual(page._life.token(), gen)
 
     def test_h3_popout_close_during_render_does_not_touch_deleted_page(self):
@@ -185,15 +184,14 @@ class HighSeverityRegressionTests(QtCase):
             self.app.processEvents()
         self.assertNotIn("already deleted", err.getvalue())
 
-    def test_h1_studio_toolbar_push_goes_through_push_page(self):
-        """点击工坊工具栏「推送」→ 真实 StudioPage 渲染 → worker 收到 studio 命令。"""
+    def test_h1_sidebar_push_renders_push_layout_and_sends(self):
+        """侧栏「推送」（画布页）→ 控制器按 push_layout 后台渲染 → worker 收到 studio 命令。"""
         win, ctl, path, _ = self.make_window()
         worker = _connected(win, ctl)
-        page = _open_studio(self, win)
-        _wait(self, lambda: page.canvas._image is not None or not ctl.pool.activeThreadCount())
-        page.push_btn.click()
+        win._page = win._view_page = "studio"
+        win.push_page(False)
         self.assertTrue(_wait(self, lambda: any(c[0] == "studio" for c in worker.commands)),
-                        "工坊推送按钮没有发出 studio 命令")
+                        "侧栏推送没有发出 studio 命令")
         self.assertTrue(win._todo_busy)
         win._on_cmd("studio", {"ok": True})
         self.assertFalse(win._todo_busy)
@@ -207,52 +205,120 @@ class HighSeverityRegressionTests(QtCase):
         self.assertFalse(_wait(self, lambda: any(c[0] == "studio" for c in worker.commands), 0.3))
         self.assertFalse(win._todo_busy)
 
-    def test_h1_popout_push_goes_through_push_page(self):
+    def test_h1_popout_has_no_push_entry(self):
         win, ctl, path, _ = self.make_window()
-        worker = _connected(win, ctl)
         page = _open_studio(self, win)
         page._open_popout()
         self.app.processEvents()
         pop = win._studio_popout
         self.assertIsNotNone(pop)
-        pop.page.push_btn.click()
-        self.assertTrue(_wait(self, lambda: any(c[0] == "studio" for c in worker.commands)),
-                        "独立工作台推送按钮没有发出 studio 命令")
+        self.assertFalse(hasattr(pop.page, "push_btn"))
         pop.close()
-
-    def test_h4_preview_render_does_not_drop_push_result(self):
-        page = _studio_page(self)
-        got = []
-        page.push_ready.connect(lambda res, refresh: got.append((res, refresh)))
-        push_before = page._push_token
-        page.render_for_push(False)
-        self.assertEqual(page._push_token, push_before + 1)
-        preview_before = page._preview_token
-        page.request_render()
-        self.assertEqual(page._preview_token, preview_before + 1)
-        self.assertEqual(page._push_token, push_before + 1, "预览渲染不能改推送代次")
-        page._on_push_render(({"status_text": "x", "fits_32k": True, "payload": b"x"},
-                              None), page._push_token, page._life.token(), False, 0)
-        self.assertEqual(len(got), 1)
 
 
 @unittest.skipUnless(HAS_QT, "PySide6 未安装")
 class MediumRegressionTests(QtCase):
-    def test_m1_component_edit_blocks_push_without_busy(self):
+    def test_m1_component_edit_does_not_block_push(self):
+        """推送读的是已存的推送布局，工坊里编辑组件不影响侧栏推送。"""
         win, ctl, path, _ = self.make_window()
         _connected(win, ctl)
         page = _open_studio(self, win)
         page.edit_component(None)
         win._page = win._view_page = "studio"
         self.app.processEvents()
-        self.assertFalse(win.push_btn.isEnabled())
-        win.push_page(False)
-        self.assertFalse(win._todo_busy)
-        self.assertIn("编辑组件", win.page_status.text())
+        self.assertTrue(win.push_btn.isEnabled())
+        self.assertTrue(win.push_now_btn.isEnabled())
         page.controller.end_component_edit(False)
         page._sync_edit_mode()
+
+    def test_sidebar_push_layout_dropdown_and_push_now(self):
+        import studio_model
+        from test_qt_feature_parity import FakeWorker  # noqa: F401
+        win, ctl, path, _ = self.make_window()
+        worker = _connected(win, ctl)
+        box = win.studio_settings.push_box
+        cfg = win._studio_cfg_norm()
+        self.assertEqual(box.currentData(), studio_model.push_layout_id(cfg))
+        win._ctl.set_studio_cfg({**cfg, "layouts": {**cfg["layouts"], "second": {"name": "第二", "elements": []}}})
+        win._sync_push_layout_box()
+        self.assertEqual(box.count(), 2)
+        before_active = ctl.session.studio_cfg["active"]
+        box.setCurrentIndex(box.findData("second"))
+        self.assertEqual(ctl.session.studio_cfg["push_layout"], "second")
+        self.assertEqual(ctl.session.studio_cfg["active"], before_active)     # 工坊编辑的布局不变
+        self.assertEqual(win._studio_subtitle(), "第二")
+        # 立即推送 = 推送 + refresh_now
+        import todo_page
+        win._page = win._view_page = "weather"
+        worker.commands.clear()
+        win._sync_page_ui()
+        self.assertTrue(win.push_now_btn.isEnabled())
+        win.push_now_btn.click()
+        self.assertIn(todo_page.refresh_now_msg(), worker.commands[-1][1])
+
+    def test_sidebar_canvas_data_rows_follow_push_layout(self):
+        """侧栏画布页的数据设置：只显示推送画布用到的行，没有就整块隐藏；两页共用同一份值。"""
+        import studio_components as comp
+        win, ctl, path, _ = self.make_window()
+        _connected(win, ctl)
+        ss, ds = win.studio_settings, win.studio_data_settings
+
+        def el(i, kind, **extra):
+            props = comp.component_default_props(kind)
+            props.update(extra)
+            return {"id": i, "type": "component", "x": 0, "y": 0, "w": 190, "h": 90, "props": props}
+
+        cfg = win._studio_cfg_norm()
+        layouts = {"plain": {"name": "纯时间", "elements": [el("a", "clock_date")]},
+                   "usage": {"name": "用量", "elements": [el("b", "models"), el("c", "token_total")]},
+                   "quota": {"name": "额度", "elements": [el("d", "quota_list")]}}
+        win._ctl.set_studio_cfg({**cfg, "layouts": layouts, "active": "plain", "push_layout": "plain"})
+        win._sync_push_layout_box()
+        self.assertTrue(ss.data_body.isHidden())
+
+        ss.push_box.setCurrentIndex(ss.push_box.findData("usage"))
         self.app.processEvents()
-        self.assertTrue(win.push_btn.isEnabled())
+        self.assertFalse(ss.data_body.isHidden())
+        self.assertFalse(ds._rows["primary"][0].isHidden())
+        self.assertFalse(ds._rows["models_view"][0].isHidden())
+        self.assertFalse(ds._rows["speed_window"][0].isHidden())
+        self.assertTrue(ds.calendar.isHidden())
+        self.assertTrue(ds.quota_list.isHidden())
+
+        ss.push_box.setCurrentIndex(ss.push_box.findData("quota"))
+        self.app.processEvents()
+        self.assertFalse(ds.quota_list.isHidden())
+        self.assertTrue(ds._rows["primary"][0].isHidden())
+        self.assertTrue(ds._rows["models_view"][0].isHidden())
+
+        # 两页共用一份值：侧栏画布页改了，仪表页的控件跟着变（反之亦然）
+        ss.push_box.setCurrentIndex(ss.push_box.findData("usage"))
+        ds._primary_buttons["total"].setChecked(True)
+        self.assertEqual(ctl.opts.get("primary"), "total")
+        self.assertTrue(win.dash_settings._primary_buttons["total"].isChecked())
+        win.dash_settings._primary_buttons["today"].setChecked(True)
+        self.assertTrue(ds._primary_buttons["today"].isChecked())
+
+    def test_sidebar_push_layout_switch_keeps_pending_studio_edit(self):
+        """侧栏切「推送的画布」时，工坊里 350ms 内还没落盘的改动不能被旧配置回写丢掉。"""
+        import studio_model
+        win, ctl, path, _ = self.make_window()
+        _connected(win, ctl)
+        page = _open_studio(self, win)
+        self.app.processEvents()
+        lid = page.controller.new_layout("第二")
+        page._save_timer.stop()
+        page._emit_config()
+        self.app.processEvents()
+        self.assertEqual(studio_model.push_layout_id(ctl.session.studio_cfg), "main")
+        e = page.controller.add_element("text", props={"text": "还没存盘"})
+        page._schedule_save()
+        self.assertTrue(page._save_timer.isActive())
+        win._on_push_layout_chosen(lid)
+        self.app.processEvents()
+        self.assertEqual(studio_model.push_layout_id(ctl.session.studio_cfg), lid)
+        kept = [x["id"] for x in ctl.session.studio_cfg["layouts"]["main"]["elements"]]
+        self.assertIn(e["id"], kept, "切推送目标前要先落盘工坊的改动")
 
     def test_m2_catalog_result_after_settings_deleted_is_ignored(self):
         from qt.settings import DashSettings
@@ -409,10 +475,6 @@ class MediumRegressionTests(QtCase):
                 mock.patch.object(StudioPage, "request_card_preview", lambda self, c, w: None):
             win.open_studio_popout()
             pop = win._studio_popout
-            self.assertFalse(pop.page.push_btn.isEnabled(), "打开独立工作台时就应按连接状态禁用推送")
-            _connected(win, ctl)
-            win._sync_page_ui()
-            self.assertTrue(pop.page.push_btn.isEnabled())
             pop.page.controller.set_ui_prefs(right_w=333)
             pop.page._save_timer.start()
         pop.close()
@@ -423,12 +485,12 @@ class MediumRegressionTests(QtCase):
 
     def test_m8_shortcuts_do_not_accumulate(self):
         win, ctl, path, _ = self.make_window()
-        self.assertEqual(len(win.findChildren(QShortcut)), 7)
+        self.assertEqual(len(win.findChildren(QShortcut)), 8)
         win._discard_ui()
         _flush_deferred(self.app)
         win.build_ui()
         self.app.processEvents()
-        self.assertEqual(len(win.findChildren(QShortcut)), 7)
+        self.assertEqual(len(win.findChildren(QShortcut)), 8)
 
     def test_m9_left_panel_is_released_when_detached(self):
         from qt.studio import StudioPage
@@ -751,12 +813,12 @@ class LowSeverityRegressionTests(QtCase):
         win.on_board_connected("192.168.1.5", 1883)
         self.assertEqual(win._session.cfg["wifi_addr"], "192.168.1.5:1883")
 
-    def test_l10_selecting_studio_preview_loads_and_renders(self):
+    def test_l10_selecting_studio_preview_renders_push_layout(self):
         from qt.studio import StudioPage
         win, ctl, path, _ = self.make_window()
         with mock.patch.object(StudioPage, "request_card_preview", lambda self, c, w: None):
             win._on_page_tile("studio")
-        self.assertIsNotNone(win._studio_page)
+        self.assertIsNone(win._studio_page)          # 预览渲染推送布局，不需要加载工坊
         self.assertTrue(win._studio_render_pending or win._studio_image is not None)
 
     def test_l11_sidebar_has_only_outer_scroll(self):

@@ -115,7 +115,7 @@ class TrayLifecycleTests(QtCase):
         menu = win._tray_menu
         self.assertIsInstance(menu, QMenu)
         texts = [a.text() for a in menu.actions() if not a.isSeparator()]
-        self.assertEqual(texts, ["显示窗口", "退出"])
+        self.assertEqual(texts, ["显示窗口", "立即推送当前页", "退出"])
         self._stub_background(win)
         menu.actions()[0].trigger()
         self.app.processEvents()
@@ -241,10 +241,10 @@ class TrayLifecycleTests(QtCase):
         # 侧栏块与页面块都重新建立
         self.assertEqual([t.title for t in win._tiles.tiles.values()],
                          ["自动", "仪表盘", "天气", "待办", "画布", "通用", "日志"])
-        # 快捷键不随重建累积（旧对象禁用并 deleteLater，活动快捷键仍只有 7 个）
+        # 快捷键不随重建累积（旧对象禁用并 deleteLater，活动快捷键仍只有 8 个）
         from PySide6.QtGui import QShortcut
         active = [s for s in win.findChildren(QShortcut) if s.isEnabled()]
-        self.assertEqual(len(active), 7)
+        self.assertEqual(len(active), 8)
 
     def test_lost_push_result_clears_busy_on_release(self):
         win, ctl, path, _ = self._window(start_hidden=False, release=0)

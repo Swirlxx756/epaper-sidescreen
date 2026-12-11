@@ -172,26 +172,21 @@ class StudioSidebarOrderTests(StudioCase):
 
 @unittest.skipUnless(HAS_QT, "PySide6 未安装")
 class StudioPushGroupTests(StudioCase):
-    """推送一组在画布底部状态栏；编辑组件时禁用推送。"""
+    """刷新 / 更多在画布底部状态栏；工坊没有推送入口。"""
 
     def test_push_group_lives_in_status_bar(self):
         page, _ = self.make_studio()
-        for name in ("refresh_btn", "push_btn", "more_btn"):
+        for name in ("refresh_btn", "more_btn"):
             w = getattr(page, name)
             self.assertTrue(_is_inside(w, page.status_bar), name)
             self.assertFalse(_is_inside(w, page.sidebar), name)
-        got = []
-        page.push_requested.connect(got.append)
-        page.push_btn.click()
-        self.app.processEvents()
-        self.assertEqual(got, [False])
 
-    def test_push_disabled_in_component_edit(self):
+    def test_studio_has_no_push_entry(self):
+        """工坊只负责设计：没有推送按钮 / 信号，推送只在侧栏「画布」页。"""
         page, _ = self.make_studio()
-        self.assertTrue(page.push_btn.isEnabled())
-        page.edit_component(None)
-        self.app.processEvents()
-        self.assertFalse(page.push_btn.isEnabled())
+        self.assertFalse(hasattr(page, "push_btn"))
+        self.assertFalse(hasattr(page, "push_requested"))
+        self.assertFalse(hasattr(page, "render_for_push"))
 
 
 @unittest.skipUnless(HAS_QT, "PySide6 未安装")
@@ -400,7 +395,7 @@ class StudioMainRailTests(unittest.TestCase):
         from qt.main import MainWindow
         rail = MainWindow._STUDIO_RAIL
         self.assertEqual([item[0] for item in rail],
-                         ["undo", "redo", "layout", "library", "push"])
+                         ["undo", "redo", "layout", "library"])
         self.assertEqual(dict((item[0], item[2]) for item in rail)["library"], "组件")
 
 

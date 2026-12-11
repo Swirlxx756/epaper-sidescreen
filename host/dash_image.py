@@ -49,7 +49,7 @@ def fw_supports_image_mode(ver) -> bool:
 
 
 def image_source(page: str, fw_version=None) -> str | None:
-    """当前页需要上位机后台推整图时，整图的来源："studio"（画布当前布局）/ "dash"（仪表盘整图）；不需要 = None。
+    """当前页需要上位机后台推整图时，整图的来源："studio"（画布推送布局）/ "dash"（仪表盘整图）；不需要 = None。
     画布页任何固件都推画布图；自动 / 仪表盘只有固件 >= 1.9.0 才由电脑渲染（旧固件让固件自己画）。"""
     if page == "studio":
         return "studio"
@@ -125,7 +125,12 @@ def settings_key(source: str, studio_cfg, dash_layout, live_opts: dict | None) -
     live = live_opts or {}
     parts: dict[str, Any] = {"source": source, **{k: live.get(k) for k in LIVE_OPT_KEYS}}
     if source == "studio":
-        parts["studio"] = studio_cfg
+        # 只看推送布局的内容：工坊里改别的画布不该触发重推
+        import studio_model
+        lid = studio_model.push_layout_id(studio_cfg)
+        layouts = studio_cfg.get("layouts") if isinstance(studio_cfg, dict) else None
+        parts["layout"] = lid
+        parts["layout_body"] = layouts.get(lid) if isinstance(layouts, dict) and lid else None
     else:
         lid = clean_layout_id(dash_layout)
         parts["layout"] = lid
@@ -139,14 +144,13 @@ def settings_key(source: str, studio_cfg, dash_layout, live_opts: dict | None) -
 def render_image(cfg: dict, source: str, *, last_msgs: dict | None = None, now: datetime | None = None,
                  live_opts: dict | None = None, wx_opts: dict | None = None, studio_cfg: dict | None = None,
                  dash_layout=None, allow_network_weather: bool = False) -> Rendered:
-    """渲染整图。source = "studio"（画布当前布局）或 "dash"（dash_layout 指定的布局，None = 内置经典）。
+    """渲染整图。source = "studio"（画布的推送布局 v2.studio.push_layout）或 "dash"（dash_layout 指定的布局，None = 内置经典）。
     渲染失败 / 压缩后超过 32KB 抛异常（ValueError）；内置经典但渲染器不在抛 RenderUnavailable。"""
     import studio_canvas
     import studio_model
     import studio_render
     if source == "studio":
-        norm = studio_model.normalize_studio_config(studio_cfg)
-        elements, layout = studio_model.active_elements(norm), norm.get("active")
+        elements, layout = studio_model.push_elements(studio_cfg)      # 推送布局，与工坊正在编辑的无关
     else:
         elements, layout = layout_elements(studio_cfg, dash_layout)
         if any(isinstance(e, dict) and e.get("type") == "classic" for e in elements):

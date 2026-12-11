@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """托盘图标、开机自启、单实例互斥量与窗口释放配置（无界面依赖）。
 
-原 gui_tray.py 里与 Tk 无关的部分；托盘实现已随 Tk 界面删除，Qt 用 QSystemTrayIcon。
+托盘图标本身由 Qt 的 QSystemTrayIcon 实现（见 qt/main.py），这里只放与界面库无关的部分。
 """
 from __future__ import annotations
 

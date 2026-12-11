@@ -80,7 +80,7 @@ class RailModeTests(parity.QtCase):
         self.assertEqual(keys, win._detail_visible_ids())
         self.assertTrue(keys)
         win._on_data_tab("studio")
-        self.assertEqual(win.sidebar.rail_keys(), ["undo", "redo", "layout", "library", "push"])
+        self.assertEqual(win.sidebar.rail_keys(), ["undo", "redo", "layout", "library"])
         win._on_data_tab("preview")
         self.assertEqual(win.sidebar.rail_keys(), ["auto", "dash", "weather", "todo", "studio"])
 
@@ -119,13 +119,10 @@ class RailModeTests(parity.QtCase):
         calls = []
         page._undo = lambda: calls.append("undo")
         page._redo = lambda: calls.append("redo")
-        pushes = []
-        page.push_requested.connect(lambda r: pushes.append(r))
         win._toggle_sidebar(True)
-        for k in ("undo", "redo", "push"):
+        for k in ("undo", "redo"):
             win.sidebar.rail_clicked.emit(k)
         self.assertEqual(calls, ["undo", "redo"])
-        self.assertEqual(pushes, [False])
         self.assertTrue(win.sidebar.collapsed)
         win.sidebar.rail_clicked.emit("library")
         self.assertFalse(win.sidebar.collapsed)
