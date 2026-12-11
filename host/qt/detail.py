@@ -28,7 +28,10 @@ class _Card:
 
 
 class DetailBody(QWidget):
-    """滚动内容：卡片按当前宽度排版，每张卡缓存成 QPixmap，滚动只贴图。"""
+    """滚动内容：卡片按当前宽度排版，每张卡缓存成 QPixmap，滚动只贴图。
+    卡片宽度封顶 MAX_CARD_W（逻辑 px），窗口更宽时在滚动区里水平居中。"""
+
+    MAX_CARD_W = 880
 
     visible_section_changed = Signal(object)
     trend_changed = Signal(dict)
@@ -54,6 +57,7 @@ class DetailBody(QWidget):
         self._width = 0
         self._margin = self._S(16)
         self._gap = self._S(16)
+        self._ox = self._margin          # 卡片左边 x（居中后可能大于 margin）
         self._hover: tuple[str, int] | None = None
         self._pointer: QPoint | None = None
         self._visible: str | None = None
@@ -156,10 +160,15 @@ class DetailBody(QWidget):
             expanded=self.expanded.get(sid), trend=dict(self.trend), solo=self.solo.get(stack),
             page=self.ledger_page, multi_device=multi)
 
-    def _width_for_card(self) -> int:
+    def _viewport_width(self) -> int:
         area = self._area()
-        vpw = area.viewport().width() if area is not None else self.width()
-        return max(self._S(320), vpw - 2 * self._margin)
+        return area.viewport().width() if area is not None else self.width()
+
+    def _card_width_for(self, vpw: int) -> int:
+        return max(self._S(320), min(self._S(self.MAX_CARD_W), vpw - 2 * self._margin))
+
+    def _width_for_card(self) -> int:
+        return self._card_width_for(self._viewport_width())
 
     def _relayout(self) -> None:
         width = self._width_for_card()
@@ -186,7 +195,9 @@ class DetailBody(QWidget):
         content_h = (y - self._gap + self._margin) if ids else 2 * self._margin
         self.setMinimumHeight(content_h)
         self.setMaximumHeight(content_h)
-        self.resize(max(1, width + 2 * self._margin), max(1, content_h))
+        vpw = self._viewport_width()
+        self._ox = self._margin + max(0, (vpw - 2 * self._margin - width) // 2)
+        self.resize(max(1, width + 2 * self._margin, vpw), max(1, content_h))
         self.update()
         self._check_visible()
 
@@ -275,7 +286,7 @@ class DetailBody(QWidget):
             if card.y > event.rect().bottom() + 200 or card.y + card.h < event.rect().top() - 200:
                 continue
             pm = self._ensure_pixmap(card)
-            p.drawPixmap(QPointF(self._margin, card.y), pm)
+            p.drawPixmap(QPointF(self._ox, card.y), pm)
             if self._hover is not None and self._hover[0] == sid:
                 self._paint_hover(p, card, self._hover[1])
         p.end()
@@ -286,7 +297,7 @@ class DetailBody(QWidget):
         h = card.ops.hits[idx]
         if not h.action:
             return
-        ox, oy = self._margin + self._S(16), card.y
+        ox, oy = self._ox + self._S(16), card.y
         p.setPen(Qt.PenStyle.NoPen)
         c = QColor(self._pal["hover"])
         c.setAlpha(150)
@@ -299,7 +310,7 @@ class DetailBody(QWidget):
         for sid in self._ids:
             card = self.cards[sid]
             if card.y <= y < card.y + card.h:
-                lx = pos.x() - self._margin - self._S(16)
+                lx = pos.x() - self._ox - self._S(16)
                 ly = y - card.y
                 for i in range(len(card.ops.hits) - 1, -1, -1):
                     h = card.ops.hits[i]
@@ -380,9 +391,14 @@ class DetailBody(QWidget):
         # 宽度变了才重排（高度变化由 setMinimumHeight 引起）
         area = self._area()
         if area is not None:
-            want = max(self._S(320), area.viewport().width() - 2 * self._margin)
+            vpw = area.viewport().width()
+            want = self._card_width_for(vpw)
+            ox = self._margin + max(0, (vpw - 2 * self._margin - want) // 2)
             if abs(want - self._width) > 1:
                 self._relayout_timer.start()
+            elif ox != self._ox:                # 宽度封顶后只需重新居中
+                self._ox = ox
+                self.update()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -406,7 +422,7 @@ class DetailNavTile(QWidget):
         self.setFixedHeight(self.HEIGHT)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setToolTip(title)
 
@@ -437,8 +453,8 @@ class DetailNavTile(QWidget):
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.title)
         if self.hasFocus():
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(self._theme.ink), 2))
-            p.drawRect(QRectF(1, 2, self.width() - 2, self.height() - 4))
+            p.setPen(QPen(QColor(self._theme.line_strong), 1))
+            p.drawRect(QRectF(0.5, 1.5, self.width() - 1, self.height() - 3))
         p.end()
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802

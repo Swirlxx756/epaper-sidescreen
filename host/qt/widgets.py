@@ -351,7 +351,7 @@ class SegmentedTabs(QWidget):
         self._pad_y = 4 if compact else 5
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         if on_select is not None:
             self.changed.connect(on_select)
@@ -411,8 +411,8 @@ class SegmentedTabs(QWidget):
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
         if self.hasFocus():
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(QColor(self._theme.ink), 2))
-            p.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 6, 6)
+            p.setPen(QPen(QColor(self._theme.line_strong), 1))
+            p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 6, 6)
         p.end()
 
     def focusInEvent(self, event) -> None:  # noqa: N802

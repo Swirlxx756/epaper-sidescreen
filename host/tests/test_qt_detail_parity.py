@@ -86,6 +86,26 @@ class DetailPageTests(QtCase):
         self.assertEqual(seen, ["7d"])
         self.assertEqual(page.period_tabs.active, "7d")
 
+    def test_card_width_capped_and_centered(self):
+        page, _ = self._page()
+        page.resize(1700, 900)
+        self.app.processEvents()
+        body = page.body
+        body._relayout()
+        self.app.processEvents()
+        cap = body._S(body.MAX_CARD_W)
+        self.assertLessEqual(body._width, cap)
+        vpw = page.scroll.viewport().width()
+        self.assertGreater(body._ox, body._margin)
+        self.assertLessEqual(abs((body._ox - 0) - (vpw - body._ox - body._width)), 2)   # 左右留白相等
+        # 命中坐标跟着居中偏移
+        card = body.cards["models"]
+        h = next(h for h in card.ops.hits if h.action and h.action[0] == "expand")
+        pos = QPoint(int(body._ox + body._S(16) + h.x0 + 2), int(card.y + (h.y0 + h.y1) / 2))
+        got = body._hit_test(pos)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[2].action, h.action)
+
     def test_seven_sections_and_cards(self):
         import detail_layout
         page, data = self._page()

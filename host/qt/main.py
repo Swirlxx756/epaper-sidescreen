@@ -96,6 +96,18 @@ class _LogHandler(logging.Handler):
             self.queue.put_nowait(item)
 
 
+class _AutoHideLabel(QLabel):
+    """没有文字时自动隐藏的标签。"""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(text, parent)
+        self.setVisible(bool(text))
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        super().setText(text or "")
+        self.setVisible(bool(text))
+
+
 class MainWindow(QMainWindow):
     def __init__(self, controller: AppController, theme: Theme, *, start_hidden: bool = False,
                  autostart=None, auto_connect: bool = True, parent=None) -> None:
@@ -700,7 +712,7 @@ class MainWindow(QMainWindow):
         hl.addWidget(self.push_btn)
         panel.vbox.addWidget(head)
 
-        self.page_status = QLabel("", panel.body)
+        self.page_status = _AutoHideLabel("", panel.body)   # 空文字时不占位，避免「页面」下面一段空白
         self.page_status.setObjectName("Muted")
         self.page_status.setWordWrap(True)
         self.page_status.setFont(theme.font(theme.base_pt - 0.5))

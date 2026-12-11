@@ -371,5 +371,147 @@ class TrendTests(unittest.TestCase):
             self.assertIn(s.label, " ".join(ops.texts()))
 
 
+def _rects(ops: dv.Ops) -> list[tuple]:
+    return [c for kind, c, _o in ops.items if kind == "rect"]
+
+
+def _max_x(ops: dv.Ops, skip_title: bool = True) -> float:
+    """所有文字 / 矩形的最右 x（e 锚点文字按 x 本身，w 锚点按 x + 宽）。"""
+    xs = []
+    for i, (kind, c, o) in enumerate(ops.items):
+        if skip_title and c[1] < 45:             # 标题行（部分数据 / 剩余 / 趋势控件）不算
+            continue
+        if kind == "rect":
+            xs.append(c[2])
+        elif kind == "text":
+            x = c[0] + (fake_measure(o["text"], o["font"]) if o.get("anchor", "w") == "w" else 0)
+            xs.append(x)
+    return max(xs)
+
+
+class CompactWidthTests(unittest.TestCase):
+    """卡片再宽，横条也不拉长，数值紧跟在条后。"""
+
+    W = 1300
+
+    def test_attribution_bars_short_values_close(self):
+        d = data("7d")
+        for sid in ("models", "tools"):
+            ops = dv.build_card(sid, dv.section_of(d, sid), ctx(w=self.W))
+            tracks = [r for r in _rects(ops) if r[3] - r[1] <= 6 and r[2] - r[0] > 20]
+            self.assertTrue(tracks)
+            self.assertTrue(all(r[2] - r[0] <= dv.ATTR_BAR_MAX for r in tracks), sid)
+            self.assertLess(_max_x(ops), 700, sid)
+            rows = [h for h in ops.hits if h.action and h.action[0] == "expand"]
+            self.assertTrue(all(h.x1 < 720 for h in rows))
+
+    def test_quota_track_short_value_follows(self):
+        d = data("7d")
+        ops = dv.build_card("quota", d.quota, ctx(w=self.W))
+        tracks = [r for r in _rects(ops) if r[2] - r[0] > 30]
+        self.assertTrue(all(r[2] - r[0] <= dv.QUOTA_TRACK_MAX for r in tracks))
+        self.assertLess(_max_x(ops), 700)
+
+    def test_devices_projects_sessions_compact(self):
+        d = data("7d")
+        for sid, cap in (("devices", dv.DEVICE_BAR_MAX), ("projects", dv.PROJECT_BAR_MAX)):
+            ops = dv.build_card(sid, dv.section_of(d, sid), ctx(w=self.W))
+            bars = [r for r in _rects(ops) if r[3] - r[1] <= 6 and r[2] - r[0] > 20]
+            self.assertTrue(bars, sid)
+            self.assertTrue(all(r[2] - r[0] <= cap + 0.5 for r in bars), sid)
+            self.assertLess(_max_x(ops), 800, sid)
+        ops = dv.build_card("sessions", d.sessions, ctx(w=self.W))
+        self.assertLess(_max_x(ops), 800)
+
+    def test_trend_legend_columns_fixed(self):
+        d = data("30d")
+        ops = dv.build_card("trend", d.trend, ctx(w=self.W))
+        solos = [h for h in ops.hits if h.action and h.action[0] == "solo"]
+        self.assertTrue(solos)
+        self.assertTrue(all(h.x1 - h.x0 <= dv.LEGEND_COL_W for h in solos))
+
+
+class LedgerDetailTests(unittest.TestCase):
+    def test_columns_and_drop_when_narrow(self):
+        wide = dv.ledger_columns(ctx(w=900))
+        self.assertEqual(list(wide), list(dv.LEDGER_COLUMNS))
+        narrow = dv.ledger_columns(ctx(w=520))
+        self.assertNotIn("msgs", narrow)
+        for key in ("date", "name", "tokens", "cost", "delta"):
+            self.assertIn(key, narrow)
+        self.assertLessEqual(max(x1 for _x0, x1 in narrow.values()), 520 + 0.5)
+        tiny = dv.ledger_columns(ctx(w=320))
+        self.assertNotIn("comp", tiny)
+
+    def test_row_has_weekday_messages_active_and_composition(self):
+        d = data("30d")
+        ops = dv.build_card("trend", d.trend, ctx(w=900))
+        texts = ops.texts()
+        for t in ("构成", "消息", "活跃"):
+            self.assertIn(t, texts)
+        r = d.trend.ledger[0]
+        self.assertIn(dv._weekday(r.date), texts)
+        self.assertIn(dv.active_text(r.active_ms), texts)
+        self.assertEqual(dv.active_text(0), "—")
+        self.assertEqual(dv.active_text(3 * 3600_000 + 12 * 60_000), "3h12m")
+
+    def test_expanded_day_lists_tools_and_models(self):
+        d = data("30d")
+        day = d.trend.ledger[0]
+        pt = next(p for p in d.trend.points if p.date == day.date)
+        ops = dv.build_card("trend", d.trend, ctx(w=900, expanded=day.date))
+        joined = " ".join(ops.texts())
+        self.assertIn("按工具", ops.texts())
+        if pt.models:
+            self.assertIn("按模型", ops.texts())
+            self.assertIn(pt.models[0].label, joined)
+
+
+class TrendTrimTests(unittest.TestCase):
+    def _pt(self, date, tokens):
+        return dd.TrendPoint(date=date, has_record=tokens > 0, known=True, tokens=tokens, cost=0.0,
+                             unpriced_tokens=0, messages=0, active_ms=0,
+                             clients=(dd.SeriesValue("claude", "Claude", tokens, 0.0),) if tokens else (),
+                             models=(), top_client_id="", top_client_label="")
+
+    def _days(self, n, start="2026-01-01"):
+        from datetime import date, timedelta
+        d0 = date.fromisoformat(start)
+        return [(d0 + timedelta(days=i)).isoformat() for i in range(n)]
+
+    def test_leading_empty_days_trimmed_keep_seven(self):
+        days = self._days(60)
+        pts = [self._pt(d, 100 if i >= 50 else 0) for i, d in enumerate(days)]
+        out = dv.trim_leading_points(pts)
+        self.assertEqual(out[0].date, days[50])
+        pts = [self._pt(d, 100 if i >= 57 else 0) for i, d in enumerate(days)]
+        self.assertEqual(len(dv.trim_leading_points(pts)), dv.TREND_MIN_DAYS)
+
+    def test_stray_early_days_before_long_gap_trimmed(self):
+        days = self._days(200)
+        pts = [self._pt(d, 5 if i == 0 else 10_000 if i >= 150 else 0) for i, d in enumerate(days)]
+        self.assertEqual(dv.trim_leading_points(pts)[0].date, days[150])
+        big = [self._pt(d, 100_000 if i == 0 else 10_000 if i >= 150 else 0) for i, d in enumerate(days)]
+        self.assertEqual(dv.trim_leading_points(big)[0].date, days[0])     # 早期不是零星 → 不裁
+
+    def test_all_period_chart_starts_at_data(self):
+        d = data("all")
+        if d.trend.status == "ready":
+            ops = dv.build_card("trend", d.trend, ctx(w=900))
+            self.assertGreater(ops.h, 40)
+
+
+class UnsupportedCompactTests(unittest.TestCase):
+    def test_unsupported_is_single_line(self):
+        sec = data("all").sessions
+        self.assertEqual(sec.status, "unsupported")
+        ops = dv.build_card("sessions", sec, ctx())
+        self.assertIn("该周期不提供此明细", ops.texts())
+        zero = dv.build_card("models", dataclasses.replace(data("7d").models, status="zero", rows=()), ctx())
+        self.assertLess(ops.h, zero.h)
+        self.assertLessEqual(ops.h, dv.head_height(ctx()) + 12)
+        self.assertFalse([h for h in ops.hits if h.action])
+
+
 if __name__ == "__main__":
     unittest.main()

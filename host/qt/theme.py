@@ -173,10 +173,11 @@ class Theme:
         bg, canvas, card = c.get("surface"), c.get("canvas"), c.get("raised")
         ink, ink2, ink3 = c.get("ink"), c.get("ink_2"), c.get("ink_3")
         line, hover, sel = c.get("line"), c.get("hover"), c.get("select")
+        line_strong = c.get("line_strong") or line
         sunken, on_ink = c.get("sunken"), c.get("on_ink")
         moss, ochre, verm = c.get("moss"), c.get("ochre"), c.get("vermilion")
         check = self.check_mark_path()
-        check_rule = f'image: url("{check}"); width: 15px; height: 15px;' if check else ""
+        check_rule = f'image: url("{check}");' if check else ""
         return f"""
         QWidget {{ color: {ink}; font-size: {self.base_pt:.1f}pt; }}
         QMainWindow, QDialog {{ background: {bg}; }}
@@ -197,7 +198,7 @@ class Theme:
         }}
         QPushButton:hover {{ background: {hover}; }}
         QPushButton:pressed {{ background: {sel}; }}
-        QPushButton:focus {{ border: 2px solid {ink}; padding: 4px 11px; }}
+        QPushButton:focus {{ border-color: {line_strong}; }}
         QPushButton:disabled {{ color: {ink3}; border-color: {line}; background: {sunken}; }}
         QPushButton#Primary {{
             background: {ink}; color: {on_ink}; border: 1px solid {ink}; font-weight: 600;
@@ -207,7 +208,7 @@ class Theme:
         QPushButton#Ghost {{
             background: transparent; border: none; padding: 4px 8px; color: {ink2};
         }}
-        QPushButton#Ghost:hover {{ background: {hover}; color: {ink}; }}
+        QPushButton#Ghost:hover, QPushButton#Ghost:focus {{ background: {hover}; color: {ink}; }}
         QPushButton#Danger {{ color: {verm}; }}
         QToolButton {{
             background: transparent; border: none; border-radius: 4px; padding: 3px;
@@ -215,14 +216,15 @@ class Theme:
         QToolButton:hover {{ background: {hover}; }}
         QToolButton:pressed {{ background: {sel}; }}
         QToolButton:checked {{ background: {sel}; }}
-        QToolButton:focus {{ border: 2px solid {ink}; padding: 1px; }}
+        QToolButton:focus {{ border: 1px solid {line_strong}; padding: 2px; }}
+        
         QToolButton:disabled {{ color: {ink3}; }}
         QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox {{
             background: {card}; border: 1px solid {line}; border-radius: 4px;
             padding: 4px 7px; selection-background-color: {sel}; selection-color: {ink};
         }}
-        QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus {{
-            border: 2px solid {ink}; padding: 3px 6px;
+        QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+            border-color: {ink3};
         }}
         QLineEdit:disabled, QPlainTextEdit:disabled {{ color: {ink3}; background: {sunken}; }}
         QSpinBox::up-button, QSpinBox::down-button,
@@ -234,21 +236,26 @@ class Theme:
             padding: 3px 22px 3px 7px; min-height: 20px;
         }}
         QComboBox:hover {{ background: {hover}; }}
-        QComboBox:focus {{ border: 2px solid {ink}; padding: 2px 21px 2px 6px; }}
+        QComboBox:focus {{ border-color: {line_strong}; }}
         QComboBox::drop-down {{ border: none; width: 20px; }}
         QComboBox QAbstractItemView {{
             background: {card}; border: 1px solid {line}; selection-background-color: {sel};
             selection-color: {ink}; outline: 0;
         }}
         QCheckBox, QRadioButton {{ spacing: 6px; background: transparent; }}
-        QCheckBox::indicator, QRadioButton::indicator {{ width: 15px; height: 15px; }}
-        QCheckBox::indicator {{ border: 1px solid {line}; border-radius: 4px; background: {card}; }}
+        QCheckBox::indicator, QRadioButton::indicator {{ width: 14px; height: 14px; }}
+        QCheckBox::indicator {{ border: 1px solid {line_strong}; border-radius: 4px; background: {card}; }}
         QCheckBox::indicator:hover {{ border-color: {ink3}; }}
         QCheckBox::indicator:checked {{
             background: {ink}; border-color: {ink}; {check_rule}
         }}
-        QRadioButton::indicator {{ border: 1px solid {line}; border-radius: 8px; background: {card}; }}
-        QRadioButton::indicator:checked {{ border: 5px solid {ink}; background: {card}; }}
+        QRadioButton::indicator {{ border: 1px solid {line_strong}; border-radius: 8px; background: {card}; }}
+        QRadioButton::indicator:hover {{ border-color: {ink3}; }}
+        QRadioButton::indicator:checked {{
+            border: 1px solid {ink};
+            background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+                stop:0 {ink}, stop:0.48 {ink}, stop:0.56 {card}, stop:1 {card});
+        }}
         QScrollArea {{ background: transparent; border: none; }}
         QScrollArea > QWidget > QWidget {{ background: transparent; }}
         QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
@@ -286,11 +293,16 @@ class Theme:
             background: {card}; border: 1px solid {line}; border-radius: 4px; outline: 0;
         }}
         QListWidget::item, QTreeWidget::item {{ padding: 4px 6px; border-radius: 4px; }}
+        QListWidget#CompactList::item {{ padding: 2px 6px; }}
+        QListWidget:focus, QTreeWidget:focus, QTableWidget:focus {{ border-color: {line_strong}; }}
+        QListWidget::indicator, QTreeWidget::indicator {{
+            width: 14px; height: 14px; border: 1px solid {line_strong}; border-radius: 4px; background: {card};
+        }}
+        QListWidget::indicator:checked, QTreeWidget::indicator:checked {{
+            background: {ink}; border-color: {ink}; {check_rule}
+        }}
         QListWidget::item:selected, QTreeWidget::item:selected {{ background: {sel}; color: {ink}; }}
         QListWidget::item:hover, QTreeWidget::item:hover {{ background: {hover}; }}
-        QListWidget:focus, QTreeWidget:focus, QTableWidget:focus {{
-            border: 2px solid {ink};
-        }}
         QProgressBar {{
             background: {sunken}; border: none; border-radius: 4px; height: 7px; text-align: center;
             color: {ink2}; font-size: {self.base_pt - 1:.1f}pt;

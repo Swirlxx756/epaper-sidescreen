@@ -8,7 +8,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QRadioButton, QSizePolicy, QSpinBox,
+    QListWidgetItem, QPushButton, QRadioButton, QSizePolicy, QSpinBox,
     QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
@@ -103,6 +103,7 @@ class DashSettings(Section):
         self.quota_title.setFont(theme.font(theme.base_pt - 0.5, True))
         self.add(self.quota_title)
         self.quota_list = QListWidget(self.body)
+        self.quota_list.setObjectName("CompactList")
         self.quota_list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
         self.quota_list.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.quota_list.setMaximumHeight(320)
@@ -114,12 +115,17 @@ class DashSettings(Section):
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(0, 0, 0, 0)
         bl.setSpacing(6)
-        self.scan_btn = IconButton(bar, theme, "search", self.refresh_catalog, size=27, icon_size=15,
-                                   tooltip="扫描厂商")
-        self.reset_btn = IconButton(bar, theme, "reset", self.reset_quota, size=27, icon_size=15,
-                                    tooltip="恢复默认")
+        self.scan_btn = QPushButton("扫描厂商", bar)
+        self.scan_btn.setObjectName("Ghost")
+        self.scan_btn.setIcon(theme.icon("search", 14, theme.ink2))
+        self.scan_btn.clicked.connect(self.refresh_catalog)
+        self.reset_btn = QPushButton("恢复默认", bar)
+        self.reset_btn.setObjectName("Ghost")
+        self.reset_btn.setIcon(theme.icon("reset", 14, theme.ink2))
+        self.reset_btn.clicked.connect(self.reset_quota)
         bl.addWidget(self.scan_btn)
         bl.addWidget(self.reset_btn)
+        bl.addStretch(1)
         self.add(bar)
         self.quota_status = _hint(theme)
         self.add(self.quota_status)

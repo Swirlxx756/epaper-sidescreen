@@ -28,7 +28,7 @@ from typing import Any, Callable
 import detail_data
 import tm_colors
 import tm_format
-import tm_format
+import ui_tokens
 
 # ---------------------------------------------------------------- 常量
 
@@ -45,6 +45,22 @@ WORK_ROWS = 12       # TM 会话 / 工作区 slice(0, 12)
 DETAIL_ROWS = 8      # 展开后的子行（TM drawer 的模型子行 slice(0, 8)）
 LEDGER_PAGE = 60     # TM 每日明细每页 60 行
 QUOTA_ACCOUNTS = 24  # TM homeLimitAccounts limit=24
+TREND_MIN_DAYS = 7   # 趋势图裁掉开头没有记录的天后至少保留的天数
+
+# 横条 / 列宽上限（逻辑 px，经 ctx.S 缩放）：卡片再宽，条也不跟着拉长，数值紧跟在条后面
+ATTR_BAR_MAX = 200
+ATTR_NAME_MAX = 240
+QUOTA_TRACK_MAX = 220
+DEVICE_BAR_MAX = 220
+DEVICE_TEXT_MAX = 280
+PROJECT_NAME_MAX = 260
+PROJECT_BAR_MAX = 200
+SESSION_TEXT_MAX = 520
+LEGEND_COL_W = 260
+LEDGER_COMP_W = 104
+LEDGER_NAME_MAX = 200
+DAY_BAR_MAX = 140
+WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 TREND_DEFAULTS = {"mode": "bars", "metric": "tokens", "stack": "client"}
 TREND_CHOICES = {"mode": (("bars", "柱状图"), ("kline", "K 线")),
@@ -239,21 +255,23 @@ def _empty(ops: Ops, y: float, ctx: Ctx, text: str) -> float:
     return y + h
 
 
-def _accordion(ops: Ops, y: float, x0: float, ctx: Ctx, rows: list[tuple[str, str | None, str]]) -> float:
-    """TM 展开卡（.accordion-row）：左边灰色标签 + 占比，右边数值。"""
+def _accordion(ops: Ops, y: float, x0: float, ctx: Ctx, rows: list[tuple[str, str | None, str]],
+               right: float | None = None) -> float:
+    """TM 展开卡（.accordion-row）：左边灰色标签 + 占比，数值右对齐到 right（默认内容右边）。"""
     S, m, p = ctx.S, ctx.measure, ctx.pal
+    right = ctx.w if right is None else min(ctx.w, right)
     y += S(5)
     lh = max(ctx.ls["small"], ctx.ls["num_s"]) + S(3)
     for label, pct, value in rows:
         cy = y + lh / 2
         vw = m(value, "num_s")
-        room = ctx.w - x0 - vw - S(12)
+        room = right - x0 - vw - S(12)
         pw = m(pct, "small") + S(6) if pct else 0
         name = truncate_text(label, room - pw, m, "small")
         ops.text(x0, cy, name, "small", p["ink2"])
         if pct:
             ops.text(x0 + m(name, "small") + S(6), cy, pct, "small", p["ink2"])
-        ops.text(ctx.w, cy, value, "num_s", p["ink"], anchor="e")
+        ops.text(right, cy, value, "num_s", p["ink"], anchor="e")
         y += lh
     return y + S(2)
 
@@ -276,19 +294,24 @@ def _row_sep(ops: Ops, y: float, ctx: Ctx) -> None:
 # ---------------------------------------------------------------- 板块：模型 / 工具（TM Attribution）
 
 def _attr_columns(ctx: Ctx, vals: list[str], names: list[str] = ()) -> tuple[float, float, float, float, float]:
-    """grid-template-columns: minmax(110px,1.35fr) minmax(56px,.9fr) minmax(48px,auto) 42px；gap 10px。
-    TM 的归因卡只有半屏宽；这里板块占满整行，名称列不超过最长的名字，多出的宽度给相对条。"""
+    """TM grid-template-columns: minmax(110px,1.35fr) minmax(56px,.9fr) minmax(48px,auto) 42px；gap 10px。
+    这里列宽固定上限：名称列按最长名字（≤ ATTR_NAME_MAX），相对条 ≤ ATTR_BAR_MAX，数值 / 占比紧跟在条后，
+    卡片再宽也不拉长。窄时条先缩。"""
     S, w = ctx.S, ctx.w
     gap, pct_w = S(10), S(44)
     val_w = max([S(48)] + [ctx.measure(v, "num") for v in vals])
     rest = max(0.0, w - pct_w - val_w - 3 * gap)
-    name_w = rest * 1.35 / 2.25
-    if names:
-        name_w = min(name_w, max(S(110), max(ctx.measure(n, "text") for n in names) + S(15) + S(24)))
-    if name_w < S(110):
-        name_w = min(rest, S(110))
-    bar_w = rest - name_w
+    longest = max([0.0] + [ctx.measure(n, "text") for n in names]) + S(15) + S(8) if names else S(ATTR_NAME_MAX)
+    name_w = min(S(ATTR_NAME_MAX), max(S(110), longest))
+    name_w = min(name_w, max(min(rest, S(110)), rest - S(56)))   # 窄时至少给条留 56
+    bar_w = max(0.0, min(S(ATTR_BAR_MAX), rest - name_w))
     return name_w, bar_w, val_w, pct_w, gap
+
+
+def attr_right(ctx: Ctx, vals: list[str], names: list[str] = ()) -> float:
+    """归因行内容的右边界（占比列右边）。"""
+    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, names)
+    return min(ctx.w, name_w + gap + bar_w + gap + val_w + gap + pct_w)
 
 
 def build_attribution(sid: str, section, ctx: Ctx, ops: Ops, y: float) -> float:
@@ -299,7 +322,9 @@ def build_attribution(sid: str, section, ctx: Ctx, ops: Ops, y: float) -> float:
         return _empty(ops, y, ctx, _status_text(status))
     kind = "client" if sid == "tools" else "model"
     vals = [tm_format.format_compact_tokens(r.tokens) for r in rows]
-    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, [r.name for r in rows])
+    names = [r.name for r in rows]
+    name_w, bar_w, val_w, pct_w, gap = _attr_columns(ctx, vals, names)
+    right = attr_right(ctx, vals, names)
     rh = max(ctx.ls["text"], ctx.ls["num"]) + 2 * S(5)
     sw = S(8)
     pad = S(7)
@@ -307,7 +332,7 @@ def build_attribution(sid: str, section, ctx: Ctx, ops: Ops, y: float) -> float:
         key = getattr(r, "key", None) or r.name
         color = ctx.color(kind, key)
         cy = y + rh / 2
-        ops.hit(-pad, y, ctx.w + pad, y + rh, ("expand", sid, key))
+        ops.hit(-pad, y, right + pad, y + rh, ("expand", sid, key))
         ops.rect(0, cy - sw / 2, sw, cy + sw / 2, color)
         tx = sw + S(7)
         ops.text(tx, cy, truncate_text(r.name, name_w - tx, m, "text"), "text", p["ink"])
@@ -319,10 +344,10 @@ def build_attribution(sid: str, section, ctx: Ctx, ops: Ops, y: float) -> float:
             ops.rect(bx, cy - bh / 2, bx + fw, cy + bh / 2, color)
         vx = bx + bar_w + gap + val_w
         ops.text(vx, cy, val, "num", p["ink"], anchor="e")
-        ops.text(ctx.w, cy, pct1(r.share), "num_s", p["ink2"], anchor="e")
+        ops.text(right, cy, pct1(r.share), "num_s", p["ink2"], anchor="e")
         y += rh
         if ctx.expanded == key:
-            y = _accordion(ops, y, tx, ctx, _token_rows(r.parts))
+            y = _accordion(ops, y, tx, ctx, _token_rows(r.parts), right=right)
     return y
 
 
@@ -343,45 +368,62 @@ def _quota_reading(w) -> str:
     return f"{math.floor(w.remaining_percent + 0.5)}%"
 
 
-def build_quota(section, ctx: Ctx, ops: Ops, y: float) -> float:
-    S, m, p = ctx.S, ctx.measure, ctx.pal
-    accounts = list(section.accounts[:QUOTA_ACCOUNTS])
-    if not accounts:
-        return _empty(ops, y, ctx, "暂未配置额度监控")
+def _quota_rows(section, ctx: Ctx) -> list:
     now = ctx.now
-    # 全部窗口共享一套列（TM 用 subgrid）：10px | label fit-content(40%) | reset fit-content(26%) | track 1fr | value
     rows = []
-    for acc in accounts:
+    for acc in list(section.accounts[:QUOTA_ACCOUNTS]):
         wins = [(w.display_label or w.label or w.kind, tm_format.format_reset_short(w.resets_at, now) if w.resets_at else "",
                  _quota_reading(w), w) for w in acc.windows]
         rows.append((acc, wins))
+    return rows
+
+
+def quota_columns(rows, ctx: Ctx) -> dict:
+    """全部窗口共享一套列（TM 用 subgrid）：10px | label | reset | track（≤ QUOTA_TRACK_MAX）| value。
+    value 紧跟在 track 后面（左对齐），不再推到卡片最右。返回各列 x 与内容右边界 right。"""
+    S, m = ctx.S, ctx.measure
     col_gap = S(8)
     mark_w = S(10)
     all_w = [w for _a, ws in rows for w in ws]
-    label_w = min(ctx.w * 0.40, max([0.0] + [m(lb, "small") for lb, _r, _v, _w in all_w]))
-    reset_w = min(ctx.w * 0.26, max([0.0] + [m(rs, "small") for _l, rs, _v, _w in all_w]))
-    value_w = max([0.0] + [m(v, "num_s") for _l, _r, v, _w in all_w])
+    label_w = min(ctx.w * 0.40, S(180), max([0.0] + [m(lb, "small") for lb, _r, _v, _w in all_w]))
+    reset_w = min(ctx.w * 0.26, S(140), max([0.0] + [m(rs, "small") for _l, rs, _v, _w in all_w]))
+    value_w = max([m("剩余", "small")] + [m(v, "num_s") for _l, _r, v, _w in all_w])
     track_x = mark_w + col_gap + label_w + col_gap + reset_w + col_gap
-    track_w = max(S(28), ctx.w - track_x - col_gap - value_w)
+    track_w = max(S(28), min(S(QUOTA_TRACK_MAX), ctx.w - track_x - col_gap - value_w))
+    value_x = track_x + track_w + col_gap
+    right = min(ctx.w, value_x + value_w)
+    right = max(right, min(ctx.w, S(360)))              # 账户名 / 套餐行不要挤得太窄
+    return {"gap": col_gap, "mark_w": mark_w, "label_w": label_w, "reset_w": reset_w, "value_w": value_w,
+            "track_x": track_x, "track_w": track_w, "value_x": value_x, "right": right}
+
+
+def build_quota(section, ctx: Ctx, ops: Ops, y: float) -> float:
+    S, m, p = ctx.S, ctx.measure, ctx.pal
+    rows = _quota_rows(section, ctx)
+    if not rows:
+        return _empty(ops, y, ctx, "暂未配置额度监控")
+    cols = quota_columns(rows, ctx)
+    col_gap, mark_w, label_w, reset_w = cols["gap"], cols["mark_w"], cols["label_w"], cols["reset_w"]
+    track_x, track_w, value_x, right = cols["track_x"], cols["track_w"], cols["value_x"], cols["right"]
     head_h = max(ctx.ls["text"], S(16))
     wh = max(ctx.ls["small"], S(16))
     for i, (acc, wins) in enumerate(rows):
         if i:
             y += S(9)
-            ops.line((0, y, ctx.w, y), p["line"])
+            ops.line((0, y, right, y), p["line"])
             y += S(9)
         cy = y + head_h / 2
         ms = S(8)
         ops.rect(0, cy - ms / 2, ms, cy + ms / 2, tm_colors.provider_color(acc.provider_id, ctx.dark))
         x = mark_w + S(8)
         plan = acc.plan or ""
-        plan_w = min(ctx.w * 0.42, m(plan, "small")) if plan else 0
+        plan_w = min(right * 0.42, m(plan, "small")) if plan else 0
         badge = f"{acc.reset_credits_count}" if acc.reset_credits_count > 0 else ""
         badge_w = (S(11) + S(2) + m(badge, "small") + S(6)) if badge else 0
         name = acc.name or acc.provider_id
         if acc.account_name:
             name = f"{name} · {acc.account_name}"
-        name = truncate_text(name, ctx.w - x - plan_w - badge_w - S(8), m, "text")
+        name = truncate_text(name, right - x - plan_w - badge_w - S(8), m, "text")
         ops.text(x, cy, name, "text", p["ink"] if acc.ok and not acc.stale else p["ink2"])
         if badge:
             bx = x + m(name, "text") + S(6)
@@ -390,7 +432,7 @@ def build_quota(section, ctx: Ctx, ops: Ops, y: float) -> float:
             ops.hit(bx, cy - S(8), bx + badge_w, cy + S(8), None, hover=False,
                     tip=f"可重置 {acc.reset_credits_count} 次")
         if plan:
-            ops.text(ctx.w, cy, truncate_text(plan, plan_w, m, "small"), "small", p["ink2"], anchor="e")
+            ops.text(right, cy, truncate_text(plan, plan_w, m, "small"), "small", p["ink2"], anchor="e")
         y += head_h + S(6)
         if not wins:
             ops.text(mark_w + col_gap, y + wh / 2, "—", "small", p["ink2"])
@@ -426,7 +468,7 @@ def build_quota(section, ctx: Ctx, ops: Ops, y: float) -> float:
                     tip = f"时间已过 {math.floor(elapsed + 0.5)}%" if elapsed is not None else None
                     ops.hit(track_x, cy - S(6), track_x + track_w, cy + S(6), None, hover=False, tip=tip)
             vcolor = p["err"] if w.exhausted else p["low_text"] if w.low else p["ink2"] if w.untouched else p["ink"]
-            ops.text(ctx.w, cy, value, "num_s", vcolor, anchor="e")
+            ops.text(value_x, cy, value, "num_s", vcolor)
             y += wh
     return y
 
@@ -439,26 +481,45 @@ def build_projects(section, ctx: Ctx, ops: Ops, y: float) -> float:
     if not rows:
         status = section.status if section.status != "ready" else "zero"
         return _empty(ops, y, ctx, _status_text(status))
-    pad_y, pad_x = S(7), S(8)
+    pad_y, pad_x, gap = S(7), S(8), S(10)
     l1 = max(ctx.ls["text"], ctx.ls["num"])
     l2 = max(ctx.ls["small"], ctx.ls["num_s"])
-    bh = max(3, S(3.5))
-    for i, r in enumerate(rows):
+    bh = S(5)
+    toks = [tm_format.format_compact_tokens(r.tokens) for r in rows]
+    costs = [tm_format.format_cost(r.cost, unpriced_tokens=r.unpriced_tokens) for r in rows]
+    # 列：名称（≤ PROJECT_NAME_MAX）| 短条（≤ PROJECT_BAR_MAX）| tokens；第二行 工具占比 …… 成本（与 tokens 右对齐）
+    val_w = max([m(t, "num") for t in toks] + [m(c, "num_s") for c in costs])
+    longest = max(m(r.name, "text") for r in rows) + S(8)
+    name_w = min(S(PROJECT_NAME_MAX), max(S(140), longest))
+    rest = ctx.w - val_w - 2 * gap
+    name_w = min(name_w, max(min(rest, S(110)), rest - S(56)))
+    bar_w = max(0.0, min(S(PROJECT_BAR_MAX), rest - name_w))
+    right = min(ctx.w, name_w + gap + bar_w + gap + val_w) if bar_w > 0 else min(ctx.w, name_w + gap + val_w)
+    bx = name_w + gap
+    h = pad_y + l1 + S(3) + l2 + pad_y
+    for i, (r, tok, cost) in enumerate(zip(rows, toks, costs)):
         if i:
-            _row_sep(ops, y, ctx)
-        h = pad_y + l1 + S(3) + l2 + S(3) + bh + S(1) + pad_y
-        ops.hit(-pad_x, y, ctx.w + pad_x, y + h, ("expand", "projects", r.key))
-        yy = y + pad_y
-        tok = tm_format.format_compact_tokens(r.tokens)
-        tw = m(tok, "num")
-        ops.text(0, yy + l1 / 2, truncate_text(r.name, ctx.w - tw - S(10), m, "text"), "text", p["ink"])
-        ops.text(ctx.w, yy + l1 / 2, tok, "num", p["ink"], anchor="e")
-        yy += l1 + S(3)
-        cost = tm_format.format_cost(r.cost, unpriced_tokens=r.unpriced_tokens)
-        cw = m(cost, "num_s")
-        room = ctx.w - cw - S(10)
+            ops.line((S(8), y, right - S(8), y), p["line"])
+        ops.hit(-pad_x, y, right + pad_x, y + h, ("expand", "projects", r.key))
+        cy = y + pad_y + l1 / 2
+        ops.text(0, cy, truncate_text(r.name, name_w, m, "text"), "text", p["ink"])
+        ops.text(right, cy, tok, "num", p["ink"], anchor="e")
+        if bar_w >= S(12):
+            ops.rect(bx, cy - bh / 2, bx + bar_w, cy + bh / 2, p["track"])
+            fw = bar_w * max(0.0, min(1.0, r.rel_width))
+            # TM 用工具颜色渐变（clientGradient）当条背景；这里按各工具占比分段
+            x = bx
+            for key, _label, _tokens, share in r.clients:
+                seg = fw * max(0.0, share)
+                if seg <= 0:
+                    continue
+                ops.rect(x, cy - bh / 2, min(bx + fw, x + seg), cy + bh / 2, ctx.color("client", key))
+                x += seg
+            if x < bx + fw - 0.5:
+                ops.rect(x, cy - bh / 2, bx + fw, cy + bh / 2, p["fill"])
+        cy = y + pad_y + l1 + S(3) + l2 / 2
+        room = right - m(cost, "num_s") - gap
         x = 0.0
-        cy = yy + l2 / 2
         for key, label, _tokens, share in r.clients[:3]:
             text = f"{label} {tm_format.format_share(share)}"
             need = S(7) + S(4) + m(text, "small")
@@ -469,25 +530,12 @@ def build_projects(section, ctx: Ctx, ops: Ops, y: float) -> float:
             x += need + S(10)
         if len(r.clients) > 3 and x + m(f"+{len(r.clients) - 3}", "small") <= room:
             ops.text(x, cy, f"+{len(r.clients) - 3}", "small", p["ink2"])
-        ops.text(ctx.w, cy, cost, "num_s", p["ink2"], anchor="e")
-        yy += l2 + S(3) + S(1)
-        ops.rect(0, yy, ctx.w, yy + bh, p["track"])
-        fw = ctx.w * max(0.0, min(1.0, r.rel_width))
-        # TM 用工具颜色渐变（clientGradient）当条背景；这里按各工具占比分段
-        x = 0.0
-        for key, _label, _tokens, share in r.clients:
-            seg = fw * max(0.0, share)
-            if seg <= 0:
-                continue
-            ops.rect(x, yy, min(fw, x + seg), yy + bh, ctx.color("client", key))
-            x += seg
-        if x < fw - 0.5:
-            ops.rect(x, yy, fw, yy + bh, p["fill"])
+        ops.text(right, cy, cost, "num_s", p["ink2"], anchor="e")
         y += h
         if ctx.expanded == r.key:
             sub = [(name, tm_format.format_share(share), tm_format.format_compact_tokens(tokens))
                    for name, tokens, share in r.models[:DETAIL_ROWS]]
-            y = _accordion(ops, y - pad_y + S(2), 0, ctx, sub) + pad_y
+            y = _accordion(ops, y - pad_y + S(2), 0, ctx, sub, right=right) + pad_y
     return y
 
 
@@ -506,27 +554,28 @@ def build_sessions(section, ctx: Ctx, ops: Ops, y: float) -> float:
     metrics = [(tm_format.format_compact_tokens(r.tokens), tm_format.format_cost(r.cost, unpriced_tokens=r.unpriced_tokens))
                for r in rows]
     mw = max(max(m(tok, "num"), m(cost, "num_s")) for tok, cost in metrics)
+    bx = sw + gap
+    right = min(ctx.w, bx + S(SESSION_TEXT_MAX) + gap + mw)    # 数值跟在文字列后，不推到卡片最右
     for i, (r, (tok, cost)) in enumerate(zip(rows, metrics)):
         if i:
-            _row_sep(ops, y, ctx)
-        ops.hit(-pad_x, y, ctx.w + pad_x, y + h, ("expand", "sessions", r.key))
+            ops.line((S(8), y, right - S(8), y), p["line"])
+        ops.hit(-pad_x, y, right + pad_x, y + h, ("expand", "sessions", r.key))
         cy1 = y + pad_y + l1 / 2
         cy2 = y + pad_y + l1 + S(3) + l2 / 2
         ops.rect(0, (cy1 + cy2) / 2 - sw / 2, sw, (cy1 + cy2) / 2 + sw / 2, ctx.color("client", r.client))
-        bx = sw + gap
-        room = ctx.w - bx - mw - gap
+        room = right - bx - mw - gap
         ops.text(bx, cy1, truncate_text(r.name, room, m, "text"), "text", p["ink"])
         meta = [r.device_name] if ctx.multi_device and r.device_name else []
         meta += [x for x in (r.project if r.project != r.name else "", r.model_label or r.model) if x]
         ops.text(bx, cy2, truncate_text(" · ".join(meta) or r.client_label, room, m, "small"), "small", p["ink2"])
-        ops.text(ctx.w, cy1, tok, "num", p["ink"], anchor="e")
-        ops.text(ctx.w, cy2, cost, "num_s", p["ink2"], anchor="e")
+        ops.text(right, cy1, tok, "num", p["ink"], anchor="e")
+        ops.text(right, cy2, cost, "num_s", p["ink2"], anchor="e")
         y += h
         if ctx.expanded == r.key:
             sub = [(name, None, tm_format.format_compact_tokens(tokens)) for name, tokens in r.models[:DETAIL_ROWS]]
             sub.append(("调用", None, f"{r.messages:,}"))
             sub.append(("最近使用", None, _short_time(r.last_used_at)))
-            y = _accordion(ops, y - pad_y + S(2), bx, ctx, sub) + pad_y
+            y = _accordion(ops, y - pad_y + S(2), bx, ctx, sub, right=right) + pad_y
     return y
 
 
@@ -553,17 +602,22 @@ def build_devices(section, ctx: Ctx, ops: Ops, y: float) -> float:
 
     metrics = [metric(r) for r in rows]
     mw = max(max(m(tok, "num"), m(pct, "num_s")) for tok, pct in metrics)
+    bx = sw + gap
+    room = max(S(40), min(S(DEVICE_TEXT_MAX), ctx.w - bx - mw - gap))   # 文字列；数值紧跟其后
+    bar_w = min(S(DEVICE_BAR_MAX), room)
+    need = max([S(40)] + [m(r.name, "text") + ((m("本机", "small") + S(16)) if r.is_local else 0) for r in rows]
+               + [m(r.platform_label or "—", "small") for r in rows])
+    room = max(bar_w, min(room, need))          # 文字列按实际内容收窄，数值紧跟条 / 文字之后
+    right = bx + room + gap + mw
     for i, (r, (tok, pct)) in enumerate(zip(rows, metrics)):
         if i:
-            _row_sep(ops, y, ctx)
-        ops.hit(-pad_x, y, ctx.w + pad_x, y + h, ("expand", "devices", r.id))
+            ops.line((S(8), y, right - S(8), y), p["line"])
+        ops.hit(-pad_x, y, right + pad_x, y + h, ("expand", "devices", r.id))
         weak = r.stale
         fg = p["ink2"] if weak else p["ink"]
         cy1 = y + pad_y + l1 / 2
         cy2 = y + pad_y + l1 + S(3) + l2 / 2
         ops.rect(0, (cy1 + cy2) / 2 - sw / 2, sw, (cy1 + cy2) / 2 + sw / 2, p["ink3"] if weak else p["ink2"])
-        bx = sw + gap
-        room = ctx.w - bx - mw - gap
         badge = "本机" if r.is_local else ""
         badge_w = m(badge, "small") + S(10) + S(6) if badge else 0
         name = truncate_text(r.name, room - badge_w, m, "text")
@@ -574,11 +628,11 @@ def build_devices(section, ctx: Ctx, ops: Ops, y: float) -> float:
             ops.text(x0 + S(5), cy1, badge, "small", fg)
         ops.text(bx, cy2, truncate_text(r.platform_label or "—", room, m, "small"), "small", p["ink2"])
         by = cy2 + l2 / 2 + S(3)
-        ops.rect(bx, by, bx + room, by + bh, p["track"])
+        ops.rect(bx, by, bx + bar_w, by + bh, p["track"])
         if valid and r.share is not None:
-            ops.rect(bx, by, bx + room * max(0.02, min(1.0, r.share)), by + bh, p["fill"])
-        ops.text(ctx.w, cy1, tok, "num", fg, anchor="e")
-        ops.text(ctx.w, cy2, pct, "num_s", p["ink2"], anchor="e")
+            ops.rect(bx, by, bx + bar_w * max(0.02, min(1.0, r.share)), by + bh, p["fill"])
+        ops.text(right, cy1, tok, "num", fg, anchor="e")
+        ops.text(right, cy2, pct, "num_s", p["ink2"], anchor="e")
         y += h
         if ctx.expanded == r.id:
             sub = [(t.label, tm_format.format_share(t.share), tm_format.format_compact_tokens(t.tokens))
@@ -588,7 +642,7 @@ def build_devices(section, ctx: Ctx, ops: Ops, y: float) -> float:
             if r.cost is not None:
                 sub.append(("费用", None, tm_format.format_cost(r.cost, unpriced_tokens=r.unpriced_tokens)))
             sub.append(("更新", None, _short_time(r.updated_at)))
-            y = _accordion(ops, y - pad_y + S(2), bx, ctx, sub) + pad_y
+            y = _accordion(ops, y - pad_y + S(2), bx, ctx, sub, right=right) + pad_y
     return y
 
 
@@ -671,9 +725,36 @@ def _trend_controls(ops: Ops, y: float, ctx: Ctx, right: float) -> None:
         x = _segmented(ops, x, y, name, ctx.trend[name], ctx) - ctx.S(8)
 
 
+def _point_active(pt) -> bool:
+    return bool(pt.has_record and (pt.tokens > 0 or pt.cost > 0 or pt.clients or pt.models))
+
+
+TREND_GAP_DAYS = 30      # 开头零星几天后隔了这么久才真正开始用 → 那几天不进图
+TREND_STRAY_SHARE = 0.02  # 且它们合计不到总量的这个比例
+
+
+def trim_leading_points(points, min_days: int = TREND_MIN_DAYS) -> list:
+    """去掉开头没有任何记录的天（如“累计”从周期首日算起、数据却晚很多才开始），至少保留 min_days 天。
+    开头若只有零星几天（合计 < 2%），之后空了 ≥ 30 天才连续使用，也一并裁掉，免得左半边整片空白。
+    （只影响趋势图与图例；每日明细照常列出全部有记录的天。）"""
+    pts = sorted(points, key=lambda p: p.date)
+    active = [i for i, pt in enumerate(pts) if _point_active(pt)]
+    first = active[0] if active else len(pts)
+    total = sum(max(0, pts[i].tokens) for i in active) or 1
+    before = 0
+    for a, b in zip(active, active[1:]):
+        before += max(0, pts[a].tokens)
+        if before / total >= TREND_STRAY_SHARE:
+            break
+        if b - a > TREND_GAP_DAYS:
+            first = b
+    start = max(0, min(first, len(pts) - min_days))
+    return pts[start:]
+
+
 def build_trend(section, ctx: Ctx, ops: Ops, y: float) -> float:
     S, m, p = ctx.S, ctx.measure, ctx.pal
-    points = list(section.points)
+    points = trim_leading_points(section.points)
     if section.status != "ready" or not points:
         status = section.status if section.status != "ready" else "zero"
         return _empty(ops, y, ctx, _status_text(status))
@@ -754,7 +835,7 @@ def build_trend(section, ctx: Ctx, ops: Ops, y: float) -> float:
     y += ch
     if mode != "kline":
         y = _trend_legend(ops, y + S(8), ctx, points, stack, metric)
-    y = _ledger(ops, y + S(14), section, ctx, points, stack)
+    y = _ledger(ops, y + S(14), section, ctx, section.points, stack)
     return y
 
 
@@ -767,12 +848,16 @@ def _trend_legend(ops: Ops, y: float, ctx: Ctx, points, stack: str, metric: str)
         return y
     grand = sum(v for _k, v in rows) or 1.0
     gap_x, gap_y = S(12), S(4)
-    ncol = max(1, int((ctx.w + gap_x) // (S(240) + gap_x)))
-    cw = (ctx.w - gap_x * (ncol - 1)) / ncol
+    # 固定列宽（不随卡片拉伸），数值紧挨名称
+    cw = min(ctx.w, S(LEGEND_COL_W))
+    ncol = max(1, int((ctx.w + gap_x) // (cw + gap_x)))
     rh = ctx.ls["text"] + 2 * S(5)
     pad = S(8)
     fmt = (lambda v: tm_format.format_cost(v)) if metric == "cost" else tm_format.format_compact_tokens
-    for idx, (k, v) in enumerate(rows):
+    vals = [fmt(v) for _k, v in rows]
+    val_w = max(m(s, "num_s") for s in vals)
+    pct_w = max([S(40)] + [m(pct1(v / grand), "num_s") for _k, v in rows])
+    for idx, ((k, v), val) in enumerate(zip(rows, vals)):
         r, c = divmod(idx, ncol)
         x0 = c * (cw + gap_x)
         y0 = y + r * (rh + gap_y)
@@ -784,53 +869,118 @@ def _trend_legend(ops: Ops, y: float, ctx: Ctx, points, stack: str, metric: str)
         color = ctx.color(stack, k)
         fg = p["ink3"] if dim else p["ink"]
         pct = pct1(v / grand)
-        val = fmt(v)
-        pct_w = max(S(44), m(pct, "num_s"))
-        val_w = m(val, "num_s")
         ops.rect(x0 + pad, cy - S(5), x0 + pad + S(10), cy + S(5), mix(color, p["card"], 0.6) if dim else color)
         name_x = x0 + pad + S(10) + S(8)
-        room = x0 + cw - pad - pct_w - S(10) - val_w - S(10) - name_x
+        room = x0 + cw - pad - pct_w - S(8) - val_w - S(10) - name_x
         ops.text(name_x, cy, truncate_text(labels.get(k, k), room, m, "text"), "text", fg)
-        ops.text(x0 + cw - pad - pct_w - S(10), cy, val, "num_s", fg, anchor="e")
+        ops.text(x0 + cw - pad - pct_w - S(8), cy, val, "num_s", fg, anchor="e")
         ops.text(x0 + cw - pad, cy, pct, "num_s", p["ink3"] if dim else p["ink2"], anchor="e")
     nrows = math.ceil(len(rows) / ncol)
     return y + nrows * rh + (nrows - 1) * gap_y
 
 
-def ledger_columns(ctx: Ctx) -> list[float]:
-    """TM .dash-ledger-row：92px | minmax(110px,1fr) | 90px | 84px | 70px，gap 10px。返回各列右边界之外的起点。"""
-    S = ctx.S
-    fixed = [S(92), 0, S(90), S(84), S(70)]
-    gap = S(10)
-    tool = max(S(60), ctx.w - sum(fixed) - 4 * gap)
-    widths = [fixed[0], tool, fixed[2], fixed[3], fixed[4]]
-    if sum(widths) + 4 * gap > ctx.w:          # 窄：日期 / 数字列按比例缩
-        k = max(0.4, (ctx.w - 4 * gap - S(60)) / max(1, sum(fixed)))
-        widths = [fixed[0] * k, S(60), fixed[2] * k, fixed[3] * k, fixed[4] * k]
-    xs, x = [], 0.0
-    for wd in widths:
-        xs.append((x, x + wd))
-        x += wd + gap
-    return xs
+LEDGER_COLUMNS = ("date", "comp", "name", "msgs", "active", "tokens", "cost", "delta")
+_LEDGER_DROP = ("msgs", "active", "comp")        # 窄时按这个顺序去掉列
+_LEDGER_RIGHT = {"msgs", "active", "tokens", "cost", "delta"}
+
+
+def ledger_columns(ctx: Ctx) -> dict[str, tuple[float, float]]:
+    """每日明细的列：日期+星期 | 构成条 | 主要工具/模型 | 消息 | 活跃 | Tokens | 成本 | 环比，gap 12px。
+    列宽固定（名称列 ≤ LEDGER_NAME_MAX），不随卡片拉伸；窄时依次去掉 消息 / 活跃 / 构成，再按比例缩。
+    返回 {列名: (x0, x1)}，按显示顺序。"""
+    S, m = ctx.S, ctx.measure
+    gap = S(12)
+    fixed = {
+        "date": max(S(80), m("12/31", "num") + S(6) + m("周四", "small")),
+        "comp": S(LEDGER_COMP_W),
+        "msgs": max(S(48), m("消息", "small"), m("9,999", "num_s")),
+        "active": max(S(56), m("23h59m", "num_s")),
+        "tokens": max(S(64), m("999.9M", "num")),
+        "cost": max(S(72), m("$9,999.99", "num")),
+        "delta": max(S(48), m("+999%", "num_s")),
+    }
+    name_min = S(80)
+    keys = list(LEDGER_COLUMNS)
+
+    def need(ks) -> float:
+        return sum(fixed[k] for k in ks if k != "name") + name_min + gap * (len(ks) - 1)
+
+    for drop in _LEDGER_DROP:
+        if need(keys) <= ctx.w:
+            break
+        keys.remove(drop)
+    widths = {k: fixed.get(k, 0.0) for k in keys}
+    room = ctx.w - sum(widths.values()) - gap * (len(keys) - 1)
+    widths["name"] = max(S(60), min(S(LEDGER_NAME_MAX), room))
+    total = sum(widths.values()) + gap * (len(keys) - 1)
+    if total > ctx.w:                               # 仍然放不下：按比例缩
+        k = max(0.4, ctx.w / total)
+        widths = {key: wd * k for key, wd in widths.items()}
+        gap *= k
+    out: dict[str, tuple[float, float]] = {}
+    x = 0.0
+    for key in keys:
+        out[key] = (x, x + widths[key])
+        x += widths[key] + gap
+    return out
+
+
+def _weekday(date_key: str) -> str:
+    from datetime import date as _date
+    try:
+        return WEEKDAYS[_date.fromisoformat(str(date_key)[:10]).weekday()]
+    except ValueError:
+        return ""
+
+
+def active_text(ms) -> str:
+    """活跃时长：'3h12m' / '45m'；没有为 —。"""
+    try:
+        ms = float(ms or 0)
+    except (TypeError, ValueError):
+        ms = 0.0
+    if ms <= 0:
+        return "—"
+    return tm_format.format_duration_compact(ms).replace(" ", "")
+
+
+def _stack_bar(ops: Ops, x0: float, cy: float, width: float, h: float, series, total: float,
+               ctx: Ctx, stack: str) -> None:
+    """一天里各工具 / 模型占比的堆叠短条。"""
+    ops.rect(x0, cy - h / 2, x0 + width, cy + h / 2, ctx.pal["track"])
+    if total <= 0:
+        return
+    x = x0
+    for s in series:
+        seg = width * max(0, s.tokens) / total
+        if seg <= 0:
+            continue
+        ops.rect(x, cy - h / 2, min(x0 + width, x + seg), cy + h / 2, ctx.color(stack, s.id))
+        x += seg
 
 
 def _ledger(ops: Ops, y: float, section, ctx: Ctx, points, stack: str) -> float:
     S, m, p = ctx.S, ctx.measure, ctx.pal
     rows = list(section.ledger)
+    cols = ledger_columns(ctx)
+    right = max(x1 for _x0, x1 in cols.values())
     ops.text(0, y + ctx.ls["bold"] / 2, "每日明细", "bold", p["ink"])
     if rows:
-        ops.text(ctx.w, y + ctx.ls["bold"] / 2, f"{len(rows)} 天", "small", p["ink2"], anchor="e")
+        ops.text(right, y + ctx.ls["bold"] / 2, f"{len(rows)} 天", "small", p["ink2"], anchor="e")
     y += ctx.ls["bold"] + S(6)
     if not rows:
         return _empty(ops, y, ctx, "暂无使用历史")
-    cols = ledger_columns(ctx)
     pad = S(8)
     hh = ctx.ls["small"] + 2 * S(6)
-    heads = ["日期", "主要模型" if stack == "model" else "主要工具", "Tokens", "成本", "环比"]
-    for i, (label, (x0, x1)) in enumerate(zip(heads, cols)):
-        ops.text(x1 if i >= 2 else x0, y + hh / 2, label, "small", p["ink2"], anchor="e" if i >= 2 else "w")
+    heads = {"date": "日期", "comp": "构成", "name": "主要模型" if stack == "model" else "主要工具",
+             "msgs": "消息", "active": "活跃", "tokens": "Tokens", "cost": "成本", "delta": "环比"}
+    for key, (x0, x1) in cols.items():
+        if key in _LEDGER_RIGHT:
+            ops.text(x1, y + hh / 2, heads[key], "small", p["ink2"], anchor="e")
+        else:
+            ops.text(x0, y + hh / 2, heads[key], "small", p["ink2"])
     y += hh
-    ops.line((0, y, ctx.w, y), p["line"])
+    ops.line((0, y, right, y), p["line"])
     by_date = {pt_.date: pt_ for pt_ in points}
     last_page = max(0, math.ceil(len(rows) / LEDGER_PAGE) - 1)
     page = max(0, min(ctx.page, last_page))
@@ -838,30 +988,48 @@ def _ledger(ops: Ops, y: float, section, ctx: Ctx, points, stack: str) -> float:
     rh = max(ctx.ls["text"], ctx.ls["num"]) + 2 * S(6)
     for r in rows[start:start + LEDGER_PAGE]:
         cy = y + rh / 2
-        ops.hit(-pad, y, ctx.w + pad, y + rh, ("expand", "trend", r.date))
         pt_ = by_date.get(r.date)
+        series = sorted(_series_of(pt_, stack), key=lambda s: -s.tokens) if pt_ is not None else []
+        day_total = sum(max(0, s.tokens) for s in series)
+        tip = None
+        if series and day_total > 0:
+            tip = " · ".join(f"{s.label or s.id} {tm_format.format_share(s.tokens / day_total)}" for s in series[:4])
+        ops.hit(-pad, y, right + pad, y + rh, ("expand", "trend", r.date), tip=tip)
         if stack == "model":
-            top = pt_.models[0] if pt_ is not None and pt_.models else None
-            top_id, top_label = (top.id, top.label) if top else ("", "")
+            top = series[0] if series else None
+            top_id, top_label = (top.id, top.label or top.id) if top else ("", "")
         else:
             top_id, top_label = r.top_client_id, r.top_client_label
-        (d0, _d1), (t0, t1), (_k0, k1), (_c0, c1), (_e0, e1) = cols
-        ops.text(d0, cy, tm_format.short_date(r.date), "num", p["ink"])
+        d0, d1 = cols["date"]
+        ds = tm_format.short_date(r.date)
+        ops.text(d0, cy, ds, "num", p["ink"])
+        wd = _weekday(r.date)
+        if wd and d0 + m(ds, "num") + S(5) + m(wd, "small") <= d1 + 1:
+            ops.text(d0 + m(ds, "num") + S(5), cy, wd, "small", p["ink2"])
+        if "comp" in cols:
+            c0, c1 = cols["comp"]
+            _stack_bar(ops, c0, cy, c1 - c0, S(7), series, day_total, ctx, stack)
+        t0, t1 = cols["name"]
         if top_label:
             ops.rect(t0, cy - S(4), t0 + S(8), cy + S(4), ctx.color(stack, top_id))
             ops.text(t0 + S(14), cy, truncate_text(top_label, t1 - t0 - S(14), m, "text"), "text", p["ink"])
         else:
             ops.text(t0, cy, "—", "text", p["ink2"])
-        ops.text(k1, cy, tm_format.format_compact_tokens(r.tokens), "num", p["ink"], anchor="e")
-        ops.text(c1, cy, tm_format.format_cost(r.cost, unpriced_tokens=r.unpriced_tokens), "num", p["ink"], anchor="e")
+        if "msgs" in cols:
+            ops.text(cols["msgs"][1], cy, f"{r.messages:,}" if r.messages else "—", "num_s",
+                     p["ink2"] if not r.messages else p["ink"], anchor="e")
+        if "active" in cols:
+            act = active_text(r.active_ms)
+            ops.text(cols["active"][1], cy, act, "num_s", p["ink2"] if act == "—" else p["ink"], anchor="e")
+        ops.text(cols["tokens"][1], cy, tm_format.format_compact_tokens(r.tokens), "num", p["ink"], anchor="e")
+        ops.text(cols["cost"][1], cy, tm_format.format_cost(r.cost, unpriced_tokens=r.unpriced_tokens), "num",
+                 p["ink"], anchor="e")
         d = r.delta_percent
         dcol = p["ink2"] if d is None or math.floor(d + 0.5) == 0 else p["ok"] if d > 0 else p["err"]
-        ops.text(e1, cy, delta_text(d), "num_s", dcol, anchor="e")
+        ops.text(cols["delta"][1], cy, delta_text(d), "num_s", dcol, anchor="e")
         y += rh
         if ctx.expanded == r.date and pt_ is not None:
-            series = list(_series_of(pt_, stack))
-            day_max = max([1] + [s.tokens for s in series])
-            y = _day_bars(ops, y, ctx, series, day_max, stack)
+            y = _day_bars(ops, y, ctx, pt_, right)
     if last_page > 0:
         y += S(6)
         nh = ctx.ls["small"] + 2 * S(6)
@@ -870,35 +1038,78 @@ def _ledger(ops: Ops, y: float, section, ctx: Ctx, points, stack: str) -> float:
         ops.text(0, cy, "上一页", "small", p["ink"] if prev_on else p["ink3"])
         ops.hit(-S(4), y, m("上一页", "small") + S(4), y + nh, ("page", page - 1) if prev_on else None, hover=prev_on)
         mid = f"第 {start + 1}–{min(start + LEDGER_PAGE, len(rows))} 条，共 {len(rows)} 条"
-        ops.text(ctx.w / 2, cy, mid, "small", p["ink2"], anchor="center")
-        ops.text(ctx.w, cy, "下一页", "small", p["ink"] if next_on else p["ink3"], anchor="e")
+        ops.text(right / 2, cy, mid, "small", p["ink2"], anchor="center")
+        ops.text(right, cy, "下一页", "small", p["ink"] if next_on else p["ink3"], anchor="e")
         nw = m("下一页", "small")
-        ops.hit(ctx.w - nw - S(4), y, ctx.w + S(4), y + nh, ("page", page + 1) if next_on else None, hover=next_on)
+        ops.hit(right - nw - S(4), y, right + S(4), y + nh, ("page", page + 1) if next_on else None, hover=next_on)
         y += nh
     return y
 
 
-def _day_bars(ops: Ops, y: float, ctx: Ctx, series, day_max: int, stack: str) -> float:
-    """TM day drawer：按当前轴列出当天各工具 / 模型的 tokens 横向条。"""
+def _day_list(ops: Ops, x0: float, y: float, ctx: Ctx, title: str, series, kind: str,
+              label_w: float, bar_w: float, val_w: float, pct_w: float) -> float:
+    """展开日的一组：小标题 + 每行 色块 名称 短条 tokens 占比。"""
     S, m, p = ctx.S, ctx.measure, ctx.pal
-    y += S(4)
     lh = max(ctx.ls["small"], ctx.ls["num_s"]) + S(5)
-    label_w = min(ctx.w * 0.35, max([0.0] + [m(s.label or s.id, "small") for s in series]))
-    x0 = S(14)
-    vals = [tm_format.format_compact_tokens(s.tokens) for s in series]
-    val_w = max([0.0] + [m(v, "num_s") for v in vals])
-    bx = x0 + S(14) + label_w + S(10)
-    bw = max(S(20), ctx.w - bx - val_w - S(10))
-    for s, v in zip(series, vals):
+    ops.text(x0, y + lh / 2, title, "small", p["ink2"])
+    y += lh
+    total = sum(max(0, s.tokens) for s in series) or 1
+    top = max([1] + [s.tokens for s in series])
+    for s in series[:DETAIL_ROWS]:
         cy = y + lh / 2
-        color = ctx.color(stack, s.id)
+        color = ctx.color(kind, s.id)
         ops.rect(x0, cy - S(4), x0 + S(8), cy + S(4), color)
-        ops.text(x0 + S(14), cy, truncate_text(s.label or s.id, label_w, m, "small"), "small", p["ink2"])
-        ops.rect(bx, cy - S(2.5), bx + bw, cy + S(2.5), p["track"])
-        ops.rect(bx, cy - S(2.5), bx + bw * s.tokens / max(1, day_max), cy + S(2.5), color)
-        ops.text(ctx.w, cy, v, "num_s", p["ink"], anchor="e")
+        lx = x0 + S(14)
+        ops.text(lx, cy, truncate_text(s.label or s.id, label_w, m, "small"), "small", p["ink2"])
+        bx = lx + label_w + S(8)
+        ops.rect(bx, cy - S(2.5), bx + bar_w, cy + S(2.5), p["track"])
+        ops.rect(bx, cy - S(2.5), bx + bar_w * max(0, s.tokens) / top, cy + S(2.5), color)
+        vx = bx + bar_w + S(8) + val_w
+        ops.text(vx, cy, tm_format.format_compact_tokens(s.tokens), "num_s", p["ink"], anchor="e")
+        ops.text(vx + S(8) + pct_w, cy, tm_format.format_share(s.tokens / total), "num_s", p["ink2"], anchor="e")
         y += lh
-    return y + S(4)
+    if len(series) > DETAIL_ROWS:
+        ops.text(x0 + S(14), y + lh / 2, f"另 {len(series) - DETAIL_ROWS} 项", "small", p["ink2"])
+        y += lh
+    return y
+
+
+def _day_bars(ops: Ops, y: float, ctx: Ctx, point, right: float | None = None) -> float:
+    """TM day drawer：当天按工具、按模型各列一组短横条（tokens + 占比）；够宽并排，不够上下排。"""
+    S, m, p = ctx.S, ctx.measure, ctx.pal
+    right = ctx.w if right is None else min(ctx.w, right)
+    groups = [(t, sorted(ss, key=lambda s: -s.tokens), kind)
+              for t, ss, kind in (("按工具", point.clients, "client"), ("按模型", point.models, "model")) if ss]
+    if not groups:
+        return y
+    every = [s for _t, ss, _k in groups for s in ss[:DETAIL_ROWS]]
+    label_w = min(S(150), max(m(s.label or s.id, "small") for s in every))
+    val_w = max(m(tm_format.format_compact_tokens(s.tokens), "num_s") for s in every)
+    pct_w = max(S(30), m("100%", "num_s"))
+    x0 = S(14)
+    bar_w = S(DAY_BAR_MAX)
+    col_w = S(14) + label_w + S(8) + bar_w + S(8) + val_w + S(8) + pct_w
+    side = len(groups) > 1 and x0 + 2 * col_w + S(32) <= right
+    if not side and x0 + col_w > right:
+        bar_w = max(S(24), bar_w - (x0 + col_w - right))
+        col_w = S(14) + label_w + S(8) + bar_w + S(8) + val_w + S(8) + pct_w
+    y0 = y + S(4)
+    pad = S(6)
+    start = len(ops.items)
+    if side:
+        bottoms = [_day_list(ops, x0 + i * (col_w + S(32)), y0 + pad, ctx, t, ss, k, label_w, bar_w, val_w, pct_w)
+                   for i, (t, ss, k) in enumerate(groups)]
+        y1 = max(bottoms)
+    else:
+        y1 = y0 + pad
+        for i, (t, ss, k) in enumerate(groups):
+            if i:
+                y1 += S(4)
+            y1 = _day_list(ops, x0, y1, ctx, t, ss, k, label_w, bar_w, val_w, pct_w)
+    y1 += pad
+    # 底色铺在最前面（画在内容下层）
+    ops.items.insert(start, ("rect", (0, y0, right, y1), {"fill": p["sunken"], "outline": "", "width": 0}))
+    return y1 + S(4)
 
 
 # ---------------------------------------------------------------- 一张卡片
@@ -921,6 +1132,14 @@ def build_card(sid: str, section, ctx: Ctx) -> Ops:
     ops.text(0, cy, SECTION_TITLES.get(sid, sid), "bold", p["ink"])
     title_w = ctx.measure(SECTION_TITLES.get(sid, sid), "bold")
     y = top + th + S(8)
+    if (sid != "quota" and section is not None and getattr(section, "status", "") == "unsupported"
+            and not getattr(section, "rows", ())):
+        # 该周期不提供此明细：只占标题一行，提示跟在标题后面
+        hx = title_w + S(14)
+        ops.text(hx, cy, truncate_text(_status_text("unsupported"), ctx.w - hx, ctx.measure, "small"),
+                 "small", p["ink2"])
+        ops.h = int(math.ceil(top + th + S(12)))
+        return ops
     if sid == "trend" and section is not None and section.status == "ready" and section.points:
         cw = trend_controls_width(ctx)
         if title_w + S(16) + cw <= ctx.w:
@@ -929,7 +1148,7 @@ def build_card(sid: str, section, ctx: Ctx) -> Ops:
             _trend_controls(ops, y + th / 2, ctx, ctx.w)
             y += th + S(8)
     elif sid == "quota" and section is not None and section.accounts:
-        ops.text(ctx.w, cy, "剩余", "small", p["ink2"], anchor="e")
+        ops.text(quota_columns(_quota_rows(section, ctx), ctx)["value_x"], cy, "剩余", "small", p["ink2"])
     elif section is not None and _partial(section):
         ops.text(ctx.w, cy, "部分数据", "small", p["ink2"], anchor="e")
     if section is None:
