@@ -450,10 +450,10 @@ class StudioLayoutTests(StudioCase):
         self.assertEqual(page.push_btn.text(), "推送")
         self.assertFalse(page.push_btn.isEnabled() is None)
         # 工具栏图标不再复用（对齐 / 停靠 / 重命名 / 吸附 各不相同）
-        icons = [page.rename_btn.icon_name, page.snap_btn.icon_name,
+        icons = [page.layout_menu_btn.icon_name, page.snap_btn.icon_name,
                  page.align_btn.icon_name, page.undo_btn.icon_name, page.redo_btn.icon_name]
         self.assertEqual(len(set(icons)), len(icons))
-        for btn in (page.rename_btn, page.snap_btn, page.align_btn, page.undo_btn,
+        for btn in (page.layout_menu_btn, page.snap_btn, page.align_btn, page.undo_btn,
                     page.more_btn, page.refresh_btn):
             self.assertTrue(btn.toolTip(), btn.icon_name)
         # 刷新按钮走「重读数据后重画」

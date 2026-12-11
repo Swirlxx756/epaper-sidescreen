@@ -749,7 +749,7 @@ class SidebarShell(QWidget):
         self._collapsed = False
         self._side = "right" if side == "right" else "left"
         self._hint = shortcut_hint
-        self._side_name = side_name or ("右侧栏" if self._side == "right" else "侧栏")
+        self._side_name = side_name or ("右侧栏" if self._side == "right" else "左侧栏")
         self.setObjectName("Sidebar")
         self.setFixedWidth(self._width)
         self._outer = QVBoxLayout(self)
@@ -763,7 +763,8 @@ class SidebarShell(QWidget):
         self.title_label = ElideLabel(title, self._head)
         self.title_label.setObjectName("H2")
         self.title_label.setFont(theme.font(theme.base_pt + 1.5, True))
-        self.collapse_btn = IconButton(self._head, theme, "menu", self._toggle, size=26, icon_size=17)
+        icon = "side_r" if self._side == "right" else "side_l"
+        self.collapse_btn = IconButton(self._head, theme, icon, self._toggle, size=26, icon_size=17)
         self.collapse_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if self._side == "right":
             hl.addWidget(self.collapse_btn)
@@ -785,7 +786,7 @@ class SidebarShell(QWidget):
         self._rail_layout = QVBoxLayout(self._rail)
         self._rail_layout.setContentsMargins(4, 6, 4, 8)
         self._rail_layout.setSpacing(4)
-        self.expand_btn = IconButton(self._rail, theme, "menu", self._toggle, size=30, icon_size=18)
+        self.expand_btn = IconButton(self._rail, theme, icon, self._toggle, size=30, icon_size=18)
         self.expand_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._rail_layout.addWidget(self.expand_btn, 0, Qt.AlignmentFlag.AlignHCenter)
         self._rail_layout.addStretch(1)

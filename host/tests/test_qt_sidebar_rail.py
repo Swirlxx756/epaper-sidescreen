@@ -39,7 +39,7 @@ class SidebarShellTests(unittest.TestCase):
         self.assertIn("Ctrl+Shift+B", shell.expand_btn.toolTip())
         left = SidebarShell(theme, title="x")
         self.assertIs(left._head.layout().itemAt(1).widget(), left.collapse_btn)
-        self.assertEqual(left.collapse_btn.toolTip(), "收起侧栏 · Ctrl+B")
+        self.assertEqual(left.collapse_btn.toolTip(), "收起左侧栏 · Ctrl+B")
 
     def test_rail_set_replaces_buttons(self):
         from PySide6.QtWidgets import QToolButton
@@ -80,7 +80,7 @@ class RailModeTests(parity.QtCase):
         self.assertEqual(keys, win._detail_visible_ids())
         self.assertTrue(keys)
         win._on_data_tab("studio")
-        self.assertEqual(win.sidebar.rail_keys(), ["library", "layout", "undo", "redo", "push"])
+        self.assertEqual(win.sidebar.rail_keys(), ["undo", "redo", "layout", "library", "push"])
         win._on_data_tab("preview")
         self.assertEqual(win.sidebar.rail_keys(), ["auto", "dash", "weather", "todo", "studio"])
 

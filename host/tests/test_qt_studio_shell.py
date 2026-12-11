@@ -70,17 +70,18 @@ class StudioShellTests(StudioCase):
         self.app.processEvents()
         self.assertEqual(page.dock.width(), 44)
 
-    def test_folding_both_collapses_dock(self):
+    def test_folding_both_keeps_dock_open(self):
         page, _ = self.make_studio()
         page.toggle_panel("layers")
-        self.assertFalse(page.dock.collapsed)
         page.toggle_panel("props")
-        self.assertTrue(page.dock.collapsed)
-        self.assertTrue(page.controller.ui_prefs()["dock_collapsed"])
-        # 再展开时不能露出两块都折叠的空面板
+        self.assertFalse(page.dock.collapsed)
+        self.assertFalse(page.controller.ui_prefs().get("dock_collapsed"))
+        self.assertEqual(page._dock_folded(), ["layers", "props"])
+        # 收起再展开：保持两块折叠的状态，不擅自展开
+        page.toggle_dock()
         page.toggle_dock()
         self.assertFalse(page.dock.collapsed)
-        self.assertEqual(page._dock_folded(), [])
+        self.assertEqual(page._dock_folded(), ["layers", "props"])
 
     def test_headers_packed_at_top(self):
         page, _ = self.make_studio()
@@ -98,7 +99,7 @@ class StudioShellTests(StudioCase):
         page, _ = self.make_studio()
         page.toggle_panel("props")
         page.toggle_panel("layers")
-        self.assertTrue(page.dock.collapsed)
+        page.set_dock_collapsed(True)
         page.dock.rail_clicked.emit("props")
         self.app.processEvents()
         self.assertFalse(page.dock.collapsed)
@@ -109,11 +110,12 @@ class StudioShellTests(StudioCase):
     def test_toolbar_lives_in_sidebar(self):
         page, _ = self.make_studio()
         self.assertFalse(hasattr(page, "toolbar"))
-        for name in ("layout_box", "rename_btn", "new_btn", "dup_btn", "del_btn", "undo_btn", "redo_btn",
-                     "snap_btn", "grid_box", "zoom_box", "align_btn", "refresh_btn", "push_btn", "more_btn"):
+        for name in ("layout_box", "layout_menu_btn", "undo_btn", "redo_btn",
+                     "snap_btn", "grid_box", "zoom_box", "align_btn", "sample"):
             self.assertTrue(_is_inside(getattr(page, name), page.sidebar), name)
         self.assertTrue(_is_inside(page.library, page.sidebar))
-        self.assertFalse(_is_inside(page.push_btn, page))
+        for name in ("refresh_btn", "push_btn", "more_btn"):   # 推送一组在画布底部状态栏
+            self.assertTrue(_is_inside(getattr(page, name), page.status_bar), name)
         self.assertEqual(page.undo_btn.icon_name, "undo")
         self.assertEqual(page.redo_btn.icon_name, "redo")
 
@@ -124,7 +126,7 @@ class StudioShellTests(StudioCase):
             page.sidebar.resize(w, 700)
             page.sidebar.show()
             self.app.processEvents()
-            for name in ("layout_box", "del_btn", "align_btn", "zoom_box", "push_btn", "more_btn"):
+            for name in ("layout_box", "layout_menu_btn", "align_btn", "zoom_box", "sample"):
                 btn = getattr(page, name)
                 r = btn.mapTo(page.sidebar, btn.rect().topRight())
                 self.assertLessEqual(r.x(), w, (w, name))
@@ -135,7 +137,7 @@ class StudioShellTests(StudioCase):
         page, _ = self.make_studio()
         page.sidebar.show()
         page.edit_component(None)
-        self.assertTrue(page.tools.isHidden())
+        self.assertTrue(page.layout_section.isHidden())
         self.assertTrue(page.component_edit_bar.isVisible())
 
     def test_canvas_background_matches_page(self):
@@ -269,19 +271,20 @@ class StudioShellRegressionTests(StudioCase):
         self.assertEqual(page.controller.ui_prefs().get("dock_folded"), before.get("dock_folded"))
         self.assertEqual(page.controller.ui_prefs().get("dock_collapsed"), before.get("dock_collapsed"))
         self.assertTrue(page.controller.editing_component)
-        self.assertTrue(page.tools.isHidden())
+        self.assertTrue(page.layout_section.isHidden())
         self.assertTrue(page.component_edit_bar.isVisible())
         page.on_cancel_component()           # 同步后仍能正常退出编辑（之前 _comp_saved=None 会 TypeError）
         self.assertFalse(page.controller.editing_component)
-        self.assertFalse(page.tools.isHidden())
+        self.assertFalse(page.layout_section.isHidden())
         self.assertFalse(page.component_edit_bar.isVisible())
         self.assertFalse(page.controller.can_undo() if hasattr(page.controller, "can_undo") else page.controller._undo)
 
-    def test_expand_with_both_folded_unfolds(self):
+    def test_expand_with_both_folded_keeps_folds(self):
         page, _ = self.make_studio()
-        page._apply_dock_folded(["layers", "props"], save=False)
+        page._apply_dock_folded(["layers", "props"])
+        page.set_dock_collapsed(True)
         page.set_dock_collapsed(False)
-        self.assertEqual(page._dock_folded(), [])
+        self.assertEqual(page._dock_folded(), ["layers", "props"])
 
 
 @unittest.skipUnless(HAS_QT, "PySide6 未安装")

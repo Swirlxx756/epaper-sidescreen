@@ -828,8 +828,8 @@ class MainWindow(QMainWindow):
 
     _PAGE_RAIL = (("auto", "auto"), ("dash", "dash"), ("weather", "weather"),
                   ("todo", "todo"), ("studio", "studio"))
-    _STUDIO_RAIL = (("library", "library", "组件库"), ("layout", "layout", "布局"),
-                    ("undo", "undo", "撤销"), ("redo", "redo", "重做"), ("push", "push", "推送"))
+    _STUDIO_RAIL = (("undo", "undo", "撤销"), ("redo", "redo", "重做"), ("layout", "layout", "布局"),
+                    ("library", "library", "组件"), ("push", "push", "推送"))
 
     def _left_mode(self) -> str:
         active = self.data_seg.active

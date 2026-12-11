@@ -142,7 +142,7 @@ class StudioGapTests(QtCase):
 
     def test_layout_rename_entry(self):
         page, _ = self._studio()
-        self.assertTrue(hasattr(page, "rename_btn") and hasattr(page, "_rename_layout"))
+        self.assertTrue(hasattr(page, "layout_menu_btn") and hasattr(page, "_rename_layout"))
         with mock.patch("PySide6.QtWidgets.QInputDialog.getText", return_value=("第二版", True)):
             page._rename_layout()
         self.assertIn("第二版", [page.layout_box.itemText(i) for i in range(page.layout_box.count())])
@@ -166,7 +166,7 @@ class StudioGapTests(QtCase):
         page.edit_component(None)
         self.assertTrue(page.controller.editing_component)
         self.assertTrue(page.component_edit_bar.isVisible())
-        self.assertTrue(page.tools.isHidden())
+        self.assertTrue(page.layout_section.isHidden())
         page.controller.insert_card("preset:classic:e1", 10, 10)
         page.comp_name_edit.setText("组件甲")
         page._save_timer.stop()
@@ -178,7 +178,7 @@ class StudioGapTests(QtCase):
         self.app.processEvents()
         self.assertFalse(page.controller.editing_component)
         self.assertFalse(page.component_edit_bar.isVisible())
-        self.assertFalse(page.tools.isHidden())
+        self.assertFalse(page.layout_section.isHidden())
         self.assertTrue(emitted)
         names = [c["name"] for g in page.controller.library_groups() for c in g["cards"]]
         self.assertIn("组件甲", names)

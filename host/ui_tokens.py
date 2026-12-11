@@ -37,7 +37,10 @@ ICON_NAMES = ("auto", "dash", "weather", "todo", "studio", "general", "log",
               "plus", "close", "more", "check", "save", "wifi", "chip", "menu",
               "pencil", "grid", "align", "panel", "popout", "star",
               "models", "quota", "tools", "projects", "sessions", "devices", "trend", "layout",
-              "library", "layers", "props", "undo", "redo", "push")
+              "library", "layers", "props", "undo", "redo", "push",
+              "side_l", "side_r",
+              "el_text", "el_rect", "el_line", "el_bar", "el_ring", "el_chart", "el_icon",
+              "el_image", "el_list")
 _ICON_CACHE: dict = {}
 
 
@@ -284,6 +287,43 @@ def line_icon(name: str, px: int, color: str):
             seg((9, 20), (15, 20))
             seg((12, 6.5), (12, 13))
             seg((8.8, 9.7), (12, 6.5), (15.2, 9.7))
+        elif name in ("side_l", "side_r"):
+            # 侧栏开合：圆角方框 + 靠侧栏一边的一条短竖线（右侧栏镜像）
+            box(3, 4.5, 21, 19.5, 3)
+            xs = 16.5 if name == "side_r" else 7.5
+            seg((xs, 9), (xs, 15))
+        elif name == "el_text":          # 元素：文字
+            seg((5, 6), (19, 6))
+            seg((12, 6), (12, 19))
+            seg((9.5, 19), (14.5, 19))
+        elif name == "el_rect":          # 元素：矩形
+            box(4, 6, 20, 18, 1.8)
+        elif name == "el_line":          # 元素：线条
+            seg((4, 18), (20, 6))
+        elif name == "el_bar":           # 元素：进度条
+            box(3, 9, 21, 15, 3)
+            d.rounded_rectangle([3 * u, 9 * u, 14 * u, 15 * u], radius=3 * u, fill=col)
+        elif name == "el_ring":          # 元素：圆环（部分填满）
+            arc(12, 12, 7.5, 0, 360)
+            d.arc([4.5 * u - lw, 4.5 * u - lw, 19.5 * u + lw, 19.5 * u + lw], 270, 90,
+                  fill=col, width=lw * 2)
+        elif name == "el_chart":         # 元素：柱状图
+            for x, top in ((6, 13), (10.5, 8), (15, 11), (19, 5)):
+                seg((x, 20), (x, top))
+        elif name == "el_icon":          # 元素：图标（太阳）
+            arc(12, 12, 3.6, 0, 360)
+            for i in range(8):
+                a = i * math.pi / 4
+                seg((12 + 6.2 * math.cos(a), 12 + 6.2 * math.sin(a)),
+                    (12 + 8.4 * math.cos(a), 12 + 8.4 * math.sin(a)))
+        elif name == "el_image":         # 元素：图片（山 + 太阳）
+            box(3.5, 5, 20.5, 19, 2)
+            seg((3.5, 17), (9, 11.5), (13, 15.5), (15.5, 13), (20.5, 17.5))
+            dot(15.5, 9, 1.5)
+        elif name == "el_list":          # 元素：列表
+            for y in (7, 12, 17):
+                dot(5.5, y, 1.3)
+                seg((9, y), (19.5, y))
         else:
             _ICON_CACHE[key] = None
             return None

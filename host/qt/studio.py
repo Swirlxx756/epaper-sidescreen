@@ -27,6 +27,7 @@ from .widgets import ComboBox, DOCK_SPLIT_QSS, HairLine, IconButton, ScrollArea,
 log = logging.getLogger("epaper_host.qt.studio")
 
 CARD_MIME = "application/x-epaper-studio-card"
+ELEMENT_MIME = "application/x-epaper-studio-element"
 
 _TYPE_LABELS = dict(studio_model.ELEMENT_TYPES)
 
@@ -187,7 +188,29 @@ class StudioCanvas(QWidget):
         p.drawRect(paper)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self._paint_overlay(p, o, z)
+        if self._ctl.editing_component and not self._ctl._els():
+            self._paint_empty_hint(p, paper)
         p.end()
+
+    EMPTY_HINT = ("① 从左侧「基础元素」点一下或拖进来",
+                  "② 选中元素，在右侧「属性」里绑定数据字段",
+                  "③ 点上方「保存」，组件会出现在「我的组件」")
+
+    def _paint_empty_hint(self, p: QPainter, paper: QRectF) -> None:
+        """组件编辑模式下画布还是空的：在纸面下方提示三步做法。"""
+        p.setPen(QColor(self._theme.ink2))
+        p.setFont(self._theme.font(self._theme.base_pt - 0.5))
+        fm = QFontMetrics(p.font())
+        lh = fm.height() + 4
+        block_h = lh * len(self.EMPTY_HINT)
+        w = max(fm.horizontalAdvance(t) for t in self.EMPTY_HINT)
+        if paper.height() >= block_h + 16 and paper.width() >= w + 16:
+            y = paper.center().y() - block_h / 2      # 纸面够大：写在纸面中间
+        else:
+            y = min(paper.bottom() + 14, self.height() - block_h - 6)   # 纸面太小：写在下方
+        x = paper.center().x() - w / 2
+        for i, t in enumerate(self.EMPTY_HINT):
+            p.drawText(QPointF(x, y + fm.ascent() + i * lh), t)
 
     def _paint_overlay(self, p: QPainter, o: QPointF, z: float) -> None:
         ctl = self._ctl
@@ -402,15 +425,117 @@ class StudioCanvas(QWidget):
 
     # -- 拖放 ---------------------------------------------------------------
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if event.mimeData().hasFormat(CARD_MIME):
+        md = event.mimeData()
+        if md.hasFormat(CARD_MIME) or md.hasFormat(ELEMENT_MIME):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        md = event.mimeData()
+        if md.hasFormat(CARD_MIME) or md.hasFormat(ELEMENT_MIME):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        card_id = bytes(event.mimeData().data(CARD_MIME)).decode("utf-8", "ignore")
+        md = event.mimeData()
         x, y = self.to_logical(event.position())
-        if self._ctl.insert_card(card_id, int(x), int(y)):
-            self._changed()
+        if md.hasFormat(ELEMENT_MIME):
+            type_ = bytes(md.data(ELEMENT_MIME)).decode("utf-8", "ignore")
+            if self.drop_element(type_, x, y):
+                self._changed()
+        else:
+            card_id = bytes(md.data(CARD_MIME)).decode("utf-8", "ignore")
+            if self._ctl.insert_card(card_id, int(x), int(y)):
+                self._changed()
         event.acceptProposedAction()
+
+    def drop_element(self, type_: str, x: float, y: float) -> bool:
+        """在逻辑坐标 (x, y) 处放一个基础元素（以落点为中心，夹在画布内）。"""
+        if type_ not in dict(PALETTE_ELEMENTS):
+            return False
+        w, h = studio_model.default_size(type_)
+        cw, ch = self._ctl.canvas_size
+        nx = int(max(0, min(cw - w, x - w / 2)))
+        ny = int(max(0, min(ch - h, y - h / 2)))
+        self._ctl.add_element(type_, nx, ny)
+        return True
+
+
+# 基础元素面板：(类型, 图标)。component / classic 走组件库，不在这里。
+PALETTE_ELEMENTS: tuple[tuple[str, str], ...] = (
+    ("text", "el_text"), ("rect", "el_rect"), ("line", "el_line"), ("bar", "el_bar"),
+    ("ring", "el_ring"), ("chart", "el_chart"), ("icon", "el_icon"), ("image", "el_image"),
+    ("list", "el_list"),
+)
+
+
+class ElementTile(QToolButton):
+    """基础元素小方块：点击插到画布中间，拖动放到指定位置。"""
+
+    picked = Signal(str)
+
+    def __init__(self, theme: Theme, type_: str, icon: str, parent=None) -> None:
+        super().__init__(parent)
+        self.type_ = type_
+        self._press: QPoint | None = None
+        label = _TYPE_LABELS.get(type_, type_)
+        self.setText(label)
+        self.setIcon(theme.icon(icon, 18))
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        self.setFont(theme.font(theme.base_pt - 1.5))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setToolTip(f"添加{label}：点一下放到画布中间，或拖到画布上")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(46)
+        self.setStyleSheet(
+            "QToolButton{border:none;border-radius:5px;padding:3px 0;}"
+            f"QToolButton:hover{{background:{theme.hover};}}")
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (self._press is not None and event.buttons() & Qt.MouseButton.LeftButton
+                and (event.position().toPoint() - self._press).manhattanLength()
+                >= QApplication.startDragDistance()):
+            self._press = None
+            self.setDown(False)
+            drag = QDrag(self)
+            mime = QMimeData()
+            mime.setData(ELEMENT_MIME, self.type_.encode("utf-8"))
+            drag.setMimeData(mime)
+            drag.setPixmap(self.icon().pixmap(22, 22))
+            drag.exec(Qt.DropAction.CopyAction)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        clicked = self._press is not None and self.rect().contains(event.position().toPoint())
+        self._press = None
+        super().mouseReleaseEvent(event)
+        if clicked and event.button() == Qt.MouseButton.LeftButton:
+            self.picked.emit(self.type_)
+
+
+class ElementPalette(QWidget):
+    """九种基础元素，5 列网格。"""
+
+    element_picked = Signal(str)
+    COLS = 5
+
+    def __init__(self, theme: Theme, parent=None) -> None:
+        super().__init__(parent)
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(2)
+        grid.setVerticalSpacing(2)
+        self.tiles: dict[str, ElementTile] = {}
+        for i, (type_, icon) in enumerate(PALETTE_ELEMENTS):
+            tile = ElementTile(theme, type_, icon, self)
+            tile.picked.connect(self.element_picked.emit)
+            self.tiles[type_] = tile
+            grid.addWidget(tile, i // self.COLS, i % self.COLS)
 
 
 class LibraryCard(QWidget):
@@ -424,12 +549,36 @@ class LibraryCard(QWidget):
         self._pm = pixmap
         self.setFixedHeight(58)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(f"{card.get('name')} · {card.get('w')}×{card.get('h')}")
+        self.setToolTip(f"{card.get('name')} · {card.get('w')}×{card.get('h')}\n点击插入，拖到画布指定位置")
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._click_timer = QTimer(self)
         self._click_timer.setSingleShot(True)
         self._click_timer.setInterval(max(120, QApplication.doubleClickInterval()))
         self._click_timer.timeout.connect(lambda: self.clicked.emit(str(self.card.get("id"))))
+        tip = ("编辑（内置组件会另存一份到「我的组件」）" if card.get("builtin")
+               else "编辑这个组件")
+        self.edit_btn = IconButton(self, theme, "pencil", self._request_edit, size=24, icon_size=14,
+                                   tooltip=tip)
+        self.edit_btn.hide()                 # 鼠标移上来才出现
+
+    def _request_edit(self) -> None:
+        self._click_timer.stop()
+        self.edit_requested.emit(str(self.card.get("id")))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.edit_btn.move(self.width() - self.edit_btn.width() - 5, 5)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self.edit_btn.show()
+        self.edit_btn.raise_()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self.edit_btn.hide()
+        self.update()
+        super().leaveEvent(event)
 
     def set_pixmap(self, pm: QPixmap) -> None:
         self._pm = pm
@@ -456,7 +605,7 @@ class LibraryCard(QWidget):
         p.setFont(self._theme.font(self._theme.base_pt - 0.5))
         fm = QFontMetrics(p.font())
         text = fm.elidedText(str(self.card.get("name") or ""), Qt.TextElideMode.ElideRight,
-                             int(self.width() - 94))
+                             int(self.width() - 94 - (28 if hover else 0)))
         p.drawText(QPointF(86, 24), text)
         p.setPen(QColor(self._theme.ink2))
         p.setFont(self._theme.font(self._theme.base_pt - 2))
@@ -482,15 +631,17 @@ class LibraryCard(QWidget):
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
-            self._click_timer.stop()
-            self.edit_requested.emit(str(self.card.get("id")))
+            self._request_edit()
         super().mouseDoubleClickEvent(event)
 
 
 class LibraryPanel(QWidget):
+    """左侧栏「组件」区：新建组件 + 搜索、基础元素、组件库分组（我的组件在最前、默认展开）。"""
+
     card_picked = Signal(str)
     card_edit_requested = Signal(str)
     new_component_requested = Signal()
+    element_picked = Signal(str)
 
     def __init__(self, theme: Theme, page: "StudioPage", parent=None) -> None:
         super().__init__(parent)
@@ -499,35 +650,33 @@ class LibraryPanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(5)
+        self.new_component_btn = IconButton(self, theme, "plus", self.new_component_requested.emit,
+                                            text="新建组件", size=27, icon_size=15,
+                                            tooltip="从空白画布开始做一个组件：加基础元素 → 绑定数据 → 保存")
+        top.addWidget(self.new_component_btn)
         self.search = QLineEdit(self)
         self.search.setPlaceholderText("搜索组件…")
         self.search.textChanged.connect(lambda _t: self.rebuild())
-        lay.addWidget(self.search)
-        from PySide6.QtWidgets import QCheckBox
-        self.sample = QCheckBox("样例数据", self)
-        self.sample.setToolTip("设计时用样例数据填满组件")
-        self.sample.setChecked(bool(getattr(page.controller, "sample_data", False)))
-        self.sample.toggled.connect(self._toggle_sample)
-        lay.addWidget(self.sample)
-        comp_row = QHBoxLayout()
-        comp_row.setContentsMargins(0, 0, 0, 0)
-        comp_row.setSpacing(4)
-        self.new_component_btn = IconButton(self, theme, "plus", self.new_component_requested.emit,
-                                            text="新建组件", size=27, icon_size=15,
-                                            tooltip="从空白画布开始做一个组件")
-        comp_row.addWidget(self.new_component_btn)
-        comp_row.addStretch(1)
-        lay.addLayout(comp_row)
+        top.addWidget(self.search, 1)
+        lay.addLayout(top)
+        self.elements_label = self._sub("基础元素")
+        lay.addWidget(self.elements_label)
+        self.palette = ElementPalette(theme, self)
+        self.palette.element_picked.connect(self.element_picked.emit)
+        lay.addWidget(self.palette)
+        lay.addWidget(self._sub("组件库"))
         self.scroll = ScrollArea(theme, self, margins=(0, 0, 2, 0), spacing=4)
         lay.addWidget(self.scroll, 1)
         self.rebuild()
 
-    def _toggle_sample(self, on: bool) -> None:
-        try:
-            self._page.controller.set_sample_data(bool(on))
-            self._page.request_render(full=True)
-        except Exception:  # noqa: BLE001
-            pass
+    def _sub(self, text: str) -> QLabel:
+        lab = QLabel(text, self)
+        lab.setObjectName("Muted")
+        lab.setFont(self._theme.font(self._theme.base_pt - 1))
+        return lab
 
     def rebuild(self) -> None:
         body = self.scroll.body
@@ -539,9 +688,11 @@ class LibraryPanel(QWidget):
         query = self.search.text().strip().lower()
         ctl = self._page.controller
         for group in ctl.library_groups():
-            cards = [c for c in group.get("cards") or []
+            all_cards = group.get("cards") or []
+            cards = [c for c in all_cards
                      if not query or query in str(c.get("name", "")).lower()]
-            if not cards:
+            mine_empty = group["id"] == studio_model.DEFAULT_GROUP_ID and not all_cards and not query
+            if not cards and not mine_empty:
                 continue
             head = QToolButton(body)
             head.setCheckable(True)
@@ -557,6 +708,15 @@ class LibraryPanel(QWidget):
             holder_layout.setSpacing(3)
             holder.setVisible(head.isChecked())
             holder.setProperty("cards_ready", False)
+            if mine_empty:
+                hint = QLabel("还没有自己的组件。点「新建组件」从空白开始，"
+                              "或在画布上选中元素后点右侧的「存为组件」。", holder)
+                hint.setObjectName("Muted")
+                hint.setWordWrap(True)
+                hint.setFont(self._theme.font(self._theme.base_pt - 1))
+                holder_layout.addWidget(hint)
+                holder.setProperty("cards_ready", True)
+                self.empty_hint = hint
             head.toggled.connect(lambda on, gid=group["id"], box=holder, h=head, cs=cards:
                                  self._toggle(gid, box, h, cs, on))
             self.scroll.vbox.addWidget(head)
@@ -610,7 +770,15 @@ class PropsPanel(QWidget):
         self.save_card_btn = QPushButton("存为组件", self)
         self.save_card_btn.setToolTip("把选中的元素存进组件库的「我的组件」")
         self.save_card_btn.clicked.connect(page.on_save_card)
-        lay.addWidget(self.save_card_btn)
+        self.explode_btn = QPushButton("拆成元素", self)
+        self.explode_btn.setToolTip("把成品组件拆成一组文字 / 线条等基础元素，可以逐个修改，再存为自己的组件")
+        self.explode_btn.clicked.connect(page._explode)
+        btns = QHBoxLayout()
+        btns.setContentsMargins(0, 0, 0, 0)
+        btns.setSpacing(5)
+        btns.addWidget(self.save_card_btn, 1)
+        btns.addWidget(self.explode_btn, 1)
+        lay.addLayout(btns)
         self.scroll = ScrollArea(theme, self, margins=(0, 0, 2, 0), spacing=6)
         lay.addWidget(self.scroll, 1)
 
@@ -623,10 +791,12 @@ class PropsPanel(QWidget):
             w = item.widget()
             if w is not None:
                 w.setParent(None)
+        self.explode_btn.setVisible(False)
         if not eid:
-            self.save_card_btn.setEnabled(False)
-            self.save_card_btn.setVisible(False)
-            empty = QLabel("未选择", self.scroll.body)
+            n = len(self._page.controller.selection)
+            self.save_card_btn.setEnabled(n > 1)
+            self.save_card_btn.setVisible(n > 1)     # 多选时也能直接存为组件
+            empty = QLabel(f"已选 {n} 个元素" if n > 1 else "未选择", self.scroll.body)
             empty.setObjectName("Muted")
             empty.setFont(self._theme.font(self._theme.base_pt - 1))
             self.scroll.vbox.addWidget(empty)
@@ -637,6 +807,7 @@ class PropsPanel(QWidget):
         e = self._page.controller.get(eid)
         if e is None:
             return
+        self.explode_btn.setVisible(e.get("type") == "component")
         self._loading = True
         name = QLineEdit(str(e.get("name") or ""), self.scroll.body)
         name.editingFinished.connect(lambda: self._set_meta("name", name.text()))
@@ -1000,7 +1171,7 @@ class StudioPage(QWidget):
         self._theme = theme
         self._ctl = controller
         self._life = Lifecycle()
-        self.expanded_groups: set[str] = set()
+        self.expanded_groups: set[str] = {studio_model.DEFAULT_GROUP_ID}   # 「我的组件」默认展开
         self._last_msgs: dict = last_msgs or {}
         self.controller = studio_editor.EditorController(
             studio_cfg, app_cfg=app_cfg or {}, last_msgs=self._last_msgs)
@@ -1026,92 +1197,101 @@ class StudioPage(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # 左侧栏（主窗口 / 独立窗口放进 SidebarShell）：布局 / 编辑 / 推送 三组控件 + 组件库。
+        # 左侧栏（主窗口 / 独立窗口放进 SidebarShell），从上到下：
+        #   编辑工具（无标题）→ 布局 → 组件（新建 / 搜索、基础元素、组件库，占满剩余高度）。
+        # 推送 / 刷新 / 更多在画布底部状态栏。组件编辑模式下隐藏「布局」。
         self.sidebar = QWidget()
         sl = QVBoxLayout(self.sidebar)
         sl.setContentsMargins(10, 2, 7, 8)
         sl.setSpacing(8)
-        self.tools = QWidget(self.sidebar)          # 组件编辑模式下整体隐藏
-        tl = QVBoxLayout(self.tools)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.setSpacing(8)
 
-        def section(text: str):
-            lab = QLabel(text, self.tools)
-            lab.setFont(theme.font(theme.base_pt, True))
-            tl.addWidget(lab)
+        def block(parent_layout):
+            w = QWidget(self.sidebar)
+            v = QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(6)
+            parent_layout.addWidget(w)
+            return w, v
 
-        def row(*, spacing: int = 5):
-            w = QWidget(self.tools)
+        def row(holder, v, *, spacing: int = 5):
+            w = QWidget(holder)
             h = QHBoxLayout(w)
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(spacing)
-            tl.addWidget(w)
+            v.addWidget(w)
             return h
 
-        def ib(icon, slot, tip, **kw):
-            return IconButton(self.tools, theme, icon, slot, size=26, icon_size=15, tooltip=tip, **kw)
+        def section(holder, v, text: str):
+            lab = QLabel(text, holder)
+            lab.setFont(theme.font(theme.base_pt, True))
+            v.addWidget(lab)
+            return lab
 
-        section("布局")
-        r = row()
-        self.layout_box = ComboBox(self.tools)
-        self.layout_box.setMinimumWidth(60)
-        self.layout_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.layout_box.currentIndexChanged.connect(self._on_layout)
-        r.addWidget(self.layout_box, 1)
-        self.rename_btn = ib("pencil", self._rename_layout, "重命名布局")
-        self.new_btn = ib("plus", self._new_layout, "新建布局")
-        self.dup_btn = ib("copy", self._dup_layout, "复制布局")
-        self.del_btn = ib("clear", self._del_layout, "删除布局")
-        for b_ in (self.rename_btn, self.new_btn, self.dup_btn, self.del_btn):
-            r.addWidget(b_)
+        def ib(parent, icon, slot, tip, **kw):
+            return IconButton(parent, theme, icon, slot, size=26, icon_size=15, tooltip=tip, **kw)
 
-        section("编辑")
-        r = row()
-        self.undo_btn = ib("undo", lambda: self._undo(), "撤销 Ctrl+Z")
-        self.redo_btn = ib("redo", lambda: self._redo(), "重做 Ctrl+Y")
-        self.snap_btn = ib("grid", self._toggle_snap, "吸附对齐（拖动时按住 Alt 临时关闭）", checkable=True)
+        # ① 编辑工具
+        self.tools, tv = block(sl)
+        r = row(self.tools, tv)
+        self.undo_btn = ib(self.tools, "undo", lambda: self._undo(), "撤销 Ctrl+Z")
+        self.redo_btn = ib(self.tools, "redo", lambda: self._redo(), "重做 Ctrl+Y")
+        self.snap_btn = ib(self.tools, "grid", self._toggle_snap, "吸附对齐（拖动时按住 Alt 临时关闭）",
+                           checkable=True)
         self.snap_btn.setChecked(self.controller.snap_enabled)
-        self.align_btn = ib("align", self._show_align_menu, "对齐 / 分布")
+        self.align_btn = ib(self.tools, "align", self._show_align_menu, "对齐 / 分布")
         for b_ in (self.undo_btn, self.redo_btn, self.snap_btn, self.align_btn):
             r.addWidget(b_)
         r.addStretch(1)
-        r = row()
+        r = row(self.tools, tv)
         self.grid_box = ComboBox(self.tools)
         for step in (1, 2, 4, 8):
             self.grid_box.addItem(f"{step} px", step)
         idx = self.grid_box.findData(getattr(self.controller, "grid_step", 2))
         self.grid_box.setCurrentIndex(max(0, idx))
-        self.grid_box.setMinimumWidth(60)
+        self.grid_box.setMinimumWidth(56)
         self.grid_box.setToolTip("吸附网格档位")
         self.grid_box.currentIndexChanged.connect(self._on_grid_step)
         self.zoom_box = ComboBox(self.tools)
         for label, value in (("适应", 0), ("50%", 0.5), ("75%", 0.75), ("100%", 1.0),
                              ("150%", 1.5), ("200%", 2.0), ("300%", 3.0)):
             self.zoom_box.addItem(label, value)
-        self.zoom_box.setMinimumWidth(60)
+        self.zoom_box.setMinimumWidth(56)
         self.zoom_box.setToolTip("画布缩放")
         self.zoom_box.currentIndexChanged.connect(self._on_zoom)
+        from PySide6.QtWidgets import QCheckBox
+        self.sample = QCheckBox("样例数据", self.tools)
+        self.sample.setToolTip("设计时用样例数据填满组件，看排满时的效果")
+        self.sample.setChecked(bool(getattr(self.controller, "sample_data", False)))
+        self.sample.toggled.connect(self._toggle_sample)
         r.addWidget(self.grid_box, 1)
         r.addWidget(self.zoom_box, 1)
-
-        section("推送")
-        r = row()
-        self.refresh_btn = ib("refresh", self._refresh_data, "刷新数据 · F5")
-        self.push_btn = QPushButton("推送", self.tools)
-        self.push_btn.setObjectName("Primary")
-        self.push_btn.setToolTip("推送画布 · Ctrl+P")
-        self.push_btn.clicked.connect(lambda: self.push_requested.emit(False))
-        self.more_btn = ib("more", self._show_more_menu, "更多")
-        r.addWidget(self.refresh_btn)
-        r.addWidget(self.push_btn, 1)
-        r.addWidget(self.more_btn)
-        sl.addWidget(self.tools)
+        r.addWidget(self.sample)
         sl.addWidget(HairLine(theme))
+
+        # ② 布局（组件编辑模式下隐藏）
+        self.layout_section, lv = block(sl)
+        section(self.layout_section, lv, "布局")
+        r = row(self.layout_section, lv)
+        self.layout_box = ComboBox(self.layout_section)
+        self.layout_box.setMinimumWidth(60)
+        self.layout_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.layout_box.currentIndexChanged.connect(self._on_layout)
+        r.addWidget(self.layout_box, 1)
+        self.layout_menu_btn = ib(self.layout_section, "more", self._show_layout_menu,
+                                  "重命名 / 新建 / 复制 / 删除布局")
+        r.addWidget(self.layout_menu_btn)
+        self.layout_line = HairLine(theme)
+        sl.addWidget(self.layout_line)
+
+        # ③ 组件
+        self.components_title = QLabel("组件", self.sidebar)
+        self.components_title.setFont(theme.font(theme.base_pt, True))
+        sl.addWidget(self.components_title)
         self.library = LibraryPanel(theme, self, self.sidebar)
         self.library.card_picked.connect(self._insert_card)
         self.library.card_edit_requested.connect(self.edit_component)
         self.library.new_component_requested.connect(lambda: self.edit_component(None))
+        self.library.element_picked.connect(self._add_element)
         sl.addWidget(self.library, 1)
 
         self.component_edit_bar = QFrame(self)
@@ -1168,7 +1348,7 @@ class StudioPage(QWidget):
         self._dock_w = max(240 * theme.scale, min(520 * theme.scale, self._dock_w))
         self._dock_size_pending = False
         self.dock = SidebarShell(theme, self.split, title="图层 / 属性", width=int(self._dock_w),
-                                 side="right", shortcut_hint="Ctrl+Shift+B", side_name="右侧面板")
+                                 side="right", shortcut_hint="Ctrl+Shift+B", side_name="右侧栏")
         body = QWidget()
         dl = QVBoxLayout(body)
         dl.setContentsMargins(8, 2, 8, 6)
@@ -1209,23 +1389,33 @@ class StudioPage(QWidget):
         outer.addWidget(self.split, 1)
         self._dock_visible = not bool(prefs.get("dock_collapsed"))
         self._apply_dock_state()
-        folded = list(prefs.get("dock_folded") or [])
-        if self._dock_visible and len({f for f in folded if f in ("layers", "props")}) >= 2:
-            folded = []                       # 旧配置里展开却两块都折叠：不显示空面板
-        self._apply_dock_folded(folded, save=False)
+        self._apply_dock_folded(list(prefs.get("dock_folded") or []), save=False)
         self.split.setSizes([800, int(self._dock_w)])
 
         bottom = QWidget(self)
         bl = QHBoxLayout(bottom)
-        bl.setContentsMargins(10, 4, 10, 5)
-        bl.setSpacing(8)
+        bl.setContentsMargins(10, 3, 8, 4)
+        bl.setSpacing(6)
         self.size_label = QLabel("-- / 32 KB", bottom)
         self.size_label.setObjectName("Num")
         self.size_label.setFont(theme.num_font(theme.base_pt - 0.5, True))
+        self.size_label.setToolTip("推送数据大小 / 上限")
         self.status_label = QLabel("", bottom)
         self.status_label.setObjectName("Muted")
-        bl.addWidget(self.size_label)
         bl.addWidget(self.status_label, 1)
+        bl.addWidget(self.size_label)
+        self.refresh_btn = IconButton(bottom, theme, "refresh", self._refresh_data,
+                                      size=26, icon_size=15, tooltip="刷新数据 · F5")
+        self.push_btn = QPushButton("推送", bottom)
+        self.push_btn.setObjectName("Primary")
+        self.push_btn.setToolTip("推送画布 · Ctrl+P")
+        self.push_btn.clicked.connect(lambda: self.push_requested.emit(False))
+        self.more_btn = IconButton(bottom, theme, "more", self._show_more_menu,
+                                   size=26, icon_size=15, tooltip="更多")
+        bl.addWidget(self.refresh_btn)
+        bl.addWidget(self.push_btn)
+        bl.addWidget(self.more_btn)
+        self.status_bar = bottom
         outer.addWidget(bottom)
 
         self.canvas.changed.connect(self.on_canvas_changed)
@@ -1430,7 +1620,7 @@ class StudioPage(QWidget):
     def _focus_props(self) -> None:
         """双击画布 / 选中元素时确保属性面板可见（但不收起图层）。"""
         folded = [p for p in self._dock_folded() if p != "props"]
-        self._apply_dock_folded(folded, auto_collapse=False)
+        self._apply_dock_folded(folded)
         if not self._dock_visible:
             self.set_dock_collapsed(False)
 
@@ -1456,7 +1646,8 @@ class StudioPage(QWidget):
             folded.append(pid)
         self._apply_dock_folded(folded)
 
-    def _apply_dock_folded(self, folded, *, save: bool = True, auto_collapse: bool = True) -> None:
+    def _apply_dock_folded(self, folded, *, save: bool = True) -> None:
+        """折叠 / 展开图层、属性两块。两块都折叠时只剩两行表头贴顶，右侧栏本身不收起。"""
         folded = [p for p in ("layers", "props") if p in set(folded)]
         for pid, panel in (("layers", self.layers_panel), ("props", self.props_panel)):
             on = pid not in folded
@@ -1474,15 +1665,13 @@ class StudioPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
             self._schedule_save()
-        if save and auto_collapse and len(folded) >= 2 and self._dock_visible:
-            self.set_dock_collapsed(True)
 
     def _on_dock_rail(self, key: str) -> None:
         """点收起轨上的图标：展开右侧面板并展开对应的那个面板。"""
         if key not in ("layers", "props"):
             return
         folded = [p for p in self._dock_folded() if p != key]
-        self._apply_dock_folded(folded, auto_collapse=False)
+        self._apply_dock_folded(folded)
         self.set_dock_collapsed(False)
         target = self.layers_panel.list if key == "layers" else self.props_panel
         try:
@@ -1536,8 +1725,6 @@ class StudioPage(QWidget):
 
     def set_dock_collapsed(self, collapsed: bool, *, save: bool = True) -> None:
         collapsed = bool(collapsed)
-        if not collapsed and len(self._dock_folded()) >= 2:
-            self._apply_dock_folded([], save=save)  # 两块都折叠时展开，不能露出空面板
         if collapsed == (not self._dock_visible):
             return
         self._dock_visible = not collapsed
@@ -1696,7 +1883,8 @@ class StudioPage(QWidget):
     def _sync_edit_mode(self) -> None:
         ed = self.controller.editing_component
         on = bool(ed)
-        self.tools.setVisible(not on)
+        self.layout_section.setVisible(not on)     # 编辑组件时只留编辑工具和「组件」区
+        self.layout_line.setVisible(not on)
         self.component_edit_bar.setVisible(on)
         if on:
             self.comp_name_edit.setText(str(ed.get("name", "")))
@@ -1722,6 +1910,41 @@ class StudioPage(QWidget):
             menu.exec(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
         finally:
             menu.deleteLater()
+
+    def _show_layout_menu(self) -> None:
+        menu = QMenu(self)
+        for label, fn in (("重命名…", self._rename_layout), ("新建布局…", self._new_layout),
+                          ("复制当前布局", self._dup_layout), (None, None), ("删除当前布局…", self._del_layout)):
+            if label is None:
+                menu.addSeparator()
+                continue
+            menu.addAction(label).triggered.connect(lambda _c=False, f=fn: f())
+        btn = self.layout_menu_btn
+        try:
+            menu.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+        finally:
+            menu.deleteLater()
+
+    def _toggle_sample(self, on: bool) -> None:
+        try:
+            self.controller.set_sample_data(bool(on))
+            self.request_render(full=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _add_element(self, type_: str) -> None:
+        """基础元素面板点击：放到画布中间并选中。"""
+        try:
+            self.controller.add_element(type_)
+        except ValueError:
+            return
+        self._changed_from_action()
+        self._focus_props()
+
+    def _explode(self) -> None:
+        if self.controller.explode_selected():
+            self._changed_from_action()
+            self.set_status("已拆成元素，可以逐个修改")
 
     def _open_popout(self) -> None:
         self.popout_requested.emit()
