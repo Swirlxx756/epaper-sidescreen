@@ -980,11 +980,10 @@ def get_cached_hub_data(
     path = Path(os.path.expandvars(str(tm_file))) if tm_file else tm_source.default_tm_file()
     path_str = str(path)
     try:
-        st = path.stat()
+        file_key = tm_source.tm_file_key(path)
     except OSError:
         return None, None, None, 0
 
-    file_key = (st.st_mtime_ns, st.st_size)
     now_dt = now or datetime.now(timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.astimezone()
@@ -1010,9 +1009,7 @@ def get_cached_hub_data(
 
     # 缓存未命中或文件已更新：单次读盘 + JSON 解析
     try:
-        raw = json.loads(path.read_bytes().decode("utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("devices"), dict):
-            raise ValueError("hub file missing 'devices' object")
+        raw = tm_source.read_tm_file(path)
     except (OSError, ValueError) as exc:
         log.debug("hub file %s unreadable: %s", path_str, exc)
         with _HUB_LOCK:

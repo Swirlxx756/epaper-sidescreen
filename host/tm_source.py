@@ -57,6 +57,78 @@ def default_tm_file() -> Path:
     return Path(os.environ.get("APPDATA", "")) / "Token Monitor" / "hub-devices.json"
 
 
+def _actual_file(path: Path) -> Path:
+    """新版 Token Monitor 改存同名 .sqlite（json 被改名为 .bak）：json 不在就读 sqlite。"""
+    alt = path.with_suffix(".sqlite")
+    return alt if not path.exists() and alt.exists() else path
+
+
+def tm_file_key(path: Path) -> tuple:
+    """文件变更键；sqlite 连同 -wal 一起算（新写入先落在 wal 里）。不存在时抛 OSError。"""
+    path = _actual_file(path)
+    st = path.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    wal = path.with_name(path.name + "-wal")
+    if path.suffix == ".sqlite" and wal.exists():
+        w = wal.stat()
+        key += (w.st_mtime_ns, w.st_size)
+    return key
+
+
+def read_tm_file(path: Path) -> dict:
+    """读 hub-devices（json 或 sqlite）-> 原 hub-devices.json 结构的 dict。
+
+    sqlite 的 hub_records(name, part, value)：name + part 两个 JSON 数组拼起来是
+    原 JSON 里的路径（int 为列表下标），value 是该路径上的 JSON 值。
+    出错抛 OSError / ValueError。
+    """
+    path = _actual_file(path)
+    if path.suffix != ".sqlite":
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    else:
+        import sqlite3
+
+        try:
+            con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+            try:
+                rows = con.execute("SELECT name, part, value FROM hub_records").fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            raise OSError(f"sqlite: {e}") from e
+        recs = sorted(((json.loads(n) + json.loads(p), json.loads(v)) for n, p, v in rows),
+                      key=lambda r: len(r[0]))
+        data = {}
+        for keys, val in recs:  # 先浅后深，深层合并进浅层
+            if not keys:
+                data = _deep_merge(data, val)
+                continue
+            cur = data
+            for k, nxt in zip(keys, keys[1:]):
+                if isinstance(cur, list):
+                    cur.extend([None] * (k + 1 - len(cur)))
+                if cur[k] is None if isinstance(cur, list) else k not in cur:
+                    cur[k] = [] if isinstance(nxt, int) else {}
+                cur = cur[k]
+            k = keys[-1]
+            if isinstance(cur, list):
+                cur.extend([None] * (k + 1 - len(cur)))
+                cur[k] = val if cur[k] is None else _deep_merge(cur[k], val)
+            else:
+                cur[k] = _deep_merge(cur[k], val) if k in cur else val
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), dict):
+        raise ValueError("no 'devices' object")
+    return data
+
+
+def _deep_merge(a, b):
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k, v in b.items():
+            a[k] = _deep_merge(a[k], v) if k in a else v
+        return a
+    return b
+
+
 # ---------------------------------------------------------------------------
 # 数据类
 # ---------------------------------------------------------------------------
@@ -686,13 +758,10 @@ class TmSource:
     def refresh(self) -> bool:
         """必要时重读文件；返回当前是否有可用数据。"""
         try:
-            st = self.path.stat()
-            key = (st.st_mtime_ns, st.st_size)
+            key = tm_file_key(self.path)
             if key == self._key and self._raw is not None:
                 return True
-            data = json.loads(self.path.read_bytes().decode("utf-8"))
-            if not isinstance(data, dict) or not isinstance(data.get("devices"), dict):
-                raise ValueError("no 'devices' object")
+            data = read_tm_file(self.path)
         except (OSError, ValueError) as e:  # JSONDecodeError / UnicodeDecodeError 都是 ValueError
             msg = f"{type(e).__name__}: {e}"
             if msg != self.last_error:  # 同一个错误只记一次，避免每 10 秒刷屏
